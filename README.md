@@ -162,12 +162,6 @@ Thanks to everyone who has helped build KALYPSO.
   <img src="https://contrib.rocks/image?repo=kalyppso/kalypso" alt="Avatars of KALYPSO's contributors">
 </a>
 
-- [@chxmxii](https://github.com/chxmxii)
-- [@KoLDXr00T](https://github.com/KoLDXr00T)
-- [@kidkuddy](https://github.com/kidkuddy)
-
-The avatars update as people contribute; the list is kept by hand.
-
 ## Layout
 
 ```
