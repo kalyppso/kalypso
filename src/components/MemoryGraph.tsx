@@ -54,28 +54,49 @@ interface Hover {
   shared: boolean;
   recalled: number;
   links: number;
+  /** A topic's name, when the hover is over a topic bubble. */
+  title?: string;
   x: number;
   y: number;
 }
 
-const css = (name: string, fallback: string) => getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback;
+/** A theme colour, fully resolved (tokens can be built from other tokens with var() and color-mix()). */
+let probe: HTMLSpanElement | null = null;
+const css = (name: string, fallback: string) => {
+  if (!probe || !probe.isConnected) {
+    probe = document.createElement("span");
+    probe.style.display = "none";
+    document.body.appendChild(probe);
+  }
+  probe.style.color = `var(${name}, ${fallback})`;
+  return getComputedStyle(probe).color || fallback;
+};
 const reduced = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 /** A stable small number from a string, so curves bow the same way every time. */
 const hash = (s: string) => [...s].reduce((h, c) => (h * 31 + c.charCodeAt(0)) | 0, 7);
 
-/** A colour with an alpha, for trails and fades. Hex and rgb() are understood; others pass through. */
+/** Any CSS colour (hex, rgb(), color-mix(), names) as its red, green and blue, read off a pixel. */
+const rgbCache = new Map<string, string>();
+function rgbOf(color: string) {
+  let v = rgbCache.get(color);
+  if (v === undefined) {
+    const c = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+    v = "";
+    if (c) {
+      c.fillStyle = color;
+      c.fillRect(0, 0, 1, 1);
+      const [r, g, b, al] = c.getImageData(0, 0, 1, 1).data;
+      if (al > 0) v = `${r}, ${g}, ${b}`;
+    }
+    rgbCache.set(color, v);
+  }
+  return v;
+}
+
+/** A colour with an alpha, for trails and fades. */
 function withAlpha(color: string, a: number) {
-  const m = color.match(/^#([0-9a-f]{6})$/i);
-  if (m) {
-    const n = parseInt(m[1], 16);
-    return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${a})`;
-  }
-  const r = color.match(/rgba?\(([^)]+)\)/);
-  if (r) {
-    const [x, y, z] = r[1].split(",").map((v) => v.trim());
-    return `rgba(${x}, ${y}, ${z}, ${a})`;
-  }
-  return color;
+  const rgb = rgbOf(color);
+  return rgb ? `rgba(${rgb}, ${a})` : color;
 }
 
 export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: string) => void }) {
@@ -193,6 +214,38 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
     // Clicking a memory focuses on it and its neighbours; a second click opens it.
     let focus = -1;
 
+    // Hundreds of memories: zoomed out, each topic is one bubble; click one to open it.
+    const huge = n - agentIdx.length > 250;
+    // The more memories, the smaller each dot, so the network keeps room to breathe.
+    for (const p of nodes) if (p.kind === "memory" && busy) p.r = huge ? 1.4 + (p.r - 2.6) * 0.4 : 2 + (p.r - 2.6) * 0.6;
+    const topicOf = new Int32Array(n).fill(-1);
+    clusters.forEach((c, ci) => { for (const i of c.members) topicOf[i] = ci; });
+    // The topic opened from the overview, and the one under the pointer.
+    let topic = -1;
+    let hotTopic = -1;
+    // How many links run between each pair of topics: one line per pair in the overview.
+    const between = new Map<string, number>();
+    for (const l of links) {
+      const a = topicOf[l.a];
+      const b = topicOf[l.b];
+      if (l.saved || a < 0 || b < 0 || a === b) continue;
+      const key = a < b ? `${a}:${b}` : `${b}:${a}`;
+      between.set(key, (between.get(key) ?? 0) + 1);
+    }
+    const bubble = (ci: number) => {
+      const m = clusters[ci].members;
+      let x = 0;
+      let y = 0;
+      for (const i of m) { x += nodes[i].x; y += nodes[i].y; }
+      x /= m.length;
+      y /= m.length;
+      const ds = m.map((i) => Math.hypot(nodes[i].x - x, nodes[i].y - y)).sort((a, b) => a - b);
+      return { x, y, r: ds[Math.floor(ds.length * 0.85)] + 14 };
+    };
+    let galaxy = false;
+    // Half a topic name's width in layout units, so bubbles leave room for their names.
+    const room = (ci: number) => ((clusters[ci].label || "TOPIC").length * 8.2 + 14) / 2 / Math.max(0.2, fitK);
+
     // ---------- Layout ----------
     let alpha = 1;
     const tick = () => {
@@ -252,16 +305,32 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
           const dx = centres[b].x - centres[a].x;
           const dy = centres[b].y - centres[a].y;
           const d = Math.max(30, Math.hypot(dx, dy));
-          const f = (5000 * alpha) / (d * d);
+          const f = ((huge ? 16000 : 5000) * alpha) / (d * d);
           for (const i of centres[a].c.members) { nodes[i].vx -= (dx / d) * f; nodes[i].vy -= (dy / d) * f; }
           for (const i of centres[b].c.members) { nodes[i].vx += (dx / d) * f; nodes[i].vy += (dy / d) * f; }
+        }
+        // Hundreds of memories: topic bubbles never overlap; overlapping ones step apart.
+        if (huge) {
+          const bs = clusters.map((_, ci) => bubble(ci));
+          for (let a = 0; a < bs.length; a++) for (let b = a + 1; b < bs.length; b++) {
+            const dx = bs[b].x - bs[a].x;
+            const dy = bs[b].y - bs[a].y;
+            const d = Math.max(1, Math.hypot(dx, dy));
+            const gap = Math.max(bs[a].r, room(a)) + Math.max(bs[b].r, room(b)) + 24 / fitK - d;
+            if (gap <= 0) continue;
+            const ux = (dx / d) * gap * 0.15;
+            const uy = (dy / d) * gap * 0.15;
+            for (const i of clusters[a].members) { nodes[i].x -= ux; nodes[i].y -= uy; }
+            for (const i of clusters[b].members) { nodes[i].x += ux; nodes[i].y += uy; }
+          }
         }
       }
       // In a big network, agents are stations on a ring around it, evenly spaced.
       if (busy && agentIdx.length) {
         let reach = 0;
-        for (const p of nodes) if (p.kind === "memory") reach = Math.max(reach, Math.hypot(p.x, p.y));
-        const ring = reach + 70;
+        if (huge) clusters.forEach((_, ci) => { const b = bubble(ci); reach = Math.max(reach, Math.hypot(b.x, b.y) + Math.max(b.r, room(ci))); });
+        else for (const p of nodes) if (p.kind === "memory") reach = Math.max(reach, Math.hypot(p.x, p.y));
+        const ring = reach + (huge ? 50 : 70);
         agentIdx.forEach((i, k) => {
           const a = -Math.PI / 2 + (k / agentIdx.length) * Math.PI * 2;
           const p = nodes[i];
@@ -289,20 +358,25 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
     let fitK = 1;
     // Until you pan or zoom, the view keeps the whole network in frame.
     let follow = true;
+    let placed = false;
     const fit = () => {
       if (!follow || !nodes.length) return;
-      // The middle 96% of memories, so one straggler can't shrink the whole picture, and every agent.
-      const mem = nodes.filter((p) => p.kind === "memory");
+      // The middle 96% of memories, so one straggler can't shrink the whole picture, and every
+      // agent; or, with a topic open, just that topic.
+      const mem = topic >= 0 ? clusters[topic].members.map((i) => nodes[i]) : nodes.filter((p) => p.kind === "memory");
       const xs = mem.map((p) => p.x).sort((a, b) => a - b);
       const ys = mem.map((p) => p.y).sort((a, b) => a - b);
       const cut = Math.floor(mem.length * 0.02);
       let [x0, x1, y0, y1] = mem.length ? [xs[cut], xs[xs.length - 1 - cut], ys[cut], ys[ys.length - 1 - cut]] : [0, 0, 0, 0];
-      for (const p of nodes) if (p.kind === "agent") { x0 = Math.min(x0, p.x - 40); x1 = Math.max(x1, p.x + 40); y0 = Math.min(y0, p.y - 10); y1 = Math.max(y1, p.y + 30); }
+      if (topic < 0) for (const p of nodes) if (p.kind === "agent") { x0 = Math.min(x0, p.x - 40); x1 = Math.max(x1, p.x + 40); y0 = Math.min(y0, p.y - 10); y1 = Math.max(y1, p.y + 30); }
       const k = Math.min(1.6, Math.min((w - 120) / Math.max(1, x1 - x0), (h - 120) / Math.max(1, y1 - y0)));
-      view.k = k;
-      fitK = k;
-      view.x = -((x0 + x1) / 2) * k;
-      view.y = -((y0 + y1) / 2) * k;
+      if (topic < 0) fitK = k;
+      // Glide to a new frame; the first one is placed at once.
+      const ease = still || !placed ? 1 : 0.14;
+      placed = true;
+      view.k += (k - view.k) * ease;
+      view.x += (-((x0 + x1) / 2) * k - view.x) * ease;
+      view.y += (-((y0 + y1) / 2) * k - view.y) * ease;
     };
     const screen = (x: number, y: number) => ({ x: w / 2 + view.x + x * view.k, y: h / 2 + view.y + y * view.k });
 
@@ -357,13 +431,62 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
       const centre = focus >= 0 ? focus : hot;
       const near = centre >= 0 ? new Set((byNode.get(centre) ?? []).flatMap((i) => [links[i].a, links[i].b]).concat(centre)) : null;
       // Zoomed out on a big graph: one link per memory, halos only where memories get used.
-      const overview = busy && centre < 0 && view.k < fitK * 1.4;
-      const lit = (i: number) => !near || near.has(i);
+      const overview = busy && centre < 0 && topic < 0 && view.k < fitK * 1.4;
+      // Hundreds of memories, zoomed out: topics as bubbles, memories as dust.
+      galaxy = huge && focus < 0 && topic < 0 && view.k < fitK * 2.2;
+      const inTopic = (i: number) => topic < 0 || topicOf[i] === topic || nodes[i].kind === "agent";
+      const lit = (i: number) => (!near || near.has(i)) && inTopic(i);
+
+      if (galaxy) {
+        const bs = clusters.map((_, ci) => bubble(ci));
+        for (const [key, count] of between) {
+          const [a, b] = key.split(":").map(Number);
+          const on = hotTopic < 0 || hotTopic === a || hotTopic === b;
+          ctx.beginPath();
+          ctx.moveTo(bs[a].x, bs[a].y);
+          ctx.lineTo(bs[b].x, bs[b].y);
+          ctx.strokeStyle = withAlpha(accent, on ? Math.min(0.5, 0.1 + count * 0.05) : 0.05);
+          ctx.lineWidth = Math.min(4, 0.6 + count * 0.35) * px;
+          ctx.stroke();
+        }
+        ctx.fillStyle = withAlpha(accent, 0.4);
+        for (const p of nodes) if (p.kind === "memory") ctx.fillRect(p.x - 0.9 * px, p.y - 0.9 * px, 1.8 * px, 1.8 * px);
+        bs.forEach((b, ci) => {
+          const on = ci === hotTopic;
+          ctx.beginPath();
+          ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2);
+          ctx.fillStyle = withAlpha(accent, on ? 0.12 : 0.05);
+          ctx.fill();
+          ctx.strokeStyle = withAlpha(accent, on ? 0.9 : 0.4);
+          ctx.lineWidth = (on ? 1.4 : 1) * px;
+          ctx.stroke();
+        });
+        // Names on top of everything, with a backing so dust never runs through them.
+        ctx.textAlign = "center";
+        ctx.lineJoin = "round";
+        bs.forEach((b, ci) => {
+          const c = clusters[ci];
+          ctx.font = `600 ${11 * px}px ui-monospace, SFMono-Regular, monospace`;
+          ctx.strokeStyle = bg;
+          ctx.lineWidth = 4 * px;
+          const name = c.label || "TOPIC";
+          ctx.letterSpacing = `${1.5 * px}px`;
+          ctx.strokeText(name, b.x, b.y);
+          ctx.fillStyle = text;
+          ctx.fillText(name, b.x, b.y);
+          ctx.font = `${9.5 * px}px ui-monospace, SFMono-Regular, monospace`;
+          ctx.strokeText(`${c.members.length}`, b.x, b.y + 14 * px);
+          ctx.fillStyle = muted;
+          ctx.fillText(`${c.members.length}`, b.x, b.y + 14 * px);
+          ctx.letterSpacing = "0px";
+        });
+      }
 
       // Links: curved, brighter for stronger ones and around what you hover.
-      for (const l of links) {
+      for (const l of galaxy ? [] : links) {
         const { p, q, cx, cy } = curve(l);
         const on = !near || l.a === centre || l.b === centre;
+        if (topic >= 0 && !l.saved && !(inTopic(l.a) && inTopic(l.b))) continue;
         if (l.saved && busy && !(centre >= 0 && (l.a === centre || l.b === centre))) continue;
         if (overview && !l.saved && !strongest.has(l)) continue;
         ctx.beginPath();
@@ -383,7 +506,7 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
       ctx.setLineDash([]);
 
       // Signals travelling along links, with a short fading trail; only their heads glow.
-      for (const s of pulses) {
+      for (const s of galaxy ? [] : pulses) {
         const l = links[s.link];
         const forward = s.from === l.a;
         for (let k = 0; k < 5; k++) {
@@ -414,7 +537,8 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
       // Nodes.
       nodes.forEach((p, i) => {
         const r = p.r * px;
-        ctx.globalAlpha = lit(i) ? 1 : 0.15;
+        if (galaxy && p.kind === "memory") return;
+        ctx.globalAlpha = lit(i) ? 1 : topic >= 0 && !inTopic(i) ? 0.08 : 0.15;
         if (p.kind === "agent") {
           // A hexagon station with a lit core.
           ctx.beginPath();
@@ -443,7 +567,7 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
           // A breathing halo: wider and brighter the more the memory is recalled.
           const breath = still ? 0.5 : (Math.sin(time * 1.6 + p.phase) + 1) / 2;
           const used = Math.min(5, p.recalled);
-          if (!(overview && used < 2)) {
+          if (!(overview && used < 2) && !(huge && topic < 0)) {
           ctx.beginPath();
           ctx.arc(p.x, p.y, r + (3 + used * 0.9 + breath * 2.5) * px, 0, Math.PI * 2);
           ctx.strokeStyle = withAlpha(accent, (0.12 + used * 0.05) * (0.6 + breath * 0.4));
@@ -469,7 +593,7 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
       ctx.globalAlpha = 1;
 
       // Cluster labels, above each topic, when nothing is in focus.
-      if (busy && centre < 0) {
+      if (busy && centre < 0 && !galaxy && topic < 0) {
         ctx.font = `600 ${10 * px}px ui-monospace, SFMono-Regular, monospace`;
         ctx.textAlign = "center";
         for (const c of clusters) {
@@ -482,6 +606,16 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
         }
       }
       ctx.restore();
+
+      // With a topic open: which one, and the way back.
+      if (topic >= 0) {
+        ctx.font = "600 10px ui-monospace, SFMono-Regular, monospace";
+        ctx.textAlign = "left";
+        ctx.fillStyle = text;
+        ctx.fillText(`TOPIC · ${(clusters[topic].label || "TOPIC").split("").join(" ")} · ${clusters[topic].members.length}`, 30, 34);
+        ctx.fillStyle = muted;
+        ctx.fillText("ESC OR CLICK EMPTY SPACE TO GO BACK", 30, 50);
+      }
 
       // The frame: corner brackets.
       ctx.strokeStyle = withAlpha(muted, 0.55);
@@ -508,7 +642,7 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
       time += dt;
       if (alpha > 0.02) tick();
       // A signal now and then along a random link; stronger links fire more often.
-      if (related.length && centre0() < 0 && now - lastFire > (busy ? 900 : 420)) {
+      if (related.length && !galaxy && centre0() < 0 && now - lastFire > (busy ? 900 : 420)) {
         lastFire = now;
         const li = related[Math.floor(Math.random() * related.length)];
         if (Math.random() < 0.4 + links[li].strength) fire(li, Math.random() < 0.5 ? links[li].a : links[li].b);
@@ -523,7 +657,11 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
     // Settle before the first frame (within a quarter second), so the network appears already
     // arranged; what moves after that is the signals.
     const settleBy = performance.now() + 250;
-    while (alpha > (still ? 0.02 : 0.05) && performance.now() < settleBy) tick();
+    for (let t = 0; alpha > (still ? 0.02 : 0.05) && performance.now() < settleBy; t++) {
+      tick();
+      if (huge && t % 25 === 0) { placed = false; fit(); }
+    }
+    placed = false;
     if (still) {
       while (alpha > 0.02) tick();
       draw();
@@ -547,6 +685,8 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
       let best = -1;
       let bd = Infinity;
       nodes.forEach((p, i) => {
+        // In the overview only agents and topics take clicks; in an open topic, only its own.
+        if ((galaxy && p.kind === "memory") || !inTopicNow(i)) return;
         const d = Math.hypot(p.x - x, p.y - y);
         if (d < (p.r + 7) / view.k && d < bd) {
           bd = d;
@@ -555,11 +695,22 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
       });
       return best;
     };
-    let drag: { node: number; ox: number; oy: number; moved: boolean } | null = null;
+    const inTopicNow = (i: number) => topic < 0 || topicOf[i] === topic || nodes[i].kind === "agent";
+    const pickTopic = (x: number, y: number) => {
+      let best = -1;
+      let bd = Infinity;
+      clusters.forEach((_, ci) => {
+        const b = bubble(ci);
+        const d = Math.hypot(b.x - x, b.y - y);
+        if (d < b.r && d / b.r < bd) { bd = d / b.r; best = ci; }
+      });
+      return best;
+    };
+    let drag: { node: number; topic: number; ox: number; oy: number; moved: boolean } | null = null;
     const down = (e: PointerEvent) => {
       const p = toWorld(e);
       const i = pick(p.x, p.y);
-      drag = { node: i, ox: e.clientX, oy: e.clientY, moved: false };
+      drag = { node: i, topic: galaxy && i < 0 ? pickTopic(p.x, p.y) : -1, ox: e.clientX, oy: e.clientY, moved: false };
       if (i >= 0) nodes[i].pinned = true;
       el.setPointerCapture(e.pointerId);
     };
@@ -580,6 +731,18 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
         return;
       }
       const i = pick(p.x, p.y);
+      const t = galaxy && i < 0 ? pickTopic(p.x, p.y) : -1;
+      if (t !== hotTopic) {
+        hotTopic = t;
+        if (still) draw();
+      }
+      if (t >= 0) {
+        const s = screen(p.x, p.y);
+        const out = [...between].filter(([k]) => k.split(":").map(Number).includes(t)).reduce((sum, [, c]) => sum + c, 0);
+        el.style.cursor = "pointer";
+        setHover({ label: `${clusters[t].members.length} memories. Click to open.`, kind: "topic", title: clusters[t].label, shared: true, recalled: 0, links: out, x: s.x, y: s.y });
+        return;
+      }
       if (i !== hot) {
         hot = i;
         // A burst of signals out of the memory you point at.
@@ -608,8 +771,15 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
         } else if (!drag.moved && q.kind === "agent") {
           focus = focus === drag.node ? -1 : drag.node;
         }
+      } else if (drag && !drag.moved && drag.topic >= 0) {
+        // Open a topic: glide in on its memories.
+        topic = drag.topic;
+        hotTopic = -1;
+        follow = true;
+        setHover(null);
       } else if (drag && !drag.moved) {
-        focus = -1;
+        if (focus >= 0) focus = -1;
+        else if (topic >= 0) { topic = -1; follow = true; }
       }
       drag = null;
       if (still) draw();
@@ -620,10 +790,17 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
       view.k = Math.max(0.3, Math.min(3, view.k * (e.deltaY < 0 ? 1.1 : 0.9)));
       if (still) draw();
     };
-    const esc = (e: KeyboardEvent) => { if (e.key === "Escape" && focus >= 0) { focus = -1; if (still) draw(); } };
+    const esc = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (focus >= 0) focus = -1;
+      else if (topic >= 0) { topic = -1; follow = true; }
+      else return;
+      if (still) draw();
+    };
     window.addEventListener("keydown", esc);
     const leave = () => {
       hot = -1;
+      hotTopic = -1;
       setHover(null);
       if (still) draw();
     };
@@ -668,7 +845,9 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
         {hover && (
           <div className="mem-graph-tip" style={{ left: Math.max(8, Math.min(hover.x + 16, (wrap.current?.clientWidth ?? 800) - 300)), top: hover.y + 14 }}>
             <div className="mem-graph-tip-head">
-              {hover.kind === "agent"
+              {hover.kind === "topic"
+                ? `TOPIC · ${hover.title || "UNNAMED"} · ${hover.links} LINK${hover.links === 1 ? "" : "S"} TO OTHER TOPICS`
+                : hover.kind === "agent"
                 ? "AGENT"
                 : `MEMORY · ${hover.shared ? "SHARED" : "PRIVATE"} · RECALLED ${hover.recalled}× · ${hover.links} LINK${hover.links === 1 ? "" : "S"}`}
             </div>
