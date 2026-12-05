@@ -82,3 +82,14 @@
 .input-search { position: relative; display: flex; align-items: center; }
 .input-search svg { position: absolute; left: 10px; color: var(--text-3); pointer-events: none; }
 .input-search .input { width: 100%; padding-left: 30px; }
+
+/* Memory graph (#129): a calm network, thin lines and the theme accent. */
+.mem-graph { overflow: hidden; }
+.mem-graph-legend { display: flex; align-items: center; gap: 14px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+.mem-graph-legend .dot { display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%; vertical-align: -1px; }
+.mem-graph-legend .dot.shared { background: var(--accent-hi); }
+.mem-graph-legend .dot.private { border: 1.5px solid var(--accent-hi); }
+.mem-graph-legend .dot.agent { border-radius: 2px; background: var(--text); }
+.mem-graph-canvas { position: relative; height: min(68vh, 640px); touch-action: none; }
+.mem-graph-canvas canvas { display: block; cursor: grab; }
+.mem-graph-tip { position: absolute; max-width: 320px; pointer-events: none; white-space: normal; }
