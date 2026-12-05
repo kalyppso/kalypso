@@ -127,6 +127,71 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
       }
     });
     const related = links.map((l, i) => (l.saved ? -1 : i)).filter((i) => i >= 0);
+    // With many memories, who saved what shows only for what you point at.
+    const busy = nodes.filter((p) => p.kind === "memory").length > 40;
+    const agentIdx = nodes.map((p, i) => (p.kind === "agent" ? i : -1)).filter((i) => i >= 0);
+    // Many links: each a little fainter, so the whole stays readable.
+    const density = Math.min(1, Math.sqrt(40 / Math.max(1, related.length)));
+
+    // Topic clusters: label propagation over related links (deterministic: nodes in order, ties
+    // to the smallest label), so each group of closely linked memories gets one id.
+    const cluster = nodes.map((_, i) => i);
+    for (let round = 0; round < 12; round++) {
+      let changed = false;
+      for (let i = 0; i < n; i++) {
+        if (nodes[i].kind !== "memory") continue;
+        const votes = new Map<number, number>();
+        for (const li of byNode.get(i) ?? []) {
+          const l = links[li];
+          if (l.saved) continue;
+          const other = l.a === i ? l.b : l.a;
+          votes.set(cluster[other], (votes.get(cluster[other]) ?? 0) + 0.5 + l.strength);
+        }
+        let best = cluster[i];
+        let top = -1;
+        for (const [c, v] of votes) if (v > top || (v === top && c < best)) { top = v; best = c; }
+        if (best !== cluster[i]) { cluster[i] = best; changed = true; }
+      }
+      if (!changed) break;
+    }
+    const members = new Map<number, number[]>();
+    nodes.forEach((p, i) => { if (p.kind === "memory") { if (!members.has(cluster[i])) members.set(cluster[i], []); members.get(cluster[i])!.push(i); } });
+    // A cluster's label: the word its memories use most that the rest use least.
+    const STOP = new Set("the and for with this that are was from into not but you your our its has have had use uses used run runs can will should when then than them they all any only one two via per out off also more most some such each after before over about fact what which where".split(" "));
+    const tokens = (t: string) => t.toLowerCase().split(/[^a-z0-9_]+/).filter((x) => x.length > 2 && !STOP.has(x) && !/^\d+$/.test(x));
+    const df = new Map<string, number>();
+    nodes.forEach((p) => { if (p.kind === "memory") for (const t of new Set(tokens(p.label))) df.set(t, (df.get(t) ?? 0) + 1); });
+    const labelled = [...members.entries()].filter(([, m]) => m.length >= 4).map(([id, m]) => {
+      const tf = new Map<string, number>();
+      for (const i of m) for (const t of new Set(tokens(nodes[i].label))) tf.set(t, (tf.get(t) ?? 0) + 1);
+      let label = "";
+      let score = 0;
+      for (const [t, c] of tf) {
+        const sc = (c / m.length) * Math.log(1 + n / (df.get(t) ?? 1));
+        if (c >= 2 && sc > score) { score = sc; label = t; }
+      }
+      return { id, members: m, label: label.toUpperCase() };
+    });
+    // One topic split in two is still one topic: clusters with the same label join.
+    const byLabel = new Map<string, { id: number; members: number[]; label: string }>();
+    const clusters: { id: number; members: number[]; label: string }[] = [];
+    for (const c of labelled) {
+      const same = c.label ? byLabel.get(c.label) : undefined;
+      if (same) same.members.push(...c.members);
+      else {
+        clusters.push(c);
+        if (c.label) byLabel.set(c.label, c);
+      }
+    }
+    // Each memory's strongest related link: the only one drawn when a big graph is zoomed out.
+    const strongest = new Set<Link>();
+    for (let i = 0; i < n; i++) {
+      let best = -1;
+      for (const li of byNode.get(i) ?? []) if (!links[li].saved && (best < 0 || links[li].strength > links[best].strength)) best = li;
+      if (best >= 0) strongest.add(links[best]);
+    }
+    // Clicking a memory focuses on it and its neighbours; a second click opens it.
+    let focus = -1;
 
     // ---------- Layout ----------
     let alpha = 1;
@@ -139,7 +204,7 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
           let dy = q.y - p.y;
           let d2 = dx * dx + dy * dy;
           if (d2 < 0.01) { dx = Math.random() - 0.5; dy = Math.random() - 0.5; d2 = 0.5; }
-          if (d2 > 250000) continue;
+          if (d2 > 360000) continue;
           const f = (2600 * alpha) / d2;
           const d = Math.sqrt(d2);
           p.vx -= (dx / d) * f; p.vy -= (dy / d) * f;
@@ -152,32 +217,90 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
         const dx = q.x - p.x;
         const dy = q.y - p.y;
         const d = Math.sqrt(dx * dx + dy * dy) || 1;
-        const rest = l.saved ? 140 : 90 - l.strength * 30;
-        const f = ((d - rest) / d) * (l.saved ? 0.02 : 0.06) * alpha;
+        if (l.saved) {
+          // An agent settles among the memories it saved; it doesn't drag them, so topics,
+          // not agents, shape the network. In a big network agents keep to their ring instead.
+          if (busy) continue;
+          const f = ((d - 60) / d) * 0.03 * alpha;
+          p.vx += dx * f; p.vy += dy * f;
+          continue;
+        }
+        // Short, firm links pull a topic into its own cluster.
+        const rest = (busy ? 42 : 80) - l.strength * (busy ? 14 : 26);
+        const f = ((d - rest) / d) * (busy ? 0.09 : 0.06) * alpha;
         p.vx += dx * f; p.vy += dy * f;
         q.vx -= dx * f; q.vy -= dy * f;
+      }
+      // Members of a cluster drift to its centre, so topics sit apart from each other.
+      if (busy) {
+        for (const c of clusters) {
+          let cx = 0;
+          let cy = 0;
+          for (const i of c.members) { cx += nodes[i].x; cy += nodes[i].y; }
+          cx /= c.members.length;
+          cy /= c.members.length;
+          for (const i of c.members) { nodes[i].vx += (cx - nodes[i].x) * 0.03 * alpha; nodes[i].vy += (cy - nodes[i].y) * 0.03 * alpha; }
+        }
+        // Clusters push each other apart as wholes.
+        const centres = clusters.map((c) => {
+          let x = 0;
+          let y = 0;
+          for (const i of c.members) { x += nodes[i].x; y += nodes[i].y; }
+          return { x: x / c.members.length, y: y / c.members.length, c };
+        });
+        for (let a = 0; a < centres.length; a++) for (let b = a + 1; b < centres.length; b++) {
+          const dx = centres[b].x - centres[a].x;
+          const dy = centres[b].y - centres[a].y;
+          const d = Math.max(30, Math.hypot(dx, dy));
+          const f = (5000 * alpha) / (d * d);
+          for (const i of centres[a].c.members) { nodes[i].vx -= (dx / d) * f; nodes[i].vy -= (dy / d) * f; }
+          for (const i of centres[b].c.members) { nodes[i].vx += (dx / d) * f; nodes[i].vy += (dy / d) * f; }
+        }
+      }
+      // In a big network, agents are stations on a ring around it, evenly spaced.
+      if (busy && agentIdx.length) {
+        let reach = 0;
+        for (const p of nodes) if (p.kind === "memory") reach = Math.max(reach, Math.hypot(p.x, p.y));
+        const ring = reach + 70;
+        agentIdx.forEach((i, k) => {
+          const a = -Math.PI / 2 + (k / agentIdx.length) * Math.PI * 2;
+          const p = nodes[i];
+          p.vx += (Math.cos(a) * ring - p.x) * 0.08;
+          p.vy += (Math.sin(a) * ring - p.y) * 0.08;
+        });
       }
       for (const p of nodes) {
         p.vx -= p.x * 0.002 * alpha;
         p.vy -= p.y * 0.002 * alpha;
         if (p.pinned) { p.vx = 0; p.vy = 0; continue; }
         p.vx *= 0.6; p.vy *= 0.6;
+        // A speed limit, so nodes that start on top of each other don't fly off.
+        const v = Math.hypot(p.vx, p.vy);
+        if (v > 24) { p.vx *= 24 / v; p.vy *= 24 / v; }
         p.x += p.vx; p.y += p.vy;
       }
-      alpha *= 0.985;
+      // Bigger networks cool more slowly, so their clusters have time to untangle.
+      alpha *= busy ? 0.993 : 0.985;
     };
 
     // ---------- View ----------
     const view = { x: 0, y: 0, k: 1 };
+    // The zoom the frame fits at; zooming in past it brings back every link.
+    let fitK = 1;
     // Until you pan or zoom, the view keeps the whole network in frame.
     let follow = true;
     const fit = () => {
       if (!follow || !nodes.length) return;
-      const xs = nodes.map((p) => p.x);
-      const ys = nodes.map((p) => p.y);
-      const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+      // The middle 96% of memories, so one straggler can't shrink the whole picture, and every agent.
+      const mem = nodes.filter((p) => p.kind === "memory");
+      const xs = mem.map((p) => p.x).sort((a, b) => a - b);
+      const ys = mem.map((p) => p.y).sort((a, b) => a - b);
+      const cut = Math.floor(mem.length * 0.02);
+      let [x0, x1, y0, y1] = mem.length ? [xs[cut], xs[xs.length - 1 - cut], ys[cut], ys[ys.length - 1 - cut]] : [0, 0, 0, 0];
+      for (const p of nodes) if (p.kind === "agent") { x0 = Math.min(x0, p.x - 40); x1 = Math.max(x1, p.x + 40); y0 = Math.min(y0, p.y - 10); y1 = Math.max(y1, p.y + 30); }
       const k = Math.min(1.6, Math.min((w - 120) / Math.max(1, x1 - x0), (h - 120) / Math.max(1, y1 - y0)));
       view.k = k;
+      fitK = k;
       view.x = -((x0 + x1) / 2) * k;
       view.y = -((y0 + y1) / 2) * k;
     };
@@ -189,7 +312,7 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
       const q = nodes[l.b];
       const dx = q.x - p.x;
       const dy = q.y - p.y;
-      const bend = l.saved ? 0.08 : 0.16;
+      const bend = l.saved ? 0.08 : busy ? 0.07 : 0.16;
       return { p, q, cx: (p.x + q.x) / 2 - dy * bend * l.bow, cy: (p.y + q.y) / 2 + dx * bend * l.bow };
     };
     const along = (l: Link, t: number) => {
@@ -231,13 +354,18 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
       ctx.translate(w / 2 + view.x, h / 2 + view.y);
       ctx.scale(view.k, view.k);
       const px = 1 / view.k;
-      const near = hot >= 0 ? new Set((byNode.get(hot) ?? []).flatMap((i) => [links[i].a, links[i].b]).concat(hot)) : null;
+      const centre = focus >= 0 ? focus : hot;
+      const near = centre >= 0 ? new Set((byNode.get(centre) ?? []).flatMap((i) => [links[i].a, links[i].b]).concat(centre)) : null;
+      // Zoomed out on a big graph: one link per memory, halos only where memories get used.
+      const overview = busy && centre < 0 && view.k < fitK * 1.4;
       const lit = (i: number) => !near || near.has(i);
 
       // Links: curved, brighter for stronger ones and around what you hover.
       for (const l of links) {
         const { p, q, cx, cy } = curve(l);
-        const on = !near || l.a === hot || l.b === hot;
+        const on = !near || l.a === centre || l.b === centre;
+        if (l.saved && busy && !(centre >= 0 && (l.a === centre || l.b === centre))) continue;
+        if (overview && !l.saved && !strongest.has(l)) continue;
         ctx.beginPath();
         ctx.moveTo(p.x, p.y);
         ctx.quadraticCurveTo(cx, cy, q.x, q.y);
@@ -247,8 +375,8 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
           ctx.lineWidth = 0.8 * px;
         } else {
           ctx.setLineDash([]);
-          ctx.strokeStyle = withAlpha(accent, on ? (near ? 0.85 : 0.18 + l.strength * 0.5) : 0.05);
-          ctx.lineWidth = (0.8 + l.strength * 1.4) * px;
+          ctx.strokeStyle = withAlpha(accent, on ? (near ? 0.85 : (0.14 + l.strength * 0.42) * density) : 0.04);
+          ctx.lineWidth = (busy ? 0.6 + l.strength : 0.8 + l.strength * 1.4) * px;
         }
         ctx.stroke();
       }
@@ -315,11 +443,13 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
           // A breathing halo: wider and brighter the more the memory is recalled.
           const breath = still ? 0.5 : (Math.sin(time * 1.6 + p.phase) + 1) / 2;
           const used = Math.min(5, p.recalled);
+          if (!(overview && used < 2)) {
           ctx.beginPath();
           ctx.arc(p.x, p.y, r + (3 + used * 0.9 + breath * 2.5) * px, 0, Math.PI * 2);
           ctx.strokeStyle = withAlpha(accent, (0.12 + used * 0.05) * (0.6 + breath * 0.4));
           ctx.lineWidth = px;
           ctx.stroke();
+          }
           ctx.beginPath();
           ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
           if (p.shared) {
@@ -337,6 +467,20 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
         }
       });
       ctx.globalAlpha = 1;
+
+      // Cluster labels, above each topic, when nothing is in focus.
+      if (busy && centre < 0) {
+        ctx.font = `600 ${10 * px}px ui-monospace, SFMono-Regular, monospace`;
+        ctx.textAlign = "center";
+        for (const c of clusters) {
+          if (!c.label) continue;
+          let x = 0;
+          let top = Infinity;
+          for (const i of c.members) { x += nodes[i].x; top = Math.min(top, nodes[i].y); }
+          ctx.fillStyle = withAlpha(muted, 0.95);
+          ctx.fillText(c.label.split("").join(" "), x / c.members.length, top - 16 * px);
+        }
+      }
       ctx.restore();
 
       // The frame: corner brackets.
@@ -353,6 +497,8 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
       }
     };
 
+    const centre0 = () => (focus >= 0 ? focus : hot);
+
     // ---------- Loop ----------
     let frame = 0;
     let prev = performance.now();
@@ -362,7 +508,7 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
       time += dt;
       if (alpha > 0.02) tick();
       // A signal now and then along a random link; stronger links fire more often.
-      if (related.length && now - lastFire > 420) {
+      if (related.length && centre0() < 0 && now - lastFire > (busy ? 900 : 420)) {
         lastFire = now;
         const li = related[Math.floor(Math.random() * related.length)];
         if (Math.random() < 0.4 + links[li].strength) fire(li, Math.random() < 0.5 ? links[li].a : links[li].b);
@@ -374,6 +520,10 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
       draw();
       frame = requestAnimationFrame(loop);
     };
+    // Settle before the first frame (within a quarter second), so the network appears already
+    // arranged; what moves after that is the signals.
+    const settleBy = performance.now() + 250;
+    while (alpha > (still ? 0.02 : 0.05) && performance.now() < settleBy) tick();
     if (still) {
       while (alpha > 0.02) tick();
       draw();
@@ -450,10 +600,19 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
         q.pinned = false;
         if (!drag.moved && q.kind === "memory") {
           ripples.push({ x: q.x, y: q.y, t: 0 });
-          setTimeout(() => onOpen(q.id), still ? 0 : 280);
+          if (focus === drag.node || !busy) setTimeout(() => onOpen(q.id), still ? 0 : 280);
+          else {
+            focus = drag.node;
+            if (!still) for (const li of byNode.get(focus) ?? []) if (!links[li].saved) fire(li, focus);
+          }
+        } else if (!drag.moved && q.kind === "agent") {
+          focus = focus === drag.node ? -1 : drag.node;
         }
+      } else if (drag && !drag.moved) {
+        focus = -1;
       }
       drag = null;
+      if (still) draw();
     };
     const wheel = (e: WheelEvent) => {
       e.preventDefault();
@@ -461,6 +620,8 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
       view.k = Math.max(0.3, Math.min(3, view.k * (e.deltaY < 0 ? 1.1 : 0.9)));
       if (still) draw();
     };
+    const esc = (e: KeyboardEvent) => { if (e.key === "Escape" && focus >= 0) { focus = -1; if (still) draw(); } };
+    window.addEventListener("keydown", esc);
     const leave = () => {
       hot = -1;
       setHover(null);
@@ -484,6 +645,7 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
       el.removeEventListener("pointerup", up);
       el.removeEventListener("pointerleave", leave);
       el.removeEventListener("wheel", wheel);
+      window.removeEventListener("keydown", esc);
     };
   }, [graph]);
 
