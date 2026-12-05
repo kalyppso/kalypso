@@ -248,21 +248,40 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
 
     // ---------- Layout ----------
     let alpha = 1;
+    const repel = (p: Sim, q: Sim, cut: number) => {
+      let dx = q.x - p.x;
+      let dy = q.y - p.y;
+      let d2 = dx * dx + dy * dy;
+      if (d2 < 0.01) { dx = Math.random() - 0.5; dy = Math.random() - 0.5; d2 = 0.5; }
+      if (d2 > cut) return;
+      const f = (2600 * alpha) / d2;
+      const d = Math.sqrt(d2);
+      p.vx -= (dx / d) * f; p.vy -= (dy / d) * f;
+      q.vx += (dx / d) * f; q.vy += (dy / d) * f;
+    };
+    // Hundreds of memories: only near neighbours push each other (a grid of cells), so a frame
+    // costs about n instead of n²; topics are kept apart by their own forces above.
+    const CELL = 150;
+    const grid = new Map<number, number[]>();
     const tick = () => {
-      for (let i = 0; i < n; i++) {
-        const p = nodes[i];
-        for (let j = i + 1; j < n; j++) {
-          const q = nodes[j];
-          let dx = q.x - p.x;
-          let dy = q.y - p.y;
-          let d2 = dx * dx + dy * dy;
-          if (d2 < 0.01) { dx = Math.random() - 0.5; dy = Math.random() - 0.5; d2 = 0.5; }
-          if (d2 > 360000) continue;
-          const f = (2600 * alpha) / d2;
-          const d = Math.sqrt(d2);
-          p.vx -= (dx / d) * f; p.vy -= (dy / d) * f;
-          q.vx += (dx / d) * f; q.vy += (dy / d) * f;
+      if (huge) {
+        grid.clear();
+        nodes.forEach((p, i) => {
+          const key = (Math.floor(p.x / CELL) + 5000) * 10000 + Math.floor(p.y / CELL) + 5000;
+          const cell = grid.get(key);
+          if (cell) cell.push(i);
+          else grid.set(key, [i]);
+        });
+        for (let i = 0; i < n; i++) {
+          const p = nodes[i];
+          const gx = Math.floor(p.x / CELL) + 5000;
+          const gy = Math.floor(p.y / CELL) + 5000;
+          for (let ox = -1; ox <= 1; ox++) for (let oy = -1; oy <= 1; oy++) {
+            for (const j of grid.get((gx + ox) * 10000 + gy + oy) ?? []) if (j > i) repel(p, nodes[j], CELL * CELL);
+          }
         }
+      } else {
+        for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) repel(nodes[i], nodes[j], 360000);
       }
       for (const l of links) {
         const p = nodes[l.a];
@@ -378,6 +397,17 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
       view.x += (-((x0 + x1) / 2) * k - view.x) * ease;
       view.y += (-((y0 + y1) / 2) * k - view.y) * ease;
     };
+    // Wheel zoom: a target scale and the point under the cursor that stays put; each frame
+    // closes part of the gap, so a scroll glides instead of jumping.
+    const zoom = { k: 0, ax: 0, ay: 0 };
+    const zoomStep = () => {
+      if (!zoom.k) return;
+      const k1 = still || Math.abs(zoom.k - view.k) < zoom.k * 0.002 ? zoom.k : view.k + (zoom.k - view.k) * 0.3;
+      view.x = zoom.ax - ((zoom.ax - view.x) * k1) / view.k;
+      view.y = zoom.ay - ((zoom.ay - view.y) * k1) / view.k;
+      view.k = k1;
+      if (k1 === zoom.k) zoom.k = 0;
+    };
     const screen = (x: number, y: number) => ({ x: w / 2 + view.x + x * view.k, y: h / 2 + view.y + y * view.k });
 
     /** The curve of a link: its ends and the control point it bows through. */
@@ -406,11 +436,13 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
     // ---------- Drawing ----------
     let hot = -1;
     let time = 0;
+    // Theme colours, re-read once a second so a theme switch shows without a style recalc each frame.
+    let colours = { accent: "", text: "", muted: "", bg: "", at: -Infinity };
     const draw = () => {
-      const accent = css("--accent-hi", "#8b7bff");
-      const text = css("--text", "#e8e8e8");
-      const muted = css("--text-3", "#777");
-      const bg = css("--card", "#111");
+      const now = performance.now();
+      if (now - colours.at > 1000) colours = { accent: css("--accent-hi", "#8b7bff"), text: css("--text", "#e8e8e8"), muted: css("--text-3", "#777"), bg: css("--card", "#111"), at: now };
+      const { accent, text, muted, bg } = colours;
+      zoomStep();
       fit();
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, w, h);
@@ -433,11 +465,20 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
       // Zoomed out on a big graph: one link per memory, halos only where memories get used.
       const overview = busy && centre < 0 && topic < 0 && view.k < fitK * 1.4;
       // Hundreds of memories, zoomed out: topics as bubbles, memories as dust.
-      galaxy = huge && focus < 0 && topic < 0 && view.k < fitK * 2.2;
+      // Topics fade into memories as you zoom in, rather than switching at one zoom.
+      const fade = huge && focus < 0 && topic < 0 ? Math.max(0, Math.min(1, (fitK * 2.6 - view.k) / (fitK * 1.0))) : 0;
+      galaxy = fade > 0.5;
+      // What's on screen, in layout units, so off-screen links and memories aren't drawn.
+      const vx0 = (-w / 2 - view.x) / view.k - 20;
+      const vx1 = (w / 2 - view.x) / view.k + 20;
+      const vy0 = (-h / 2 - view.y) / view.k - 20;
+      const vy1 = (h / 2 - view.y) / view.k + 20;
+      const seen = (p: Sim) => p.x > vx0 && p.x < vx1 && p.y > vy0 && p.y < vy1;
       const inTopic = (i: number) => topic < 0 || topicOf[i] === topic || nodes[i].kind === "agent";
       const lit = (i: number) => (!near || near.has(i)) && inTopic(i);
 
-      if (galaxy) {
+      if (fade > 0) {
+        ctx.globalAlpha = fade;
         const bs = clusters.map((_, ci) => bubble(ci));
         for (const [key, count] of between) {
           const [a, b] = key.split(":").map(Number);
@@ -480,10 +521,14 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
           ctx.fillText(`${c.members.length}`, b.x, b.y + 14 * px);
           ctx.letterSpacing = "0px";
         });
+        ctx.globalAlpha = 1;
       }
+      const detail = 1 - fade;
 
       // Links: curved, brighter for stronger ones and around what you hover.
-      for (const l of galaxy ? [] : links) {
+      ctx.globalAlpha = detail;
+      for (const l of detail > 0 ? links : []) {
+        if (!seen(nodes[l.a]) && !seen(nodes[l.b])) continue;
         const { p, q, cx, cy } = curve(l);
         const on = !near || l.a === centre || l.b === centre;
         if (topic >= 0 && !l.saved && !(inTopic(l.a) && inTopic(l.b))) continue;
@@ -506,7 +551,8 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
       ctx.setLineDash([]);
 
       // Signals travelling along links, with a short fading trail; only their heads glow.
-      for (const s of galaxy ? [] : pulses) {
+      ctx.globalAlpha = 1;
+      for (const s of fade > 0 ? [] : pulses) {
         const l = links[s.link];
         const forward = s.from === l.a;
         for (let k = 0; k < 5; k++) {
@@ -537,8 +583,8 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
       // Nodes.
       nodes.forEach((p, i) => {
         const r = p.r * px;
-        if (galaxy && p.kind === "memory") return;
-        ctx.globalAlpha = lit(i) ? 1 : topic >= 0 && !inTopic(i) ? 0.08 : 0.15;
+        if (p.kind === "memory" && (detail <= 0 || !seen(p))) return;
+        ctx.globalAlpha = (lit(i) ? 1 : topic >= 0 && !inTopic(i) ? 0.08 : 0.15) * (p.kind === "memory" ? detail : 1);
         if (p.kind === "agent") {
           // A hexagon station with a lit core.
           ctx.beginPath();
@@ -776,10 +822,11 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
         topic = drag.topic;
         hotTopic = -1;
         follow = true;
+        zoom.k = 0;
         setHover(null);
       } else if (drag && !drag.moved) {
         if (focus >= 0) focus = -1;
-        else if (topic >= 0) { topic = -1; follow = true; }
+        else if (topic >= 0) { topic = -1; follow = true; zoom.k = 0; }
       }
       drag = null;
       if (still) draw();
@@ -787,13 +834,18 @@ export function MemoryGraph({ graph, onOpen }: { graph: Graph; onOpen: (id: stri
     const wheel = (e: WheelEvent) => {
       e.preventDefault();
       follow = false;
-      view.k = Math.max(0.3, Math.min(3, view.k * (e.deltaY < 0 ? 1.1 : 0.9)));
+      const r = el.getBoundingClientRect();
+      zoom.ax = e.clientX - r.left - w / 2;
+      zoom.ay = e.clientY - r.top - h / 2;
+      // Lines (Firefox) and pages scroll in bigger units than pixels.
+      const dy = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? h : 1);
+      zoom.k = Math.max(fitK * 0.5, Math.min(4, (zoom.k || view.k) * Math.exp(-Math.max(-120, Math.min(120, dy)) * 0.0022)));
       if (still) draw();
     };
     const esc = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       if (focus >= 0) focus = -1;
-      else if (topic >= 0) { topic = -1; follow = true; }
+      else if (topic >= 0) { topic = -1; follow = true; zoom.k = 0; }
       else return;
       if (still) draw();
     };
