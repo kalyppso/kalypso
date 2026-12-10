@@ -1,0 +1,34 @@
+/* Astryx components read their own tokens. Point them at KALYPSO's theme
+   variables so every built-in and custom theme (styles.css, appearance.ts)
+   styles them too. Astryx ships its CSS in cascade layers, so these
+   unlayered rules win over the neutral theme's values. */
+[data-astryx-theme] {
+  color-scheme: inherit; /* follow the app's theme, not the OS */
+  --font-family-body: var(--font);
+  --font-family-heading: var(--font);
+  --font-family-code: var(--mono);
+  --font-size-base: 13px;
+
+  --color-background-body: var(--bg);
+  --color-background-surface: var(--surface);
+  --color-background-card: var(--surface-2);
+  --color-background-muted: var(--hover);
+  --color-border: var(--border);
+  --color-border-control: var(--border-strong);
+  --color-border-emphasized: var(--border-strong);
+  --color-text-primary: var(--text);
+  --color-text-secondary: var(--text-2);
+  --color-text-accent: var(--accent-hi);
+  --color-accent: var(--accent);
+  --color-on-accent: var(--accent-fg);
+  --color-neutral: var(--card-2);
+  --color-icon-primary: var(--text);
+  --color-icon-secondary: var(--text-2);
+  --color-text-disabled: var(--text-3);
+  --color-background-popover: var(--surface-2);
+  --color-overlay: var(--overlay);
+
+  --radius-inner: var(--radius-sm);
+  --radius-element: var(--radius);
+  --radius-container: calc(var(--radius) + 4px);
+}

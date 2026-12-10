@@ -1,7 +1,7 @@
 import type { Agent } from "./types";
 import { sanitizePrefs } from "./prefs";
 import { setTerminalPrefs } from "./components/shell";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type JSX } from "react";
 import { revealWindow } from "./window";
 import { WindowControls } from "./components/WindowControls";
 import { ApprovalPrompt } from "./components/ApprovalPrompt";

@@ -9,7 +9,7 @@
    on the white theme). Status uses the same palette: running is the accent, warnings are grey,
    errors are drawn inverted so they still stand out without red. */
 :root,
-[data-theme="black"] {
+[data-kalypso-theme="black"] {
   color-scheme: dark;
   --bg: #000000;
   --surface: #000000;
@@ -31,7 +31,7 @@
   --pop-shadow: 0 16px 40px -16px rgba(0, 0, 0, 0.8);
 }
 
-[data-theme="white"] {
+[data-kalypso-theme="white"] {
   color-scheme: light;
   --bg: #ffffff;
   --surface: #ffffff;
@@ -54,7 +54,7 @@
 }
 
 /* Blossom: a soft pink page with plum text and a rose accent. Still flat: tints, no gradients. */
-[data-theme="blossom"] {
+[data-kalypso-theme="blossom"] {
   color-scheme: light;
   --bg: #fdf1f5;
   --surface: #fdf1f5;
@@ -77,14 +77,14 @@
 }
 
 /* Cards are filled, not outlined: a tint of the text colour over the page, so every theme gets them for free. */
-:root, [data-theme] {
+:root, [data-kalypso-theme] {
   --card: color-mix(in srgb, var(--text) 5%, var(--page-bg));
   --card-2: color-mix(in srgb, var(--text) 8%, var(--page-bg));
   --card-3: color-mix(in srgb, var(--text) 11%, var(--page-bg));
 }
 
 /* Custom: the user picks bg, text and accent; every other surface is mixed from them. */
-[data-theme="custom"] {
+[data-kalypso-theme="custom"] {
   --surface: var(--bg);
   --surface-2: color-mix(in srgb, var(--text) 5%, var(--bg));
   --hover: color-mix(in srgb, var(--text) 8%, var(--bg));
@@ -131,7 +131,7 @@ body {
   -webkit-font-smoothing: antialiased;
   overflow: hidden;
 }
-button, input, select, textarea { font: inherit; color: inherit; }
+@layer reset { button, input, select, textarea { font: inherit; color: inherit; } }
 h1, h2, h3 { margin: 0; font-weight: 600; }
 h1 { font-size: 22px; letter-spacing: -0.02em; line-height: 1.25; }
 h2 { font-size: 14px; letter-spacing: -0.01em; }
