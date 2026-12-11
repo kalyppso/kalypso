@@ -37,6 +37,8 @@ const LITELLM_PROVIDERS: [(&str, &str); 10] = [
 const MIN_FETCHED: usize = 100;
 /// $ per million tokens. The cheapest chat models cost twice this; less is a mistake, or worse.
 const MIN_PRICE: f64 = 0.01;
+/// Far above any real price. An infinite one would turn into a cost of $0.
+const MAX_PRICE: f64 = 1e5;
 /// The least a cached token can cost next to a plain one. The best real discount is 0.02.
 const MIN_CACHE_SHARE: f64 = 0.01;
 const MAX_LIST: usize = 32 << 20;
@@ -129,7 +131,7 @@ impl Table {
                     continue;
                 }
                 // $ per token there, $ per million here.
-                let rate = |k: &str| v.get(k).and_then(|x| x.as_f64()).filter(|x| x.is_finite() && *x >= 0.0).map(|x| x * 1e6);
+                let rate = |k: &str| v.get(k).and_then(|x| x.as_f64()).map(|x| x * 1e6).filter(|x| (0.0..=MAX_PRICE).contains(x));
                 let (Some(input), Some(output)) = (rate("input_cost_per_token"), rate("output_cost_per_token")) else { continue };
                 // A rate too good to be true is left out, and the plain input price counts.
                 let cached = |k: &str| rate(k).filter(|x| *x > 0.0 && *x >= input * MIN_CACHE_SHARE).or(Some(input));
@@ -319,6 +321,7 @@ mod tests {
             "groq/odd": {"litellm_provider": "groq", "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6,
                 "cache_read_input_token_cost": 1e-12, "cache_creation_input_token_cost": 1e-12,
                 "input_cost_per_token_above_200k_tokens": 1e-12, "output_cost_per_token_above_200k_tokens": 1e-12},
+            "groq/endless": {"litellm_provider": "groq", "mode": "chat", "input_cost_per_token": 1e305, "output_cost_per_token": 1e305},
             "groq/*": {"litellm_provider": "groq", "mode": "chat", "input_cost_per_token": 1e-12, "output_cost_per_token": 1e-12},
             "deepseek-chat": {"litellm_provider": "deepseek", "mode": "chat", "input_cost_per_token": 1e-12, "output_cost_per_token": 1e-12},
             "whisper-1": {"litellm_provider": "openai", "mode": "audio_transcription", "input_cost_per_token": 1.0, "output_cost_per_token": 1.0},
@@ -342,7 +345,7 @@ mod tests {
         assert!(t.find("gpt-5").unwrap().input > 0.0, "a paid model never becomes free");
         assert_eq!(t.find("deepseek-chat"), Table::builtin().find("deepseek-chat"), "nor nearly free");
         assert!(
-            t.find("free").is_none() && t.find("almost-free").is_none() && t.find("anything-else").is_none(),
+            t.find("free").is_none() && t.find("almost-free").is_none() && t.find("endless").is_none() && t.find("anything-else").is_none(),
             "unknown models stay unpriced"
         );
         let odd = t.find("odd").unwrap();
