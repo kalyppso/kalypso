@@ -22,38 +22,73 @@ pub const AGENT_DELTA: &str = "agent://delta";
 /// A namespace's Board changed (src/task.rs); the payload is the namespace.
 pub const TASK_CHANGED: &str = "task://changed";
 
-/// Follow the container engine's event stream for the life of the app,
-/// reconnecting with backoff if the engine restarts.
-/// Emitted when a container engine connects after KALYPSO started.
+/// The container engine connected, went away or is being started; the payload is its kind,
+/// "none" or "starting".
 pub const ENGINE: &str = "core://engine";
 
-/// While no container engine is connected, look for one every few seconds. When one answers,
-/// prepare every namespace's network, start watching sandbox events and tell the UI.
+/// Follow the container engine for the life of the app. Every few seconds: while one is
+/// connected, check it still answers; while none is, look for one. When one connects, prepare
+/// every namespace's network and watch its events. Either way, the sandboxes' stored status is
+/// corrected (#197) and the UI told.
 pub fn spawn_engine_watcher(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
+        let mut was: Option<bool> = None;
+        let mut events: Option<tauri::async_runtime::JoinHandle<()>> = None;
+        // Once per launch, so a machine you stop while KALYPSO is open stays stopped.
+        let mut may_start_podman = true;
         loop {
             let state = app.state::<AppState>();
-            if state.rt.available() {
-                return;
+            let rt = &state.rt;
+            let up = if rt.available() { !rt.disconnect_dead().await } else { rt.reconnect().await || rt.available() };
+            if was != Some(up) {
+                if let Some(e) = events.take() {
+                    e.abort();
+                }
+                if up {
+                    tracing::info!(runtime = %rt.kind(), "container engine connected");
+                    for n in crate::ns::list(&state.db).unwrap_or_default() {
+                        if let Err(e) = rt.ensure_network(&n.id).await {
+                            tracing::warn!(ns = %n.id, error = %e, "could not prepare namespace network");
+                        }
+                    }
+                    events = Some(spawn_sandbox_watcher(app.clone()));
+                } else {
+                    tracing::warn!("no container engine answers");
+                }
+                match crate::sandbox::reconcile(&state.db, rt).await {
+                    Ok(changed) => changed.iter().for_each(|ev| emit_status(&app, ev)),
+                    Err(e) => tracing::warn!(error = %e, "could not update sandbox statuses"),
+                }
+                // At startup the UI reads the engine from `core_info`.
+                if was.is_some() {
+                    let _ = app.emit(ENGINE, rt.state());
+                }
+                was = Some(up);
             }
-            if state.rt.reconnect().await {
-                let kind = state.rt.kind();
-                tracing::info!(runtime = %kind, "container engine connected");
-                for n in crate::ns::list(&state.db).unwrap_or_default() {
-                    if let Err(e) = state.rt.ensure_network(&n.id).await {
-                        tracing::warn!(ns = %n.id, error = %e, "could not prepare namespace network");
+            if !up && may_start_podman {
+                may_start_podman = false;
+                if wants(&app, "startPodman") && crate::sandbox::oci::podman_machine_stopped().await {
+                    tracing::info!("starting the Podman machine");
+                    rt.set_starting(true);
+                    let _ = app.emit(ENGINE, rt.state());
+                    let started = crate::sandbox::oci::start_podman_machine().await;
+                    rt.set_starting(false);
+                    match started {
+                        Ok(()) => continue, // connect now
+                        Err(e) => {
+                            tracing::warn!(error = %e, "could not start the Podman machine");
+                            let _ = app.emit(ENGINE, rt.state());
+                        }
                     }
                 }
-                spawn_sandbox_watcher(app.clone());
-                let _ = app.emit(ENGINE, &kind);
-                return;
             }
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
     });
 }
 
-pub fn spawn_sandbox_watcher(app: AppHandle) {
+/// Follow the engine's event stream, reconnecting with backoff if it ends.
+fn spawn_sandbox_watcher(app: AppHandle) -> tauri::async_runtime::JoinHandle<()> {
     tauri::async_runtime::spawn(async move {
         let mut backoff = Duration::from_secs(1);
         loop {
@@ -71,16 +106,18 @@ pub fn spawn_sandbox_watcher(app: AppHandle) {
             tokio::time::sleep(backoff).await;
             backoff = (backoff * 2).min(Duration::from_secs(30));
         }
-    });
+    })
+}
+
+fn emit_status(app: &AppHandle, ev: &SandboxStatusEvent) {
+    if let Err(e) = app.emit(SANDBOX_STATUS, ev) {
+        tracing::warn!(error = %e, "could not emit sandbox status");
+    }
 }
 
 fn forward(app: &AppHandle, ev: SandboxStatusEvent) {
     match crate::sandbox::apply_event(&app.state::<AppState>().db, &ev) {
-        Ok(true) => {
-            if let Err(e) = app.emit(SANDBOX_STATUS, &ev) {
-                tracing::warn!(error = %e, "could not emit sandbox status");
-            }
-        }
+        Ok(true) => emit_status(app, &ev),
         Ok(false) => {} // Already known, or a sandbox this database no longer has.
         Err(e) => tracing::warn!(error = %e, "could not record sandbox status"),
     }

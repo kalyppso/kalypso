@@ -1,6 +1,7 @@
 //! Sandboxes: KALYPSO's records and rules, independent of the engine.
 //! Engine work goes through a [`SandboxProvider`]; see `provider.rs`.
 
+pub mod host_bridge;
 pub mod oci;
 pub mod provider;
 
@@ -70,6 +71,8 @@ pub struct SandboxStatusEvent {
 #[derive(Clone)]
 pub struct Runtime {
     providers: Arc<std::sync::RwLock<Vec<Arc<dyn SandboxProvider>>>>,
+    /// KALYPSO is starting the Podman machine right now (#194).
+    starting: Arc<std::sync::atomic::AtomicBool>,
 }
 
 const NO_ENGINE: &str =
@@ -109,12 +112,29 @@ impl Runtime {
         true
     }
 
+    /// Forget the providers that no longer answer, so [`Runtime::reconnect`] looks again.
+    /// True when that leaves none. One slow answer isn't an engine that's gone: ask twice.
+    pub async fn disconnect_dead(&self) -> bool {
+        let mut dead = Vec::new();
+        for p in self.all() {
+            if !p.alive().await && !p.alive().await {
+                dead.push(p);
+            }
+        }
+        if dead.is_empty() {
+            return false;
+        }
+        let mut list = self.providers.write().unwrap();
+        list.retain(|p| !dead.iter().any(|d| Arc::ptr_eq(p, d)));
+        list.is_empty()
+    }
+
     pub fn none() -> Self {
         Self::with(Vec::new())
     }
 
     pub fn with(providers: Vec<Arc<dyn SandboxProvider>>) -> Self {
-        Self { providers: Arc::new(std::sync::RwLock::new(providers)) }
+        Self { providers: Arc::new(std::sync::RwLock::new(providers)), starting: Arc::default() }
     }
 
     fn all(&self) -> Vec<Arc<dyn SandboxProvider>> {
@@ -124,6 +144,22 @@ impl Runtime {
     /// Kind of the default provider ("docker", "podman", …), or "none".
     pub fn kind(&self) -> String {
         self.all().first().map(|p| p.info().kind).unwrap_or_else(|| "none".into())
+    }
+
+    pub fn starting(&self) -> bool {
+        self.starting.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_starting(&self, on: bool) {
+        self.starting.store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// [`Self::kind`] for the UI, which also shows "starting".
+    pub fn state(&self) -> String {
+        if !self.available() && self.starting() {
+            return "starting".into();
+        }
+        self.kind()
     }
 
     pub fn available(&self) -> bool {
@@ -441,6 +477,33 @@ pub async fn namespace_ip(rt: &Runtime, ns: &str, id: &str) -> Result<Option<Str
     rt.default_provider()?.address(ns, id).await
 }
 
+/// Bring every sandbox's stored status in line with the engines, and return what changed (#197).
+/// With no engine to run it nothing is running, whatever was stored; a connected engine is asked.
+/// A sandbox whose engine answers with an error keeps its status: that isn't an answer.
+pub async fn reconcile(db: &Db, rt: &Runtime) -> Result<Vec<SandboxStatusEvent>> {
+    let mut changed = Vec::new();
+    for ns in crate::ns::list(db)? {
+        for sb in list(db, &ns.id)? {
+            let status = match provider_for(rt, &sb) {
+                Err(_) if ["running", "paused"].contains(&sb.status.as_str()) => "stopped",
+                Err(_) => continue,
+                Ok(p) => match p.status(&ns.id, &sb.id).await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        tracing::warn!(sandbox = %sb.name, error = %e, "could not read the sandbox's status");
+                        continue;
+                    }
+                },
+            };
+            let ev = SandboxStatusEvent { ns: ns.id.clone(), id: sb.id, status: status.into() };
+            if apply_event(db, &ev)? {
+                changed.push(ev);
+            }
+        }
+    }
+    Ok(changed)
+}
+
 /// Record a status reported by a provider. Unknown ids (already deleted here) are ignored.
 pub fn apply_event(db: &Db, ev: &SandboxStatusEvent) -> Result<bool> {
     let n = db.with(|c| {
@@ -475,6 +538,8 @@ pub(crate) mod tests {
         boxes: std::sync::Mutex<std::collections::HashMap<String, &'static str>>,
         pub(crate) exits: std::sync::Mutex<std::collections::VecDeque<(i64, String)>>,
         pub(crate) execs: std::sync::Mutex<Vec<Vec<String>>>,
+        /// The engine went away.
+        gone: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait::async_trait]
@@ -537,6 +602,9 @@ pub(crate) mod tests {
         async fn address(&self, _: &str, _: &str) -> Result<Option<String>> {
             Ok(None)
         }
+        async fn alive(&self) -> bool {
+            !self.gone.load(std::sync::atomic::Ordering::SeqCst)
+        }
         fn watch(&self) -> Result<BoxStream<'static, SandboxStatusEvent>> {
             Ok(stream::empty().boxed())
         }
@@ -553,6 +621,34 @@ pub(crate) mod tests {
         rt.providers.write().unwrap().push(Arc::new(FakeProvider::default()));
         assert!(supervisor_copy.available(), "clones share the list");
         assert_eq!(supervisor_copy.kind(), "fake");
+    }
+
+    #[tokio::test]
+    async fn a_lost_engine_stops_its_sandboxes_until_it_is_back() {
+        let fake = Arc::new(FakeProvider::default());
+        let rt = Runtime::with(vec![fake.clone()]);
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| Ok(c.execute("INSERT INTO namespaces (id, name) VALUES ('lab','lab')", [])?)).unwrap();
+        let isolated = |n: &str| NewSandbox { network: "isolated".into(), ..spec(n) };
+        let up = create(&db, &rt, "lab", isolated("up")).await.unwrap().id;
+        let down = create(&db, &rt, "lab", isolated("down")).await.unwrap().id;
+        start(&db, &rt, "lab", &up).await.unwrap();
+        let status = |id: &str| get(&db, "lab", id).unwrap().status;
+
+        assert!(!rt.disconnect_dead().await, "it answers");
+        assert!(reconcile(&db, &rt).await.unwrap().is_empty(), "nothing to correct");
+
+        fake.gone.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(rt.disconnect_dead().await);
+        assert!(!rt.available());
+        let changed = reconcile(&db, &rt).await.unwrap();
+        assert_eq!(changed.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), [up.as_str()]);
+        assert_eq!((status(&up).as_str(), status(&down).as_str()), ("stopped", "stopped"));
+
+        // Back, with the sandbox still running: its real state returns.
+        rt.providers.write().unwrap().push(fake);
+        reconcile(&db, &rt).await.unwrap();
+        assert_eq!((status(&up).as_str(), status(&down).as_str()), ("running", "stopped"));
     }
 
     #[tokio::test]
