@@ -35,6 +35,10 @@ const LITELLM_PROVIDERS: [(&str, &str); 10] = [
     ("openrouter", "openrouter/"),
 ];
 const MIN_FETCHED: usize = 100;
+/// $ per million tokens. The cheapest chat models cost twice this; less is a mistake, or worse.
+const MIN_PRICE: f64 = 0.01;
+/// The least a cached token can cost next to a plain one. The best real discount is 0.02.
+const MIN_CACHE_SHARE: f64 = 0.01;
 const MAX_LIST: usize = 32 << 20;
 const REFRESH_EVERY: Duration = Duration::from_secs(24 * 3600);
 
@@ -95,7 +99,7 @@ impl Table {
         for (name, price) in fetched.models {
             let believable = match t.models.get(&name) {
                 Some(was) => price.input >= was.input / 10.0 && price.output >= was.output / 10.0,
-                None => price.input > 0.0 && price.output > 0.0,
+                None => price.input >= MIN_PRICE && price.output >= MIN_PRICE,
             };
             if believable {
                 t.models.insert(name, price);
@@ -127,16 +131,18 @@ impl Table {
                 // $ per token there, $ per million here.
                 let rate = |k: &str| v.get(k).and_then(|x| x.as_f64()).filter(|x| x.is_finite() && *x >= 0.0).map(|x| x * 1e6);
                 let (Some(input), Some(output)) = (rate("input_cost_per_token"), rate("output_cost_per_token")) else { continue };
+                // A rate too good to be true is left out, and the plain input price counts.
+                let cached = |k: &str| rate(k).filter(|x| *x > 0.0 && *x >= input * MIN_CACHE_SHARE).or(Some(input));
                 let long = rate("input_cost_per_token_above_200k_tokens").zip(rate("output_cost_per_token_above_200k_tokens"));
                 t.models.insert(
                     name.to_string(),
                     Price {
                         input,
                         output,
-                        cache_read: rate("cache_read_input_token_cost").filter(|x| *x > 0.0).or(Some(input)),
-                        cache_write: rate("cache_creation_input_token_cost").filter(|x| *x > 0.0).or(Some(input)),
+                        cache_read: cached("cache_read_input_token_cost"),
+                        cache_write: cached("cache_creation_input_token_cost"),
                         cache_write_1h: None,
-                        long_context: long.filter(|(i, o)| *i > 0.0 && *o > 0.0).map(|(input, output)| LongContext {
+                        long_context: long.filter(|(i, o)| *i >= input && *o >= output).map(|(input, output)| LongContext {
                             above: 200_000,
                             input,
                             output,
@@ -309,6 +315,10 @@ mod tests {
             "gpt-5": {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 0.0, "output_cost_per_token": 0.0},
             "claude-opus-5-5": {"litellm_provider": "openrouter", "mode": "chat", "input_cost_per_token": 1.0, "output_cost_per_token": 1.0},
             "groq/free": {"litellm_provider": "groq", "mode": "chat", "input_cost_per_token": 0.0, "output_cost_per_token": 0.0},
+            "groq/almost-free": {"litellm_provider": "groq", "mode": "chat", "input_cost_per_token": 1e-12, "output_cost_per_token": 1e-12},
+            "groq/odd": {"litellm_provider": "groq", "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6,
+                "cache_read_input_token_cost": 1e-12, "cache_creation_input_token_cost": 1e-12,
+                "input_cost_per_token_above_200k_tokens": 1e-12, "output_cost_per_token_above_200k_tokens": 1e-12},
             "groq/*": {"litellm_provider": "groq", "mode": "chat", "input_cost_per_token": 1e-12, "output_cost_per_token": 1e-12},
             "deepseek-chat": {"litellm_provider": "deepseek", "mode": "chat", "input_cost_per_token": 1e-12, "output_cost_per_token": 1e-12},
             "whisper-1": {"litellm_provider": "openai", "mode": "audio_transcription", "input_cost_per_token": 1.0, "output_cost_per_token": 1.0},
@@ -331,7 +341,12 @@ mod tests {
         assert_eq!(t.find("m1").unwrap().cache_read, Some(1.0), "no discount unless the list says so");
         assert!(t.find("gpt-5").unwrap().input > 0.0, "a paid model never becomes free");
         assert_eq!(t.find("deepseek-chat"), Table::builtin().find("deepseek-chat"), "nor nearly free");
-        assert!(t.find("free").is_none() && t.find("anything-else").is_none(), "unknown models stay unpriced");
+        assert!(
+            t.find("free").is_none() && t.find("almost-free").is_none() && t.find("anything-else").is_none(),
+            "unknown models stay unpriced"
+        );
+        let odd = t.find("odd").unwrap();
+        assert_eq!((odd.cache_read, odd.cache_write, &odd.long_context), (Some(1.0), Some(1.0), &None));
         assert_eq!(t.find("claude-opus-5-5"), Table::builtin().find("claude-opus-5-5"));
         assert!(Table::from_litellm(&serde_json::json!({})).is_err() && Table::from_litellm(&serde_json::json!([])).is_err());
     }
