@@ -133,6 +133,9 @@ function Preferences() {
             {APPROVAL_TIMEOUTS.map((m) => <option key={m} value={m}>{m === 1 ? "1 minute" : m === 60 ? "1 hour" : `${m} minutes`}</option>)}
           </select>
         </Setting>
+        <Setting title="Refresh model prices" desc="Once a day, download LiteLLM's public price list from GitHub, so new models count toward budgets. Your pricing.toml still wins.">
+          <Toggle on={p.refreshPrices} onChange={(v) => set({ refreshPrices: v })} label="Refresh model prices" />
+        </Setting>
         <Setting title="Show code by default" desc="When off, configs, manifests and policy specs stay hidden until you open them.">
           <Toggle on={state.showCode} onChange={(v) => dispatch({ type: "showCode", value: v })} label="Show code by default" />
         </Setting>

@@ -348,6 +348,22 @@ pub fn run() {
                 }
             });
         }
+        // Prices of other providers' models (#138), checked hourly and downloaded once a day.
+        {
+            let (app, gw) = (app.handle().clone(), gw.clone());
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    if events::wants(&app, "refreshPrices") {
+                        match gw.pricing.refresh().await {
+                            Ok(Some(models)) => tracing::info!(models, "model prices refreshed"),
+                            Ok(None) => {}
+                            Err(e) => tracing::warn!(error = %e, "could not refresh model prices; the last ones stay"),
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+                }
+            });
+        }
         // GitHub accounts (#100): checked as KALYPSO starts, then hourly, so a revoked token
         // shows "Reconnect" and expiring ones are refreshed before they lapse.
         let github = github::GitHub::default();

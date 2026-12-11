@@ -425,13 +425,14 @@ fn replace_all(hay: &[u8], needle: &[u8], with: &[u8]) -> Vec<u8> {
 }
 
 /// Whether a model request opens a conversation: nothing the model said is in it yet. Both the
-/// Anthropic and the OpenAI formats carry the history in `messages`; a request without one is
-/// treated as a new conversation.
+/// Anthropic and the OpenAI formats carry the history in `messages`, the Responses API in `input`;
+/// a request without either is treated as a new conversation.
 pub(crate) fn starts_conversation(body: &serde_json::Value) -> bool {
-    match body.get("messages").and_then(|m| m.as_array()) {
-        Some(messages) => !messages.iter().any(|m| m.get("role").and_then(|r| r.as_str()) == Some("assistant")),
-        None => true,
-    }
+    let said = |m: &serde_json::Value| {
+        m.get("role").and_then(|r| r.as_str()) == Some("assistant")
+            || matches!(m.get("type").and_then(|t| t.as_str()), Some("reasoning" | "function_call"))
+    };
+    !["messages", "input"].iter().filter_map(|k| body.get(*k)?.as_array()).flatten().any(said)
 }
 
 /// A model request the gateway refused because a budget was reached.

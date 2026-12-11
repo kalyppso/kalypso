@@ -238,6 +238,21 @@ fn sandbox_keys_rotate() {
     assert!(list_keys(&db, "work").unwrap().is_empty());
 }
 
+#[test]
+fn a_conversation_under_way_is_known_in_every_format() {
+    let user = serde_json::json!({"role": "user", "content": "hi"});
+    for (body, starts) in [
+        (serde_json::json!({"messages": [user]}), true),
+        (serde_json::json!({"messages": [user, {"role": "assistant", "content": "yes"}]}), false),
+        (serde_json::json!({"input": "hi"}), true),
+        (serde_json::json!({"input": [user]}), true),
+        (serde_json::json!({"input": [user, {"type": "reasoning"}, {"type": "function_call"}]}), false),
+        (serde_json::json!({}), true),
+    ] {
+        assert_eq!(starts_conversation(&body), starts, "{body}");
+    }
+}
+
 #[tokio::test]
 async fn budgets_pause_and_downgrade_before_forwarding() {
     let mut e = env().await;
