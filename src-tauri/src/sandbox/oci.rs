@@ -166,11 +166,15 @@ impl OciProvider {
             _ => return, // No relay yet, or not running: starting it comes back here.
         };
         let Some(ip) = host_gateway_ip(&hosts) else { return };
+        // Any other address is either the engine's own, which it forwards to loopback itself, or
+        // one that other computers may reach.
+        if !super::host_bridge::on_wsl_adapter(ip).await {
+            tracing::info!(%ip, "the engine's host address isn't the WSL adapter's; not listening there");
+            return;
+        }
         for port in [crate::gateway::sandbox_port(), crate::egress::tcp_port()].into_iter().flatten() {
             match super::host_bridge::open(ip, port).await {
                 Ok(()) => {}
-                // Not our address: the engine forwards it to loopback itself.
-                Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => {}
                 Err(e) => tracing::warn!(
                     %ip, port, error = %e,
                     "sandboxes may not reach KALYPSO; turn on user-mode networking: podman machine set --user-mode-networking"

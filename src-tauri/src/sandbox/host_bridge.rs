@@ -22,14 +22,35 @@ fn lan_address() -> Option<IpAddr> {
     s.local_addr().ok().map(|a| a.ip())
 }
 
+/// Whether `ip` is this computer's end of the WSL network: the only adapter worth listening on.
+/// Windows calls it "vEthernet (WSL)" or "vEthernet (WSL (Hyper-V firewall))".
+#[cfg(windows)]
+pub async fn on_wsl_adapter(ip: IpAddr) -> bool {
+    let ask = format!("(Get-NetIPAddress -IPAddress '{ip}' -ErrorAction SilentlyContinue).InterfaceAlias");
+    let mut cmd = tokio::process::Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &ask]).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    cmd.creation_flags(0x0800_0000); // no console window
+    match tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output()).await {
+        Ok(Ok(out)) => String::from_utf8_lossy(&out.stdout).trim().starts_with("vEthernet (WSL"),
+        _ => false,
+    }
+}
+
+/// Only Windows needs a way in.
+#[cfg(not(windows))]
+pub async fn on_wsl_adapter(_: IpAddr) -> bool {
+    false
+}
+
 /// Listen on `ip:port` and pipe each connection to `127.0.0.1:port`. Does nothing when that is
 /// already open. Fails when `ip` isn't an address of this computer (the engine forwards it
-/// itself then), and refuses the address the local network sees.
+/// itself then), and refuses public addresses and the one the local network sees.
 pub async fn open(ip: IpAddr, port: u16) -> std::io::Result<()> {
-    if ip.is_unspecified() || Some(ip) == lan_address() {
+    let private = ip.is_loopback() || matches!(ip, IpAddr::V4(v4) if v4.is_private());
+    if !private || Some(ip) == lan_address() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            format!("{ip} is this computer's address on the local network; KALYPSO won't listen there"),
+            format!("other computers may reach {ip}, so KALYPSO won't listen there"),
         ));
     }
     let addr = SocketAddr::new(ip, port);
@@ -94,6 +115,9 @@ mod tests {
         if let Some(lan) = lan_address().filter(|a| !a.is_loopback()) {
             assert_eq!(open(lan, 0).await.unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
         }
-        assert!(open("192.0.2.7".parse().unwrap(), 0).await.is_err());
+        for public in ["8.8.8.8", "2001:db8::1", "::"] {
+            assert_eq!(open(public.parse().unwrap(), 0).await.unwrap_err().kind(), std::io::ErrorKind::PermissionDenied, "{public}");
+        }
+        assert_eq!(open("10.255.255.1".parse().unwrap(), 0).await.unwrap_err().kind(), std::io::ErrorKind::AddrNotAvailable);
     }
 }

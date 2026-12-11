@@ -59,6 +59,12 @@ pub fn spawn_engine_watcher(app: AppHandle) {
                     Ok(changed) => changed.iter().for_each(|ev| emit_status(&app, ev)),
                     Err(e) => tracing::warn!(error = %e, "could not update sandbox statuses"),
                 }
+                // Sandboxes that kept running may hold secrets changed or revoked meanwhile.
+                if up && was == Some(false) {
+                    for n in crate::ns::list(&state.db).unwrap_or_default() {
+                        crate::sandbox::redeliver_running(&state.db, &state.vault, rt, &n.id).await;
+                    }
+                }
                 // At startup the UI reads the engine from `core_info`.
                 if was.is_some() {
                     let _ = app.emit(ENGINE, rt.state());

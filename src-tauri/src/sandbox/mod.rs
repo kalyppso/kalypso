@@ -359,9 +359,15 @@ pub async fn stop(db: &Db, rt: &Runtime, ns: &str, id: &str) -> Result<SandboxRe
 
 pub async fn remove(db: &Db, rt: &Runtime, ns: &str, id: &str) -> Result<()> {
     let rec = get(db, ns, id)?;
-    // If the provider is gone (engine uninstalled), still let the record be deleted.
-    if let Ok(p) = provider_for(rt, &rec) {
-        p.remove(ns, id).await?;
+    // If the provider is gone (engine stopped or uninstalled), still let the record be deleted, and
+    // remove the sandbox itself when its engine is back.
+    match provider_for(rt, &rec) {
+        Ok(p) => p.remove(ns, id).await?,
+        Err(_) => {
+            let mut owed = owed_removals(db)?;
+            owed.push((rec.runtime.clone(), ns.into(), id.into()));
+            db.set_setting(OWED, &serde_json::json!(owed))?;
+        }
     }
     db.with(|c| Ok(c.execute("DELETE FROM sandboxes WHERE id = ?1", [id])?))?;
     db.audit(Some(ns), "user", "sandbox.delete", &rec.name)
@@ -477,10 +483,40 @@ pub async fn namespace_ip(rt: &Runtime, ns: &str, id: &str) -> Result<Option<Str
     rt.default_provider()?.address(ns, id).await
 }
 
+/// Sandboxes deleted here while their engine was away: (provider kind, namespace, id).
+const OWED: &str = "sandbox.owed_removals";
+
+fn owed_removals(db: &Db) -> Result<Vec<(String, String, String)>> {
+    Ok(db.setting(OWED)?.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default())
+}
+
+/// Remove what was deleted while its engine was away. What still fails is kept for next time.
+async fn pay_removals(db: &Db, rt: &Runtime) -> Result<()> {
+    let owed = owed_removals(db)?;
+    if owed.is_empty() {
+        return Ok(());
+    }
+    let mut left = Vec::new();
+    for (kind, ns, id) in owed {
+        let done = match rt.provider(&kind) {
+            Ok(p) => p.remove(&ns, &id).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = done {
+            tracing::warn!(sandbox = %id, error = %e, "could not remove a deleted sandbox yet");
+            left.push((kind, ns, id));
+        }
+    }
+    db.set_setting(OWED, &serde_json::json!(left))
+}
+
 /// Bring every sandbox's stored status in line with the engines, and return what changed (#197).
 /// With no engine to run it nothing is running, whatever was stored; a connected engine is asked.
 /// A sandbox whose engine answers with an error keeps its status: that isn't an answer.
 pub async fn reconcile(db: &Db, rt: &Runtime) -> Result<Vec<SandboxStatusEvent>> {
+    if rt.available() {
+        pay_removals(db, rt).await?;
+    }
     let mut changed = Vec::new();
     for ns in crate::ns::list(db)? {
         for sb in list(db, &ns.id)? {
@@ -645,10 +681,15 @@ pub(crate) mod tests {
         assert_eq!(changed.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), [up.as_str()]);
         assert_eq!((status(&up).as_str(), status(&down).as_str()), ("stopped", "stopped"));
 
+        // Deleted while the engine is away: the record goes now, the sandbox when it can.
+        remove(&db, &rt, "lab", &down).await.unwrap();
+        assert!(fake.boxes.lock().unwrap().contains_key(&down));
+
         // Back, with the sandbox still running: its real state returns.
-        rt.providers.write().unwrap().push(fake);
+        rt.providers.write().unwrap().push(fake.clone());
         reconcile(&db, &rt).await.unwrap();
-        assert_eq!((status(&up).as_str(), status(&down).as_str()), ("running", "stopped"));
+        assert_eq!(status(&up), "running");
+        assert!(!fake.boxes.lock().unwrap().contains_key(&down) && owed_removals(&db).unwrap().is_empty());
     }
 
     #[tokio::test]
