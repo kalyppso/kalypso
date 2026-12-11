@@ -87,13 +87,17 @@ impl Table {
     }
 
     /// [`Self::builtin`] with a downloaded list between the two: newer than the release for other
-    /// providers, under the hand-checked Claude prices. A model the release charges for is never
-    /// taken as free, since a cost of $0 slips past every budget.
+    /// providers, under the hand-checked Claude prices. Budgets rest on these numbers, so a
+    /// download can't make a model free (one only it knows stays unpriced, which a namespace can
+    /// refuse) or cut a price the release knows to less than a tenth.
     fn builtin_with(fetched: Table) -> Self {
         let mut t = Self::parse(PROVIDERS_TOML).expect("provider pricing parses");
         for (name, price) in fetched.models {
-            let was_paid = t.models.get(&name).is_some_and(|p| p.input > 0.0 || p.output > 0.0);
-            if !(was_paid && (price.input <= 0.0 || price.output <= 0.0)) {
+            let believable = match t.models.get(&name) {
+                Some(was) => price.input >= was.input / 10.0 && price.output >= was.output / 10.0,
+                None => price.input > 0.0 && price.output > 0.0,
+            };
+            if believable {
                 t.models.insert(name, price);
             }
         }
@@ -114,6 +118,8 @@ impl Table {
                     || text("mode") != Some("chat")
                     || key.starts_with("ft:")
                     || name.starts_with("claude")
+                    // `prefix*` is the price files' own pattern, never a model.
+                    || name.contains('*')
                     || t.models.contains_key(name)
                 {
                     continue;
@@ -127,7 +133,7 @@ impl Table {
                     Price {
                         input,
                         output,
-                        cache_read: rate("cache_read_input_token_cost").or(Some(input)),
+                        cache_read: rate("cache_read_input_token_cost").filter(|x| *x > 0.0).or(Some(input)),
                         cache_write: rate("cache_creation_input_token_cost").filter(|x| *x > 0.0).or(Some(input)),
                         cache_write_1h: None,
                         long_context: long.filter(|(i, o)| *i > 0.0 && *o > 0.0).map(|(input, output)| LongContext {
@@ -302,6 +308,9 @@ mod tests {
                 "cache_read_input_token_cost": 7.5e-8, "input_cost_per_token_above_200k_tokens": 6e-7, "output_cost_per_token_above_200k_tokens": 5e-6},
             "gpt-5": {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 0.0, "output_cost_per_token": 0.0},
             "claude-opus-5-5": {"litellm_provider": "openrouter", "mode": "chat", "input_cost_per_token": 1.0, "output_cost_per_token": 1.0},
+            "groq/free": {"litellm_provider": "groq", "mode": "chat", "input_cost_per_token": 0.0, "output_cost_per_token": 0.0},
+            "groq/*": {"litellm_provider": "groq", "mode": "chat", "input_cost_per_token": 1e-12, "output_cost_per_token": 1e-12},
+            "deepseek-chat": {"litellm_provider": "deepseek", "mode": "chat", "input_cost_per_token": 1e-12, "output_cost_per_token": 1e-12},
             "whisper-1": {"litellm_provider": "openai", "mode": "audio_transcription", "input_cost_per_token": 1.0, "output_cost_per_token": 1.0},
             "azure/x": {"litellm_provider": "azure", "mode": "chat", "input_cost_per_token": 1.0, "output_cost_per_token": 1.0},
         });
@@ -321,6 +330,8 @@ mod tests {
         assert_eq!(new.long_context.as_ref().map(|l| l.above), Some(200_000));
         assert_eq!(t.find("m1").unwrap().cache_read, Some(1.0), "no discount unless the list says so");
         assert!(t.find("gpt-5").unwrap().input > 0.0, "a paid model never becomes free");
+        assert_eq!(t.find("deepseek-chat"), Table::builtin().find("deepseek-chat"), "nor nearly free");
+        assert!(t.find("free").is_none() && t.find("anything-else").is_none(), "unknown models stay unpriced");
         assert_eq!(t.find("claude-opus-5-5"), Table::builtin().find("claude-opus-5-5"));
         assert!(Table::from_litellm(&serde_json::json!({})).is_err() && Table::from_litellm(&serde_json::json!([])).is_err());
     }
