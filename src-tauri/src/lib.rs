@@ -177,6 +177,7 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
         ipc::agent_session,
         ipc::agent_continue_from,
         ipc::mcp_list,
+        ipc::mcp_health,
         ipc::mcp_assign,
         ipc::skill_list,
         ipc::skill_save,

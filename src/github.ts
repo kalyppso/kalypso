@@ -1,6 +1,5 @@
 // Finding skills in public GitHub repositories, for the Add from GitHub flow.
 // Unauthenticated GitHub API: 60 requests an hour per IP, plenty for browsing.
-// Installing a skill's files into sandboxes is the skills registry's job (#24).
 
 export interface RepoRef {
   owner: string;
@@ -15,6 +14,61 @@ export interface FoundSkill {
   path: string;
   name: string;
   description: string;
+  /** The SKILL.md itself. */
+  content: string;
+  /** Other files in its folder. Agents get the SKILL.md only. */
+  others: number;
+}
+
+/** Where KALYPSO's own skills live. */
+export const OFFICIAL: RepoRef = { owner: "kalyppso", repo: "skills", path: "skills", ref: "main" };
+
+/** What an installed skill records: `owner/repo/folder@commit`. */
+export const sourceOf = (f: SkillLookup, s: FoundSkill) => `${f.owner}/${f.repo}${s.path ? `/${s.path}` : ""}@${f.sha}`;
+
+/** The repository and folder a recorded source came from, or null for a file or a pasted skill. */
+export function parseSource(source: string): (RepoRef & { sha: string }) | null {
+  const m = /^([^@\s]+)@([0-9a-f]{40})$/.exec(source);
+  const ref = m && parseRepo(m[1]);
+  return ref ? { owner: ref.owner, repo: ref.repo, path: ref.path, sha: m[2] } : null;
+}
+
+/** A name agents can use: lowercase letters, digits and dashes. */
+export const skillSlug = (name: string) => name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64);
+
+/** The newest version of one skill at its source, or null if it isn't there any more. */
+export async function latestSkill(from: RepoRef): Promise<{ found: SkillLookup; skill: FoundSkill } | null> {
+  const official = from.owner === OFFICIAL.owner && from.repo === OFFICIAL.repo;
+  const found = await lookupSkills({ ...from, ref: official ? OFFICIAL.ref : undefined });
+  const skill = found.skills.find((s) => s.path === from.path);
+  return skill ? { found, skill } : null;
+}
+
+export interface DiffLine {
+  kind: "same" | "add" | "del";
+  text: string;
+}
+
+/** A line diff (longest common subsequence). Fine for a SKILL.md, which is at most 100 KB. */
+export function diffLines(before: string, after: string): DiffLine[] {
+  const a = before.replace(/\r\n/g, "\n").split("\n");
+  const b = after.replace(/\r\n/g, "\n").split("\n");
+  // Only what is between the common start and end needs comparing.
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start++;
+  let end = 0;
+  while (end < a.length - start && end < b.length - start && a[a.length - 1 - end] === b[b.length - 1 - end]) end++;
+  const x = a.slice(start, a.length - end);
+  const y = b.slice(start, b.length - end);
+  const lcs = Array.from({ length: x.length + 1 }, () => new Uint32Array(y.length + 1));
+  for (let i = x.length - 1; i >= 0; i--) for (let j = y.length - 1; j >= 0; j--) lcs[i][j] = x[i] === y[j] ? lcs[i + 1][j + 1] + 1 : Math.max(lcs[i + 1][j], lcs[i][j + 1]);
+  const out: DiffLine[] = a.slice(0, start).map((text) => ({ kind: "same", text }));
+  for (let i = 0, j = 0; i < x.length || j < y.length; ) {
+    if (i < x.length && j < y.length && x[i] === y[j]) { out.push({ kind: "same", text: x[i++] }); j++; }
+    else if (i < x.length && (j >= y.length || lcs[i + 1][j] >= lcs[i][j + 1])) out.push({ kind: "del", text: x[i++] });
+    else out.push({ kind: "add", text: y[j++] });
+  }
+  return [...out, ...a.slice(a.length - end).map((text): DiffLine => ({ kind: "same", text }))];
 }
 
 export interface SkillLookup {
@@ -99,8 +153,10 @@ export async function lookupSkills(ref: RepoRef): Promise<SkillLookup> {
     files.map(async (f) => {
       const dir = f.path.includes("/") ? f.path.slice(0, f.path.lastIndexOf("/")) : "";
       const raw = await fetch(`https://raw.githubusercontent.com/${ref.owner}/${ref.repo}/${commit.sha}/${f.path}`);
-      const text = raw.ok ? await raw.text() : "";
-      return { path: dir, ...readSkillMd(text, dir.split("/").pop() || ref.repo) };
+      if (!raw.ok) throw new Error(`GitHub answered ${raw.status} for ${f.path}.`);
+      const content = await raw.text();
+      const others = tree.tree.filter((t) => t.type === "blob" && t.path !== f.path && dir && t.path.startsWith(`${dir}/`)).length;
+      return { path: dir, content, others, ...readSkillMd(content, dir.split("/").pop() || ref.repo) };
     }),
   );
   return { owner: ref.owner, repo: ref.repo, ref: use, sha: commit.sha, skills: skills.sort((a, b) => a.path.localeCompare(b.path)) };

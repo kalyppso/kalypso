@@ -989,6 +989,13 @@ pub async fn agent_attach(s: State<'_, AppState>, ns: String, id: String, name: 
 
 // MCP servers (#25): tools for agents.
 
+/// Which MCP servers answer, as the running agents that have them see it (#25).
+#[tauri::command]
+pub fn mcp_health(s: State<'_, AppState>, ns: String) -> Result<Vec<crate::agent::supervisor::McpHealth>> {
+    ensure_ns(&s, &ns)?;
+    s.agents.mcp_health(&ns)
+}
+
 #[tauri::command]
 pub fn mcp_list(s: State<'_, AppState>, ns: String) -> Result<Vec<crate::mcp::McpServer>> {
     ensure_ns(&s, &ns)?;

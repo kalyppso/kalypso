@@ -51,6 +51,25 @@ pub struct AgentDelta {
     pub text: String,
 }
 
+/// One MCP server, as an agent's runner reports it: whether it answers `tools/list`.
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize, TS)]
+#[ts(export)]
+pub struct McpStatus {
+    pub name: String,
+    pub ok: bool,
+    pub tools: u32,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export)]
+pub struct McpHealth {
+    /// The agent it runs for.
+    pub agent: String,
+    pub status: McpStatus,
+}
+
 /// A running (or restarting) agent.
 struct Live {
     ns: String,
@@ -75,6 +94,8 @@ pub struct Supervisor {
     /// Kept apart from `updates`, so a burst of tokens can never push a stored event out of a
     /// slow listener's queue.
     deltas: tokio::sync::broadcast::Sender<AgentDelta>,
+    /// How running agents' MCP servers are doing, by agent (#25).
+    mcp: Mutex<HashMap<String, Vec<McpStatus>>>,
     backoff: Duration,
 }
 
@@ -92,8 +113,21 @@ impl Supervisor {
             live: Mutex::default(),
             updates: tokio::sync::broadcast::channel(512).0,
             deltas: tokio::sync::broadcast::channel(256).0,
+            mcp: Mutex::default(),
             backoff,
         })
+    }
+
+    /// How the namespace's MCP servers are doing, as its running agents see them.
+    pub fn mcp_health(&self, ns: &str) -> Result<Vec<McpHealth>> {
+        let seen = self.mcp.lock().unwrap();
+        Ok(super::list(&self.db, ns)?
+            .into_iter()
+            .flat_map(|a| {
+                let servers = seen.get(&a.id).cloned().unwrap_or_default();
+                servers.into_iter().map(move |status| McpHealth { agent: a.name.clone(), status })
+            })
+            .collect())
     }
 
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<AgentUpdate> {
@@ -261,6 +295,12 @@ impl Supervisor {
                     let _ = self.deltas.send(d);
                     continue;
                 }
+                if ev.kind == "mcp" {
+                    if let Ok(servers) = serde_json::from_str(&ev.text) {
+                        self.mcp.lock().unwrap().insert(agent.id.clone(), servers);
+                    }
+                    continue;
+                }
                 last = self.event(&agent, &run_id, ev.kind, &ev.text).unwrap_or(last);
                 // A finished task leaves the agent running, waiting for the next message.
                 if ev.kind == "result" {
@@ -268,6 +308,7 @@ impl Supervisor {
                 }
             }
             *live.input.lock().await = None;
+            self.mcp.lock().unwrap().remove(&agent.id);
 
             // The engine may need a moment to report the exit code.
             let mut code = None;

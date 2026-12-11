@@ -1327,6 +1327,7 @@ mod parity {
         ("kx_undo", "Undo is the user's"),
         ("provider_save", "provider keys come from the user"),
         ("provider_remove", "provider keys come from the user"),
+        ("mcp_health", "shown in Toolkit"),
         ("skill_save", "adding code agents run is the user's"),
         ("skill_delete", "removing skills is the user's"),
         ("mcp_save", "adding servers agents run is the user's"),
