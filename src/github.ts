@@ -49,7 +49,8 @@ export interface DiffLine {
   text: string;
 }
 
-/** A line diff (longest common subsequence). Fine for a SKILL.md, which is at most 100 KB. */
+/** A line diff (longest common subsequence). When too much changed to compare, all old lines are
+ *  shown as removed and all new ones as added. */
 export function diffLines(before: string, after: string): DiffLine[] {
   const a = before.replace(/\r\n/g, "\n").split("\n");
   const b = after.replace(/\r\n/g, "\n").split("\n");
@@ -60,6 +61,10 @@ export function diffLines(before: string, after: string): DiffLine[] {
   while (end < a.length - start && end < b.length - start && a[a.length - 1 - end] === b[b.length - 1 - end]) end++;
   const x = a.slice(start, a.length - end);
   const y = b.slice(start, b.length - end);
+  if (x.length * y.length > MAX_DIFF) {
+    const all = (kind: DiffLine["kind"], lines: string[]) => lines.map((text): DiffLine => ({ kind, text }));
+    return [...all("same", a.slice(0, start)), ...all("del", x), ...all("add", y), ...all("same", a.slice(a.length - end))];
+  }
   const lcs = Array.from({ length: x.length + 1 }, () => new Uint32Array(y.length + 1));
   for (let i = x.length - 1; i >= 0; i--) for (let j = y.length - 1; j >= 0; j--) lcs[i][j] = x[i] === y[j] ? lcs[i + 1][j + 1] + 1 : Math.max(lcs[i + 1][j], lcs[i][j + 1]);
   const out: DiffLine[] = a.slice(0, start).map((text) => ({ kind: "same", text }));
@@ -80,6 +85,11 @@ export interface SkillLookup {
   sha: string;
   skills: FoundSkill[];
 }
+
+/** The largest SKILL.md the core takes (src-tauri/src/skills.rs). */
+const MAX_SKILL = 100 * 1024;
+/** Lines compared against lines before a diff gives up on finding what moved. */
+const MAX_DIFF = 4_000_000;
 
 const NAME = /^[A-Za-z0-9_.-]+$/;
 
@@ -142,7 +152,7 @@ export async function lookupSkills(ref: RepoRef): Promise<SkillLookup> {
     use = await api<{ tag_name: string }>(`/repos/${ref.owner}/${ref.repo}/releases/latest`).then((r) => r.tag_name).catch(() => repo.default_branch);
   }
   const commit = await api<{ sha: string }>(`/repos/${ref.owner}/${ref.repo}/commits/${encodeURIComponent(use)}`);
-  const tree = await api<{ tree: { path: string; type: string }[]; truncated: boolean }>(
+  const tree = await api<{ tree: { path: string; type: string; size?: number }[]; truncated: boolean }>(
     `/repos/${ref.owner}/${ref.repo}/git/trees/${commit.sha}?recursive=1`,
   );
   const prefix = ref.path ? `${ref.path}/` : "";
@@ -152,6 +162,7 @@ export async function lookupSkills(ref: RepoRef): Promise<SkillLookup> {
   const skills = await Promise.all(
     files.map(async (f) => {
       const dir = f.path.includes("/") ? f.path.slice(0, f.path.lastIndexOf("/")) : "";
+      if ((f.size ?? 0) > MAX_SKILL) throw new Error(`${f.path} is larger than ${MAX_SKILL / 1024} KB, the most a skill can be.`);
       const raw = await fetch(`https://raw.githubusercontent.com/${ref.owner}/${ref.repo}/${commit.sha}/${f.path}`);
       if (!raw.ok) throw new Error(`GitHub answered ${raw.status} for ${f.path}.`);
       const content = await raw.text();

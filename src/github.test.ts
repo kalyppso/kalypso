@@ -22,5 +22,7 @@ describe("skills from GitHub", () => {
     expect(show("a\nb\nc", "a\nx\nc\nd")).toBe(" a|-b|+x| c|+d");
     expect(show("a\r\nb", "a\nb")).toBe(" a| b");
     expect(show("a\na", "a")).toBe(" a|-a");
+    const long = (c: string) => Array.from({ length: 5000 }, (_, i) => c + i).join("\n");
+    expect(diffLines(long("a"), long("b")).map((l) => l.kind).filter((k, i, all) => k !== all[i - 1])).toEqual(["del", "add"]);
   });
 });

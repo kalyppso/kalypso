@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { connectMcp, resultText, toolName, watchMcp } from "./mcp.mjs";
+import { connectMcp, listAll, resultText, toolName, watchMcp } from "./mcp.mjs";
 
 const sdk = path.join(path.dirname(fileURLToPath(import.meta.url)), "node_modules/@modelcontextprotocol/sdk/dist/esm");
 const SERVER = `
@@ -34,6 +34,7 @@ test("a server's tools become the agent's, and its health is checked", async () 
   assert.deepEqual(mcp.tools.map((t) => t.name), ["mcp__calc__add", "mcp__calc__die"]);
   const add = mcp.tools[0];
   assert.deepEqual(add.policy({ a: 1 }), { kind: "mcp", tool: "mcp__calc__add", content: '{"a":1}' });
+  assert.ok(add.policy({ a: "x".repeat(9000) + "END" }).content.endsWith('END"}'), "rules see all of it");
   assert.equal(await add.run({ a: 40 }), "42");
   const [calc, gone] = await mcp.check();
   assert.deepEqual(calc, { name: "calc", ok: true, tools: 2 });
@@ -72,4 +73,11 @@ test("health is reported when it changes", async () => {
   await new Promise((r) => setTimeout(r, 60));
   stop();
   assert.deepEqual(seen.map((e) => JSON.parse(e.text)[0].ok), [true, false]);
+});
+
+test("a list of tools that never ends is given up on", async () => {
+  const pages = (tools, wait = 0) => ({ listTools: async () => { await new Promise((r) => setTimeout(r, wait)); return { tools, nextCursor: "again" }; } });
+  await assert.rejects(listAll(pages([]), 5000), /doesn't end/);
+  await assert.rejects(listAll(pages(Array(300).fill({})), 5000), /more than 500 tools/);
+  await assert.rejects(listAll(pages([], 20), 50), /within 0.05 s/);
 });

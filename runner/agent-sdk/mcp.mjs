@@ -13,7 +13,9 @@ const START_MS = 60_000;
 const CHECK_MS = 15_000;
 const CALL_MS = 600_000;
 
-const clip = (v) => JSON.stringify(v ?? {}).slice(0, 4000);
+/** A server that keeps sending pages, or thousands of tools, is broken or hostile. */
+const MAX_PAGES = 50;
+const MAX_TOOLS = 500;
 
 /** Function names are at most 64 characters of [A-Za-z0-9_-] in the OpenAI format. */
 export function toolName(server, tool, taken = new Set()) {
@@ -36,16 +38,21 @@ function transport(s) {
   return new Kind(new URL(s.url), { requestInit: { headers: s.headers } });
 }
 
-/** Every page of a server's tools. */
-async function listAll(client, timeout) {
+/** Every page of a server's tools, within `ms` for all of them. */
+export async function listAll(client, ms) {
+  const until = Date.now() + ms;
   const tools = [];
   let cursor;
-  do {
-    const page = await client.listTools(cursor ? { cursor } : {}, { timeout });
+  for (let n = 0; n < MAX_PAGES; n++) {
+    const left = until - Date.now();
+    if (left <= 0) throw new Error(`its tools weren't listed within ${ms / 1000} s`);
+    const page = await client.listTools(cursor ? { cursor } : {}, { timeout: left });
     tools.push(...page.tools);
+    if (tools.length > MAX_TOOLS) throw new Error(`it has more than ${MAX_TOOLS} tools`);
+    if (!page.nextCursor) return tools;
     cursor = page.nextCursor;
-  } while (cursor);
-  return tools;
+  }
+  throw new Error("its list of tools doesn't end");
 }
 
 /**
@@ -71,8 +78,10 @@ export async function connectMcp(servers = {}) {
       name,
       description: (t.description || t.title || t.name).slice(0, 1024),
       parameters: t.inputSchema ?? { type: "object", properties: {} },
-      policy: (a) => ({ kind: "mcp", tool: `mcp__${server}__${t.name}`, content: clip(a) }),
-      summary: (a) => clip(a),
+      // All of it: rules must see what the server will. KALYPSO refuses a check that is too large,
+      // and a refused check blocks the call.
+      policy: (a) => ({ kind: "mcp", tool: `mcp__${server}__${t.name}`, content: JSON.stringify(a ?? {}) }),
+      summary: (a) => JSON.stringify(a ?? {}),
       run: async (a) => resultText(await client.callTool({ name: t.name, arguments: a }, undefined, { timeout: CALL_MS, resetTimeoutOnProgress: true })),
     };
   }));
@@ -88,13 +97,16 @@ export async function connectMcp(servers = {}) {
 /** Report server health now and every minute (`read` returns the list), when it changed. */
 export function watchMcp(read, emit, every = 60_000) {
   let last = "";
+  let busy = false;
   const look = async () => {
+    if (busy) return;
+    busy = true;
     try {
       const servers = await read();
       const now = JSON.stringify(servers);
       if (now !== last) emit({ t: "mcp", text: now });
       last = now;
-    } catch { /* asked again in a minute */ }
+    } catch { /* asked again in a minute */ } finally { busy = false; }
   };
   look();
   const timer = setInterval(look, every);
