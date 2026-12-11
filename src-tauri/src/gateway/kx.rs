@@ -1301,6 +1301,8 @@ mod parity {
         ("gateway_key_revoke", "gateway keys are credentials"),
         ("pricing_models", "the price table behind Spend"),
         ("policy_events", "the rule log, on the Rules page"),
+        ("policy_judge", "which model judges the rules, in Settings"),
+        ("policy_judge_set", "kalypso can't pick who judges it"),
         ("policy_pending", "kalypso can't see or answer approvals"),
         ("policy_decide", "kalypso can't answer its own approvals"),
         ("sandbox_providers", "container engines on the user's machine"),
