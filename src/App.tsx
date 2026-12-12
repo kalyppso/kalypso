@@ -231,7 +231,8 @@ export function App() {
         <div className="main">
           <Topbar />
           {state.ambient && <Spider />}
-          <main className="content">
+          {/* Covered by the tools layer while it is open: out of the tab order and out of reach of keys. */}
+          <main className="content" inert={state.toolsOpen}>
             {/* Remount on namespace or view change so per-view state never leaks across namespaces. */}
             <div className="page" key={`${state.ns}-${state.view}`}>
               <PageBoundary page={state.view}>

@@ -59,6 +59,27 @@ export function ToolsLayer() {
   const tab = currentToolTab(state);
   const [activePane, setActivePane] = useState<Record<string, string>>({});
   const newTab = usePopover();
+  const layer = useRef<HTMLElement>(null);
+  const cameFrom = useRef<HTMLElement | null>(null);
+
+  // The layer covers the page, so keys must follow it: opening moves focus into the active pane
+  // (its shell, or its address field), and closing gives focus back to where it was. Without this,
+  // what you type after Ctrl ` lands in whatever field was focused on the page underneath.
+  useEffect(() => {
+    if (!open) return;
+    cameFrom.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const frame = requestAnimationFrame(() => {
+      const pane = layer.current?.querySelector<HTMLElement>("[data-current] .term-pane.active") ?? layer.current?.querySelector<HTMLElement>("[data-current] .term-pane");
+      (pane?.querySelector<HTMLElement>(".xterm-helper-textarea, .term-pane > :not(.term-head) input") ?? layer.current)?.focus();
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      const back = cameFrom.current;
+      cameFrom.current = null;
+      // Only when focus is still in the layer (or nowhere): a click elsewhere while closing wins.
+      if (back?.isConnected && (document.activeElement === document.body || layer.current?.contains(document.activeElement))) back.focus();
+    };
+  }, [open]);
 
   const all = tab ? panesOf(tab.layout) : [];
   const activeId = tab && all.some((p) => p.id === activePane[tab.id]) ? activePane[tab.id] : all[0]?.id;
@@ -115,7 +136,7 @@ export function ToolsLayer() {
   const label = (t: ToolTab) => [...new Set(panesOf(t.layout).map(toolOf))].map((k) => toolDef(k).label).join(" · ");
 
   return (
-    <section className={`tools ${open ? "open" : ""}`} aria-hidden={!open} aria-label="Tools">
+    <section ref={layer} tabIndex={-1} className={`tools ${open ? "open" : ""}`} aria-hidden={!open} inert={!open} aria-label="Tools">
       <header className="tools-head">
         <div className="tools-tabs" role="tablist">
           {tabs.map((t) => {
@@ -148,7 +169,7 @@ export function ToolsLayer() {
       </header>
       <div className="tools-body">
         {tabs.map((t) => (
-          <div key={t.id} className="tools-page" style={{ display: t.id === tab?.id ? "flex" : "none" }}>
+          <div key={t.id} className="tools-page" data-current={t.id === tab?.id || undefined} style={{ display: t.id === tab?.id ? "flex" : "none" }}>
             <Node node={t.layout} activeId={activeId ?? ""} onActivate={setActive} onSplit={splitPane} onClose={closePane} onTool={setTool}
               onRatio={(id, ratio) => saveLayout(update(t.layout, id, (n) => (n.kind === "split" ? { ...n, ratio } : n)))}
               onSandbox={(id, sandboxId) => saveLayout(update(t.layout, id, (n) => (n.kind === "pane" ? { ...n, sandboxId } : n)))} />

@@ -371,13 +371,26 @@ function TaskPanel({ board, task, onClose }: { board: Board; task: Task; onClose
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
+  // The panel is drawn after the page in the document, so Tab would cross the whole board to reach
+  // it. Opening a task moves focus to the panel; closing gives it back to the card it was opened from.
+  // The card is read while rendering, before the panel of a task opened earlier hands focus back.
+  const panel = useRef<HTMLElement>(null);
+  const [openedFrom] = useState(() => (document.activeElement instanceof HTMLElement ? document.activeElement : null));
+  useEffect(() => {
+    if (!host) return;
+    panel.current?.focus();
+    return () => {
+      if (openedFrom?.isConnected && (document.activeElement === document.body || panel.current?.contains(document.activeElement))) openedFrom.focus();
+    };
+  }, [host]);
+
   const tooLong = description.length > MAX_DESCRIPTION;
 
   return (
     <>
       <span ref={anchor} hidden />
       {host && createPortal(
-        <aside className="side-panel" aria-label="Task details">
+        <aside ref={panel} tabIndex={-1} className="side-panel" aria-label="Task details">
           <div className="side-panel-head">
             <span className="dot" style={{ background: column?.dot }} />
             <select className="side-panel-status" value={task.status} onChange={(e) => board.move(task.id, e.target.value as TaskStatus)} aria-label="Status">

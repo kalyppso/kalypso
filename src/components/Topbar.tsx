@@ -11,7 +11,7 @@ export function Topbar() {
   const themePop = usePopover();
 
   return (
-    <header className="topbar" data-tauri-drag-region>
+    <header className="topbar" data-tauri-drag-region inert={state.toolsOpen}>
       {state.prefs.sidebarPosition !== "top" && (
         <button
           className="btn ghost icon"

@@ -7,6 +7,8 @@
   opacity: 0; transform: translateY(18px) scale(0.985); visibility: hidden; pointer-events: none;
   transition: opacity 0.16s ease-in, transform 0.2s ease-in, visibility 0s 0.2s;
 }
+/* The layer and the task panel take focus when they open so keys follow them; they are not controls. */
+.tools:focus, .side-panel:focus { outline: none; }
 .tools.open { opacity: 1; transform: none; visibility: visible; pointer-events: auto; transition: none; animation: tools-in 0.42s var(--spring); }
 @keyframes tools-in { from { opacity: 0; transform: translateY(28px) scale(0.97); } }
 
