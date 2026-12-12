@@ -34,7 +34,8 @@ COPY --from=server /usr/local/bin/kalypso-server /usr/local/bin/
 COPY --from=ui /src/dist /usr/share/kalypso/web
 # Not root. The data folder and its socket folder belong to this user, so a new volume
 # mounted there starts out owned by it too.
-RUN useradd --system --uid 10001 --user-group --home-dir /var/lib/kalypso --shell /usr/sbin/nologin kalypso \
+RUN groupadd --system --gid 10001 kalypso \
+    && useradd --system --uid 10001 --gid 10001 --home-dir /var/lib/kalypso --shell /usr/sbin/nologin kalypso \
     && install -d -o kalypso -g kalypso -m 0700 /var/lib/kalypso \
     && install -d -o kalypso -g kalypso -m 0755 /var/lib/kalypso/run
 USER kalypso
