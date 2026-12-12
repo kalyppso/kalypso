@@ -33,6 +33,28 @@ test("a small window is summarized before it is full, in the middle of one task"
   }
 });
 
+test("a long task in a later message of a small window is cut mid-task too", () => {
+  const window = 8_192;
+  const limits = thresholds(window, {});
+  const size = resultLimit(window, 20_000);
+  let msgs = [{ role: "system", content: "s".repeat(4000) }];
+  for (const q of ["first", "second"]) msgs.push({ role: "user", content: q }, { role: "assistant", content: `done ${q}` });
+  msgs.push({ role: "user", content: "third, long" });
+  let summaries = 0;
+  for (let i = 0; i < 60; i++) {
+    msgs.push({ ...call(`c${i}`, "bash"), content: "thinking ".repeat(40) }, result(`c${i}`, size));
+    if (estimate(msgs) >= limits.clearAt) msgs = clearToolResults(msgs, limits.keep).messages;
+    if (estimate(msgs) >= limits.compactAt) {
+      const at = tailStart(msgs, undefined, limits.compactAt);
+      assert.ok(at > 1, "there is something to summarize");
+      msgs = afterSummary(msgs[0], "Goal: x", msgs.slice(at));
+      summaries++;
+    }
+    assert.ok(estimate(msgs) < window, `step ${i}: ${estimate(msgs)} tokens`);
+  }
+  assert.ok(summaries < 30, `${summaries} summaries`);
+});
+
 test("big windows hit the cost limit, small ones the share of the window", () => {
   assert.deepEqual(thresholds(1_000_000, {}), { clearAt: 100_000, compactAt: 150_000, keep: 6 });
   assert.deepEqual(thresholds(8_192, {}), { clearAt: 4_915, compactAt: 6_553, keep: 2 });

@@ -209,6 +209,9 @@ pub struct Pricing {
     path: Option<PathBuf>,
     /// The last downloaded list.
     fetched: Mutex<Option<BTreeMap<String, Price>>>,
+    /// Whether the downloaded list applies: off with "Refresh model prices", so a list from
+    /// before you turned it off can't hide newer prices that come with a release.
+    use_fetched: std::sync::atomic::AtomicBool,
     state: Mutex<(Option<SystemTime>, std::sync::Arc<Table>)>,
 }
 
@@ -219,21 +222,45 @@ impl Pricing {
         if !path.exists() {
             std::fs::write(&path, DEFAULT_TOML)?;
         }
-        let fetched = std::fs::read(dir.join("prices.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
-        let p = Self { path: Some(path), fetched: Mutex::new(fetched), state: Mutex::new((None, std::sync::Arc::new(Table::builtin()))) };
+        let list = dir.join("prices.json");
+        // A list downloaded before this build was installed is older than the prices built in.
+        let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        let stale = matches!((mtime(&list), std::env::current_exe().ok().and_then(|e| mtime(&e))), (Some(l), Some(b)) if l < b);
+        let fetched = if stale { None } else { std::fs::read(&list).ok().and_then(|b| serde_json::from_slice(&b).ok()) };
+        let p = Self {
+            path: Some(path),
+            fetched: Mutex::new(fetched),
+            use_fetched: true.into(),
+            state: Mutex::new((None, std::sync::Arc::new(Table::builtin()))),
+        };
         p.table();
         Ok(p)
     }
 
     /// Built-in defaults only (tests).
     pub fn builtin() -> Self {
-        Self { path: None, fetched: Mutex::new(None), state: Mutex::new((None, std::sync::Arc::new(Table::builtin()))) }
+        Self {
+            path: None,
+            fetched: Mutex::new(None),
+            use_fetched: true.into(),
+            state: Mutex::new((None, std::sync::Arc::new(Table::builtin()))),
+        }
     }
 
     fn base(&self) -> Table {
+        if !self.use_fetched.load(std::sync::atomic::Ordering::Relaxed) {
+            return Table::builtin();
+        }
         match self.fetched.lock().expect("pricing mutex poisoned").clone() {
             Some(models) => Table::builtin_with(Table { models }),
             None => Table::builtin(),
+        }
+    }
+
+    /// Follow the "Refresh model prices" setting: when it's off, the downloaded list is ignored.
+    pub fn use_downloaded(&self, on: bool) {
+        if self.use_fetched.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
+            self.state.lock().expect("pricing mutex poisoned").0 = None;
         }
     }
 
@@ -261,7 +288,9 @@ impl Pricing {
         let table = Table::from_litellm(&serde_json::from_slice(&body).map_err(|e| e.to_string())?)?;
         let n = table.models.len();
         let json = serde_json::to_vec(&table.models).map_err(|e| e.to_string())?;
-        std::fs::write(&file, json).map_err(|e| e.to_string())?;
+        // Write then rename, so a crash never leaves half a list that looks fresh.
+        let part = file.with_extension("json.part");
+        std::fs::write(&part, json).and_then(|_| std::fs::rename(&part, &file)).map_err(|e| e.to_string())?;
         *self.fetched.lock().expect("pricing mutex poisoned") = Some(table.models);
         // Read again at the next request, with the user's file still on top.
         self.state.lock().expect("pricing mutex poisoned").0 = None;

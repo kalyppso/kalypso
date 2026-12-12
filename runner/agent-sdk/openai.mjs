@@ -405,7 +405,7 @@ async function manageContext() {
     emit({ t: "status", text: `Cleared ${c.cleared} old tool result${c.cleared === 1 ? "" : "s"} to stay within the context (about ${kTokens(c.freed)} tokens freed; KALYPSO keeps the full history)` });
   }
   if (used < LIMITS.compactAt) return;
-  const start = tailStart(messages);
+  const start = tailStart(messages, undefined, LIMITS.compactAt);
   if (start < 0) return;
   save();
   emit({ t: "status", text: `Summarizing the conversation to carry on (about ${kTokens(used)} tokens of ${kTokens(WINDOW)})` });
