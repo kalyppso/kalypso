@@ -124,6 +124,8 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
         ipc::policy_events,
         ipc::secret_grants,
         ipc::secret_grant_revoke,
+        ipc::policy_judge,
+        ipc::policy_judge_set,
         ipc::policy_pending,
         ipc::policy_decide,
         ipc::sandbox_providers,

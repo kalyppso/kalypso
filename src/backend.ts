@@ -37,6 +37,7 @@ import type { ApprovalRequest } from "./bindings/ApprovalRequest";
 import type { NewPolicy } from "./bindings/NewPolicy";
 import type { Policy as PolicyRecord } from "./bindings/Policy";
 import type { PolicyEvent as PolicyEventRecord } from "./bindings/PolicyEvent";
+import type { JudgeStatus } from "./bindings/JudgeStatus";
 import type { PolicyPatch } from "./bindings/PolicyPatch";
 import type { GatewayInfo } from "./bindings/GatewayInfo";
 import type { Prompt } from "./bindings/Prompt";
@@ -142,6 +143,9 @@ export const api = {
   policyUpdate: (ns: string, id: string, patch: PolicyPatch) => invoke<PolicyRecord>("policy_update", { ns, id, patch }),
   policyDelete: (ns: string, id: string) => invoke<void>("policy_delete", { ns, id }),
   policyEvents: (ns: string, limit = 200) => invoke<PolicyEventRecord[]>("policy_events", { ns, limit }),
+  policyJudge: (ns: string) => invoke<JudgeStatus>("policy_judge", { ns }),
+  /** An empty model goes back to the default. */
+  policyJudgeSet: (ns: string, model: string) => invoke<JudgeStatus>("policy_judge_set", { ns, model }),
   policyPending: (ns: string) => invoke<ApprovalRequest[]>("policy_pending", { ns }),
   policyDecide: (ns: string, id: string, approve: boolean, remember: boolean) => invoke<void>("policy_decide", { ns, id, approve, remember }),
   termOpen: (ns: string, sandboxId: string, pane: string, rows: number, cols: number) => invoke<void>("term_open", { ns, sandboxId, pane, rows, cols }),

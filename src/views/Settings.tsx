@@ -7,7 +7,8 @@ import { useCallback, useEffect, useState } from "react";
 import { api, errorMessage, isLive } from "../backend";
 import type { AuditEntry } from "../bindings/AuditEntry";
 import { Check, Cpu, Database, Palette, RefreshCw, ScrollText, SlidersHorizontal, User } from "lucide-react";
-import { ProvidersSection } from "../components/Providers";
+import { ProvidersSection, modelLabel, useModelChoices, useProviders } from "../components/Providers";
+import type { JudgeStatus } from "../bindings/JudgeStatus";
 import { DataSettings } from "../components/DataSettings";
 import "../styles/pages.css";
 import { DEFAULT_APPEARANCE, useStore, useToast, type Action } from "../store";
@@ -86,6 +87,32 @@ export function SettingsView() {
   );
 }
 
+/** Which model checks this namespace's plain-language policies (#91). */
+function JudgeSetting() {
+  const { state } = useStore();
+  const toast = useToast();
+  const [judge, setJudge] = useState<JudgeStatus | null>(null);
+  useEffect(() => { setJudge(null); api.policyJudge(state.ns).then(setJudge).catch(() => {}); }, [state.ns]);
+  const { connected } = useProviders();
+  const choices = useModelChoices(connected);
+  const listed = choices.some((c) => c.models.some((m) => m.id === judge?.model));
+  const pick = (model: string) => api.policyJudgeSet(state.ns, model).then(setJudge).catch((e) => toast(errorMessage(e), "err"));
+  return (
+    <Setting title="Policy judge" desc={`The model that checks plain-language policies in ${state.ns}. A small, fast one is best: it runs before every call they cover.${judge?.problem ? ` Not working now: ${judge.problem}.` : ""}`}>
+      <select className="select" value={judge?.model ?? ""} disabled={!judge} onChange={(e) => pick(e.target.value)} style={{ width: 200 }} aria-label="Policy judge">
+        <option value="">{judge && !judge.model && judge.using ? `Default (${modelLabel(judge.using)})` : "Default"}</option>
+        {judge?.model && !listed && <option value={judge.model}>{judge.model}</option>}
+        {choices.map((c) => (
+          <optgroup key={c.provider.id} label={c.provider.name}>
+            {c.loading && <option disabled>Loading models…</option>}
+            {c.models.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+          </optgroup>
+        ))}
+      </select>
+    </Setting>
+  );
+}
+
 function Preferences() {
   const { state, dispatch } = useStore();
   const toast = useToast();
@@ -136,6 +163,7 @@ function Preferences() {
         <Setting title="Start Podman" desc="On Windows and macOS, start Podman's machine when KALYPSO opens and no container engine is running.">
           <Toggle on={p.startPodman} onChange={(v) => set({ startPodman: v })} label="Start Podman" />
         </Setting>
+        {live && <JudgeSetting />}
         <Setting title="Show code by default" desc="When off, configs, manifests and policy specs stay hidden until you open them.">
           <Toggle on={state.showCode} onChange={(v) => dispatch({ type: "showCode", value: v })} label="Show code by default" />
         </Setting>
