@@ -12,4 +12,13 @@ last_error: string | null,
 /**
  * The secret a webhook's signature is made with, by name, for the receiver's side.
  */
-signing_secret: string | null, };
+signing_secret: string | null, 
+/**
+ * Slack or Discord only: a bot token is saved, so approvals sent here carry buttons.
+ */
+answers: boolean, 
+/**
+ * Chat accounts (Slack member IDs, Discord user IDs) linked to this KALYPSO user: the only
+ * ones whose presses count.
+ */
+approvers: Array<string>, };

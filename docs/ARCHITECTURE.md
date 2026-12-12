@@ -259,7 +259,7 @@ Users write a policy in plain language ("Never force-push to main"). It is store
 Checks run in Rust, block before approve before warn.
 
 **Check endpoint.** Agent runtimes call `POST /_kalypso/policy/check` on the gateway (TCP or the sandbox socket, authenticated with the sandbox's gateway key) with the tool call before running it, and get `allow` or `deny` with a reason to show the agent.
-- `approve` holds the response, shows an approval prompt in the app plus a desktop notification, and waits for the user. With no answer in 10 minutes the call is denied.
+- `approve` holds the response, shows an approval prompt in the app plus a desktop notification, and waits for the user. It can also be answered with a button in Slack or Discord (§4.23). With no answer in 10 minutes the call is denied.
 - An approval can be remembered for the rest of the run (the life of the gateway key).
 
 Every decision except a silent allow goes to `policy_events`, which feeds the enforcement log in the UI, with secret values masked.
@@ -449,6 +449,19 @@ The gateway (§4.5) checks the applicable caps before forwarding each request; w
   - A jump host is reached first, and the server through a `direct-tcpip` channel on it; every hop's key is checked the same way (at most 4 hops, no loops).
 - **Health:** a check every 5 minutes (`events::spawn_servers`) and on demand connects, logs in and runs a POSIX probe for the OS, architecture and the container engines installed (Docker, Podman). Status (`up`, `down`, `unknown`, `host_key_changed`), latency and the reason it is down are written, with the last 50 checks kept. A change of state is sent as `servers://changed`.
 - **Next:** remote sandboxes and a remote shell for agents (#72), with rules that target servers and tags, then setting servers up for KALYPSO (#133).
+
+### 4.23 Inbox (#104, #206)
+- **What it is** (`src-tauri/src/inbox/`, tables `notifications` and `notify_channels`, migrations 0035 and 0037): everything that needs the user, per namespace: approvals, budget alerts, agents that fail or finish, sandbox engine and server problems. The newest 1000 are kept. Secret values are taken out before a notification is stored or sent. A muted agent's notifications arrive already read, except approvals.
+- **Channels** send notifications on: Slack, Discord and Teams webhooks, ntfy, or a webhook signed with HMAC-SHA256 (`x-kalypso-signature` over `timestamp.body`). An address is a vault secret with the `gateway` scope (`NOTIFY_<ID>_URL`), never shown in an error. Hosted services are https only and at their own domains; nothing goes to link-local or cloud metadata addresses. Deliveries are retried after 2, 10 and 60 seconds when trying again can help.
+- **Answering approvals from chat** (`inbox/answer.rs`, `inbox/chat.rs`). A Slack or Discord channel can also take a bot token (`NOTIFY_<ID>_BOT`, `gateway` scope) and a list of approvers. Its approval messages then carry Approve and Deny buttons. Requests for a secret's value never get buttons, since only KALYPSO can take the value.
+  - **No public address.** KALYPSO opens the connection itself, so the desktop app and the server (§4.21) work the same: Slack Socket Mode (`apps.connections.open` with an app-level `xapp-` token, then a websocket; every envelope is acknowledged) and the Discord gateway (identify with intents 0, heartbeats; the app's Interactions Endpoint URL stays empty). The service tells KALYPSO who pressed a button over that connection, which only it and KALYPSO hold. A socket address or reply address the service hands over is used only when it is the service's own (`wss`/`https` under `slack.com`).
+  - **Slack** buttons go on the webhook message; a press is answered through its `response_url`, replacing the buttons with "Approved in Slack by …". **Discord** webhooks can't carry buttons, so approvals go out as a bot message in the webhook's channel (found by reading the webhook); a press is answered with an interaction callback, and a message whose call stops waiting loses its buttons. If the bot can't post there, the approval is still sent through the webhook, without buttons, and the channel says why.
+  - **What a press must pass**, or it is refused, shown only to the person who pressed:
+    1. It arrived over the connection of the channel the message went to.
+    2. The presser's Slack member ID or Discord user ID is one of the channel's approvers: the chat accounts linked to this KALYPSO user. A token can't be saved without at least one. A refusal doesn't use the button up.
+    3. Its ticket is one KALYPSO issued for that approval and that channel: 32 random bytes, kept in memory only as a SHA-256 hash. It works once and dies when the approval stops waiting (answered anywhere, timed out, or KALYPSO restarted), or after 10 minutes. The ticket is in the message, so others in the chat can read it; the approver check is what grants the answer, the ticket makes it count once and only for a call that is waiting now.
+  - An answer from chat is audited as `policy.approve` or `policy.deny` by `Slack:<member ID>` or `Discord:<user ID>`. A connection drops and comes back with backoff; a refused token stops it and shows on the channel; it is tried again when a channel is saved, or after an hour.
+- **Not yet** (#206): Teams buttons (they need a public Bot Framework endpoint with JWT checks, so server mode only), thread replies, a Messages tab, Telegram, email and Matrix, routing rules across namespaces, and notifications for policy blocks.
 
 ## 5. Data model (SQLite)
 

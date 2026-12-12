@@ -403,6 +403,8 @@ fn spawn_inbox<H: Host>(app: H) {
                 body: format!("{}\n{}: {}", r.action, r.policy, r.reason),
                 agent_id: agent.as_deref(),
                 approval: Some(&r.id),
+                // A request for a secret needs its value, which only KALYPSO can take.
+                answerable: r.policy_id != crate::gateway::kx::SECRET_POLICY_ID,
             },
         );
     });
@@ -428,7 +430,7 @@ fn spawn_inbox<H: Host>(app: H) {
         } else {
             ("agent_done", format!("{} finished", a.name), done.map(|e| e.text.clone()).unwrap_or_default())
         };
-        inbox.notify(&u.ns, New { kind, title, body, agent_id: Some(&a.id), approval: None });
+        inbox.notify(&u.ns, New { kind, title, body, agent_id: Some(&a.id), ..Default::default() });
     });
 }
 

@@ -4,4 +4,13 @@ export type ChannelInput = { id?: string, name: string, kind: string,
 /**
  * Absent keeps the saved address.
  */
-url?: string, kinds: Array<string>, enabled: boolean, };
+url?: string, kinds: Array<string>, enabled: boolean, 
+/**
+ * Slack: an app-level token (`xapp-`); Discord: a bot token. Absent keeps the saved one,
+ * empty removes it.
+ */
+bot_token?: string, 
+/**
+ * Absent keeps the saved list.
+ */
+approvers?: Array<string>, };

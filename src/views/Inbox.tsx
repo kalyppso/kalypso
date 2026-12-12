@@ -1,5 +1,10 @@
 import { useEffect, useState } from "react";
 import { Bell, BellOff, Check, Pencil, Plus, Send, Trash2 } from "lucide-react";
+import { VStack } from "@astryxdesign/core/Layout";
+import { Heading, Text } from "@astryxdesign/core/Text";
+import { TextInput } from "@astryxdesign/core/TextInput";
+import { CheckboxInput } from "@astryxdesign/core/CheckboxInput";
+import { Token } from "@astryxdesign/core/Token";
 import { api, errorMessage, isLive, onInbox, onPolicyApproval } from "../backend";
 import type { ApprovalRequest } from "../bindings/ApprovalRequest";
 import type { Channel } from "../bindings/Channel";
@@ -133,6 +138,24 @@ const SERVICES: { id: string; label: string; hint: string; placeholder: string }
 ];
 const service = (id: string) => SERVICES.find((s) => s.id === id);
 
+/** Channels that can answer approvals (#206): KALYPSO connects out to the service, so no public address is needed. */
+const ANSWERS: Record<string, { how: string; token: string; placeholder: string; ids: string; idPlaceholder: string }> = {
+  slack: {
+    how: "Approve and Deny buttons on approval messages. In the Slack app the webhook belongs to, turn on Socket Mode and Interactivity, then make an app-level token with connections:write.",
+    token: "App-level token",
+    placeholder: "xapp-…",
+    ids: "Slack member IDs, separated by spaces. Only their presses count. Find yours in your Slack profile, under More, Copy member ID.",
+    idPlaceholder: "U0123ABCD",
+  },
+  discord: {
+    how: "Approve and Deny buttons on approval messages, sent by your bot to the webhook's channel. Invite the bot with Send Messages, and leave its Interactions Endpoint URL empty.",
+    token: "Bot token",
+    placeholder: "From the Developer Portal, Bot, Reset Token",
+    ids: "Discord user IDs, separated by spaces. Only their presses count. Turn on Developer Mode, then right-click your name, Copy User ID.",
+    idPlaceholder: "123456789012345678",
+  },
+};
+
 function Channels() {
   const { state } = useStore();
   const toast = useToast();
@@ -160,7 +183,7 @@ function Channels() {
       <div className="row" style={{ marginBottom: 8 }}>
         <div style={{ flex: 1 }}>
           <div className="section-title" style={{ margin: 0 }}>Also send to</div>
-          <span className="faint small">Messages leave this computer. Secret values are taken out first. Approvals are answered in KALYPSO.</span>
+          <span className="faint small">Messages leave this computer. Secret values are taken out first. Slack and Discord channels with a bot can also answer approvals.</span>
         </div>
         <PrimaryButton onClick={() => setEditing("new")} icon={<Plus size={14} />}>Add channel</PrimaryButton>
       </div>
@@ -169,7 +192,7 @@ function Channels() {
           {channels.map((c) => (
             <div key={c.id} className="inbox-row">
               <div className="inbox-text">
-                <span className="inbox-title">{c.name} <span className="badge">{service(c.kind)?.label ?? c.kind}</span></span>
+                <span className="inbox-title">{c.name} <span className="badge">{service(c.kind)?.label ?? c.kind}</span> {c.answers && <Token label="Answers approvals" size="sm" />}</span>
                 <span className="dim small">{KINDS.filter((k) => c.kinds.includes(k.id)).map((k) => k.label).join(", ") || "Nothing picked yet"}</span>
                 {c.last_error ? <span className="small inbox-bad">Last delivery failed: {c.last_error}</span> : c.last_ok && <span className="faint small">Last delivered {formatDateTime(fromDb(c.last_ok), state.prefs)}</span>}
               </div>
@@ -196,10 +219,15 @@ function ChannelForm({ channel, onClose, onSaved }: { channel: Channel | null; o
   const [name, setName] = useState(channel?.name ?? "");
   const [url, setUrl] = useState("");
   const [kinds, setKinds] = useState<string[]>(channel?.kinds ?? ["approval", "agent_failed", "budget"]);
+  const [token, setToken] = useState("");
+  const [dropToken, setDropToken] = useState(false);
+  const [approvers, setApprovers] = useState((channel?.approvers ?? []).join(" "));
   const s = service(kind)!;
+  const answers = ANSWERS[kind];
   const save = () => {
     if (!check({ name: name.trim() ? undefined : "Name it, for example the channel it posts to.", url: channel || url.trim() ? undefined : "Paste its address." })) return;
-    api.channelSave(state.ns, { id: channel?.id, name: name.trim(), kind, url: url.trim() || undefined, kinds, enabled: channel?.enabled ?? true })
+    const chat = answers ? { bot_token: dropToken ? "" : token.trim() || undefined, approvers: approvers.split(/[\s,]+/).filter(Boolean) } : {};
+    api.channelSave(state.ns, { id: channel?.id, name: name.trim(), kind, url: url.trim() || undefined, kinds, enabled: channel?.enabled ?? true, ...chat })
       .then(() => { toast(`${name.trim()} saved. Send a test to check it.`); onSaved(); onClose(); })
       .catch((e) => toast(errorMessage(e), "err"));
   };
@@ -224,6 +252,15 @@ function ChannelForm({ channel, onClose, onSaved }: { channel: Channel | null; o
           </label>
         ))}
       </div>
+      {answers && (
+        <VStack gap={2}>
+          <Heading level={4}>Answer approvals from {s.label}</Heading>
+          <Text type="supporting" color="secondary">{answers.how}</Text>
+          {!dropToken && <TextInput label={answers.token} type="password" autoComplete="off" value={token} onChange={setToken} placeholder={answers.placeholder} description={channel?.answers ? "Kept in the Vault. Leave it empty to keep the saved one." : "Kept in the Vault."} isOptional />}
+          {channel?.answers && <CheckboxInput label="Stop taking answers here" value={dropToken} onChange={setDropToken} description="Removes the token from the Vault." />}
+          <TextInput label="Approvers" value={approvers} onChange={setApprovers} placeholder={answers.idPlaceholder} description={answers.ids} />
+        </VStack>
+      )}
       {channel?.signing_secret && <p className="faint small" style={{ margin: 0 }}>Check <span className="mono">x-kalypso-signature</span>: <span className="mono">sha256=</span> and the HMAC-SHA256 of <span className="mono">timestamp.body</span>, with the secret <span className="mono">{channel.signing_secret}</span> from the Vault.</p>}
       <ModalActions onCancel={onClose} onConfirm={save} confirm="Save" />
     </Modal>

@@ -344,6 +344,14 @@ pub async fn boot(dir: &std::path::Path) -> std::result::Result<AppState, Box<dy
     }
     let inbox = inbox::Inbox::new(db.clone(), vault.clone());
     inbox.reset_after_restart();
+    // Approvals answered with a button in Slack or Discord (#206), audited as the chat account.
+    {
+        let (gw, db) = (gw.clone(), db.clone());
+        inbox.start_answering(std::sync::Arc::new(move |ns: &str, id: &str, approve: bool, who: &str| {
+            gw.approvals.decide(ns, id, approve, false)?;
+            db.audit(Some(ns), who, if approve { "policy.approve" } else { "policy.deny" }, id)
+        }));
+    }
     Ok(AppState {
         db,
         vault,
