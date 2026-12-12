@@ -28,8 +28,10 @@ pub mod providers;
 pub mod repo;
 pub mod sandbox;
 pub mod server;
+pub mod servers;
 pub mod setup;
 pub mod skills;
+pub mod ssh;
 pub mod store;
 pub mod task;
 pub mod terminal;
@@ -164,6 +166,15 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
         ipc::cleanup_report,
         ipc::cleanup_set,
         ipc::connection_list,
+        ipc::server_list,
+        ipc::server_save,
+        ipc::server_check,
+        ipc::server_trust_key,
+        ipc::server_history,
+        ipc::server_delete,
+        ipc::server_import_ssh_config,
+        ipc::server_import_csv,
+        ipc::server_read_key,
         ipc::connection_create,
         ipc::connection_test,
         ipc::connection_delete,

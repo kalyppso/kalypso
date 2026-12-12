@@ -29,6 +29,7 @@ import { Prompts } from "./views/Prompts";
 import { Sandboxes } from "./views/Sandboxes";
 import { Secrets } from "./views/Secrets";
 import { Connections } from "./views/Connections";
+import { Servers } from "./views/Servers";
 import { Budget } from "./views/Budget";
 import { Registry } from "./views/Registry";
 import { Integrations } from "./views/Integrations";
@@ -52,6 +53,7 @@ const views: Record<ViewId, () => JSX.Element> = {
   sandboxes: Sandboxes,
   secrets: Secrets,
   connections: Connections,
+  servers: Servers,
   budget: Budget,
   registry: Registry,
   integrations: Integrations,

@@ -2,7 +2,7 @@
 
 export type Notification = { id: number, ns: string, ts: string, 
 /**
- * "approval", "budget", "agent_failed", "agent_done" or "engine".
+ * "approval", "budget", "agent_failed", "agent_done", "engine" or "server".
  */
 kind: string, title: string, body: string, agent_id: string | null, 
 /**

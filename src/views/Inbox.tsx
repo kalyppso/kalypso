@@ -17,6 +17,7 @@ const KINDS: { id: string; label: string; view: ViewId }[] = [
   { id: "agent_done", label: "Finished work", view: "agents" },
   { id: "budget", label: "Budget", view: "budget" },
   { id: "engine", label: "Sandboxes", view: "sandboxes" },
+  { id: "server", label: "Servers", view: "servers" },
 ];
 
 /** How many notifications in the current namespace are unread, kept current. */

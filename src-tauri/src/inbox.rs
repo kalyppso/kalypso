@@ -16,7 +16,7 @@ use crate::error::{KalypsoError, Result};
 use crate::store::Db;
 use crate::vault::{new_id, Vault};
 
-pub const KINDS: &[&str] = &["approval", "budget", "agent_failed", "agent_done", "engine"];
+pub const KINDS: &[&str] = &["approval", "budget", "agent_failed", "agent_done", "engine", "server"];
 const CHANNELS: &[&str] = &["slack", "discord", "teams", "ntfy", "webhook"];
 /// Notifications kept per namespace.
 const KEEP: i64 = 1000;
@@ -32,7 +32,7 @@ pub struct Notification {
     pub id: i64,
     pub ns: String,
     pub ts: String,
-    /// "approval", "budget", "agent_failed", "agent_done" or "engine".
+    /// "approval", "budget", "agent_failed", "agent_done", "engine" or "server".
     pub kind: String,
     pub title: String,
     pub body: String,
