@@ -199,7 +199,8 @@ mod tests {
         assert_eq!(answer(&t, &me, "Slack", &press("ch-1", &k, ""), &decide), Err(Refused::NotLinked));
         assert_eq!(answer(&t, &[], "Slack", &press("ch-1", &k, "U01"), &decide), Err(Refused::NotLinked), "no approvers, no answers");
         // Made-up tickets, a ticket one character off, and a real one sent over another channel.
-        let off = format!("{}A", &k[..42]);
+        // The last character swapped for a different one (an "A" alone would match 1 in 64 tickets).
+        let off = format!("{}{}", &k[..42], if k.ends_with('A') { 'B' } else { 'A' });
         for bad in ["", "ap-1", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", off.as_str()] {
             assert!(answer(&t, &me, "Slack", &press("ch-1", bad, "U01"), &decide).is_err(), "{bad}");
         }
