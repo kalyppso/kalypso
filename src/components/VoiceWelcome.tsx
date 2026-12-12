@@ -189,7 +189,7 @@ export function VoiceWelcome() {
   );
 }
 
-// "Welcome back, honey": a two-second greeting played once in the background each time
+// "Welcome back": a short greeting played once in the background each time
 // KALYPSO opens (not on the first start, which has the tour). If the webview won't play sound
 // before you've touched anything, it plays on your first click or key instead.
 const GREET = "kalypso.greet";
