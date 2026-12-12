@@ -357,7 +357,9 @@ pub fn run() {
             let (app, gw) = (app.handle().clone(), gw.clone());
             tauri::async_runtime::spawn(async move {
                 loop {
-                    if events::wants(&app, "refreshPrices") {
+                    let on = events::wants(&app, "refreshPrices");
+                    gw.pricing.use_downloaded(on);
+                    if on {
                         match gw.pricing.refresh().await {
                             Ok(Some(models)) => tracing::info!(models, "model prices refreshed"),
                             Ok(None) => {}

@@ -461,13 +461,15 @@ pub fn secret_grant_revoke(s: State<'_, AppState>, ns: String, id: String) -> Re
 #[tauri::command]
 pub fn policy_judge(s: State<'_, AppState>, ns: String) -> Result<crate::policy::JudgeStatus> {
     ensure_ns(&s, &ns)?;
-    crate::policy::judge_status(&s.db, &s.vault, &ns)
+    let st = crate::policy::judge_status(&s.db, &s.vault, &ns)?;
+    Ok(crate::gateway::judge_status_now(&s.gateway, &ns, st))
 }
 
 #[tauri::command]
 pub fn policy_judge_set(s: State<'_, AppState>, ns: String, model: String) -> Result<crate::policy::JudgeStatus> {
     ensure_ns(&s, &ns)?;
-    crate::policy::set_judge(&s.db, &s.vault, &ns, &model)
+    let st = crate::policy::set_judge(&s.db, &s.vault, &ns, &model)?;
+    Ok(crate::gateway::judge_status_now(&s.gateway, &ns, st))
 }
 
 #[tauri::command]

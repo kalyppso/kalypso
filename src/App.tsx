@@ -240,8 +240,8 @@ export function App() {
           <footer className="statusbar">
             {core ? (
               <span title={`KALYPSO core ${core.version}`}>
-                <span className={`dot ${core.runtime === "none" ? "warn" : "ok"}`} />
-                {core.runtime === "none" ? "No container runtime" : `${core.runtime[0].toUpperCase()}${core.runtime.slice(1)} connected`}, keys in {core.key_source === "keychain" ? "OS keychain" : core.key_source === "file" ? "key file" : "memory"}
+                <span className={`dot ${core.runtime === "none" || core.runtime === "starting" ? "warn" : "ok"}`} />
+                {core.runtime === "none" ? "No container runtime" : core.runtime === "starting" ? "Starting Podman…" : `${core.runtime[0].toUpperCase()}${core.runtime.slice(1)} connected`}, keys in {core.key_source === "keychain" ? "OS keychain" : core.key_source === "file" ? "key file" : "memory"}
               </span>
             ) : (
               <span><span className="dot" /> Sample data</span>

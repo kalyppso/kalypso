@@ -900,6 +900,20 @@ async fn judge(
     verdicts
 }
 
+/// Fill in why the judge can't run when the only reasons are the gateway's: the namespace's
+/// budget is used up, or its model has no price while unpriced models are refused. The judge
+/// fails closed, so either one blocks every call a plain-language rule covers.
+pub fn judge_status_now(gw: &Gateway, ns: &str, mut st: crate::policy::JudgeStatus) -> crate::policy::JudgeStatus {
+    if st.problem.is_some() || st.using.is_empty() {
+        return st;
+    }
+    let model = st.using.rsplit_once('/').map_or(st.using.as_str(), |(_, m)| m).to_string();
+    // No key id: only namespace-wide limits apply to the judge's own calls.
+    let blocked = crate::budget::check(&gw.db, ns, "").ok().and_then(|b| b.block);
+    st.problem = blocked.or_else(|| unpriced(gw, ns, &model));
+    st
+}
+
 /// Why `model` is refused for having no price, if it is: it counts as $0, so with a limit set
 /// it could spend past it unseen.
 fn unpriced(gw: &Gateway, ns: &str, model: &str) -> Option<String> {

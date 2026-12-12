@@ -103,14 +103,16 @@ const KEEP_STEPS = 3;
  * call is never separated from its result. One long task has no such message, so there it is the
  * model message that opens the last few steps. -1 when there is nothing before it to summarize.
  */
-export function tailStart(messages, turns = KEEP_TURNS) {
+export function tailStart(messages, turns = KEEP_TURNS, limit = Infinity) {
   const users = messages.map((m, i) => (m.role === "user" ? i : -1)).filter((i) => i > 0);
   if (!users.length) return -1;
   const at = users[Math.max(0, users.length - turns)];
-  // The system prompt is at 0; keep at least one message to summarize.
-  if (at > 1) return at;
+  // The system prompt is at 0; keep at least one message to summarize. A tail that would
+  // itself take half the limit frees nothing: then cut inside the current task instead.
+  if (at > 1 && estimate(messages.slice(at)) < limit / 2) return at;
   const steps = messages.map((m, i) => (m.role === "assistant" ? i : -1)).filter((i) => i > 0);
-  return steps.length >= KEEP_STEPS * 2 ? steps[steps.length - KEEP_STEPS] : -1;
+  if (steps.length >= KEEP_STEPS * 2) return steps[steps.length - KEEP_STEPS];
+  return at > 1 ? at : -1;
 }
 
 export const SUMMARY_PROMPT = `Write a summary of this conversation so far, for yourself, to carry on the work from it. Use these headings:
