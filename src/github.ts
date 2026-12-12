@@ -41,6 +41,8 @@ export async function latestSkill(from: RepoRef): Promise<{ found: SkillLookup; 
   const official = from.owner === OFFICIAL.owner && from.repo === OFFICIAL.repo;
   const found = await lookupSkills({ ...from, ref: official ? OFFICIAL.ref : undefined });
   const skill = found.skills.find((s) => s.path === from.path);
+  const problem = found.skipped.find((s) => s.path === from.path)?.problem;
+  if (!skill && problem) throw new Error(problem);
   return skill ? { found, skill } : null;
 }
 
@@ -84,6 +86,8 @@ export interface SkillLookup {
   /** Exact commit, so an install never changes under you. */
   sha: string;
   skills: FoundSkill[];
+  /** SKILL.md files that couldn't be read (too big, or GitHub refused), with why. */
+  skipped: { path: string; problem: string }[];
 }
 
 /** The largest SKILL.md the core takes (src-tauri/src/skills.rs). */
@@ -159,16 +163,19 @@ export async function lookupSkills(ref: RepoRef): Promise<SkillLookup> {
   const files = tree.tree
     .filter((t) => t.type === "blob" && /(^|\/)SKILL\.md$/i.test(t.path) && (t.path.startsWith(prefix) || !prefix))
     .slice(0, 50);
-  const skills = await Promise.all(
-    files.map(async (f) => {
+  // One unreadable SKILL.md is skipped with its reason; the rest of the repo still works.
+  const read = await Promise.all(
+    files.map(async (f): Promise<FoundSkill | { path: string; problem: string }> => {
       const dir = f.path.includes("/") ? f.path.slice(0, f.path.lastIndexOf("/")) : "";
-      if ((f.size ?? 0) > MAX_SKILL) throw new Error(`${f.path} is larger than ${MAX_SKILL / 1024} KB, the most a skill can be.`);
-      const raw = await fetch(`https://raw.githubusercontent.com/${ref.owner}/${ref.repo}/${commit.sha}/${f.path}`);
-      if (!raw.ok) throw new Error(`GitHub answered ${raw.status} for ${f.path}.`);
+      if ((f.size ?? 0) > MAX_SKILL) return { path: dir, problem: `${f.path} is larger than ${MAX_SKILL / 1024} KB, the most a skill can be.` };
+      const raw = await fetch(`https://raw.githubusercontent.com/${ref.owner}/${ref.repo}/${commit.sha}/${f.path}`).catch(() => null);
+      if (!raw?.ok) return { path: dir, problem: `GitHub answered ${raw?.status ?? "nothing"} for ${f.path}.` };
       const content = await raw.text();
       const others = tree.tree.filter((t) => t.type === "blob" && t.path !== f.path && dir && t.path.startsWith(`${dir}/`)).length;
       return { path: dir, content, others, ...readSkillMd(content, dir.split("/").pop() || ref.repo) };
     }),
   );
-  return { owner: ref.owner, repo: ref.repo, ref: use, sha: commit.sha, skills: skills.sort((a, b) => a.path.localeCompare(b.path)) };
+  const skills = read.filter((r): r is FoundSkill => !("problem" in r)).sort((a, b) => a.path.localeCompare(b.path));
+  const skipped = read.filter((r): r is { path: string; problem: string } => "problem" in r);
+  return { owner: ref.owner, repo: ref.repo, ref: use, sha: commit.sha, skills, skipped };
 }
