@@ -12,6 +12,7 @@ pub mod forward;
 pub mod gateway;
 pub mod github;
 pub mod gitlab;
+pub mod inbox;
 pub mod ipc;
 pub mod kx_changes;
 pub mod links;
@@ -125,6 +126,8 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
         ipc::policy_events,
         ipc::secret_grants,
         ipc::secret_grant_revoke,
+        ipc::policy_judge,
+        ipc::policy_judge_set,
         ipc::policy_pending,
         ipc::policy_decide,
         ipc::sandbox_providers,
@@ -178,6 +181,7 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
         ipc::agent_session,
         ipc::agent_continue_from,
         ipc::mcp_list,
+        ipc::mcp_health,
         ipc::mcp_assign,
         ipc::skill_list,
         ipc::skill_save,
@@ -203,6 +207,14 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
         ipc::prompt_delete,
         ipc::chat_settings_get,
         ipc::chat_settings_set,
+        ipc::inbox_list,
+        ipc::inbox_unread,
+        ipc::inbox_mark,
+        ipc::inbox_mute,
+        ipc::channel_list,
+        ipc::channel_save,
+        ipc::channel_delete,
+        ipc::channel_test,
         ipc::memory_list,
         ipc::memory_graph,
         ipc::memory_add,
@@ -241,13 +253,6 @@ pub async fn boot(dir: &std::path::Path) -> std::result::Result<AppState, Box<dy
         policy::seed_defaults(&db, &n.id)?;
     }
     // Networks can vanish (engine reset, manual cleanup); make sure every namespace has one.
-    if rt.available() {
-        for n in ns::list(&db)? {
-            if let Err(e) = rt.ensure_network(&n.id).await {
-                tracing::warn!(ns = %n.id, error = %e, "could not ensure namespace network");
-            }
-        }
-    }
     let gw = gateway::Gateway::new(db.clone(), vault.clone(), gateway::pricing::Pricing::load(dir)?);
     if let Err(e) = gw.listen_tcp(gateway::DEFAULT_PORT).await {
         tracing::error!(error = %e, "model gateway could not start");
@@ -324,6 +329,8 @@ pub async fn boot(dir: &std::path::Path) -> std::result::Result<AppState, Box<dy
             }
         });
     }
+    let inbox = inbox::Inbox::new(db.clone(), vault.clone());
+    inbox.reset_after_restart();
     Ok(AppState {
         db,
         vault,
@@ -336,6 +343,7 @@ pub async fn boot(dir: &std::path::Path) -> std::result::Result<AppState, Box<dy
         github,
         gitlab: gitlab::GitLab::default(),
         events: Default::default(),
+        inbox,
     })
 }
 

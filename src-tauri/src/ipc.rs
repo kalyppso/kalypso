@@ -33,6 +33,7 @@ pub struct AppState {
     pub gitlab: crate::gitlab::GitLab,
     /// Events a command sends itself (a terminal's output).
     pub events: crate::events::Sink,
+    pub inbox: Arc<crate::inbox::Inbox>,
 }
 
 /// The core as a command sees it. In the desktop app Tauri hands it over from its managed
@@ -73,7 +74,7 @@ pub struct CoreInfo {
 
 #[tauri::command]
 pub fn core_info(s: Core<'_>) -> CoreInfo {
-    CoreInfo { version: env!("CARGO_PKG_VERSION"), runtime: s.rt.kind(), key_source: s.vault.source }
+    CoreInfo { version: env!("CARGO_PKG_VERSION"), runtime: s.rt.state(), key_source: s.vault.source }
 }
 
 // ---------- First-run setup (#94) ----------
@@ -479,6 +480,20 @@ pub fn secret_grant_revoke(s: Core<'_>, ns: String, id: String) -> Result<()> {
 
 /// Calls waiting for the user's decision.
 #[tauri::command]
+pub fn policy_judge(s: Core<'_>, ns: String) -> Result<crate::policy::JudgeStatus> {
+    ensure_ns(&s, &ns)?;
+    let st = crate::policy::judge_status(&s.db, &s.vault, &ns)?;
+    Ok(crate::gateway::judge_status_now(&s.gateway, &ns, st))
+}
+
+#[tauri::command]
+pub fn policy_judge_set(s: Core<'_>, ns: String, model: String) -> Result<crate::policy::JudgeStatus> {
+    ensure_ns(&s, &ns)?;
+    let st = crate::policy::set_judge(&s.db, &s.vault, &ns, &model)?;
+    Ok(crate::gateway::judge_status_now(&s.gateway, &ns, st))
+}
+
+#[tauri::command]
 pub fn policy_pending(s: Core<'_>, ns: String) -> Result<Vec<ApprovalRequest>> {
     ensure_ns(&s, &ns)?;
     Ok(s.gateway.approvals.pending(&ns))
@@ -713,6 +728,51 @@ pub fn chat_settings_get(s: Core<'_>, ns: String) -> Result<crate::prompts::Chat
 pub fn chat_settings_set(s: Core<'_>, ns: String, settings: crate::prompts::ChatSettings) -> Result<crate::prompts::ChatSettings> {
     ensure_ns(&s, &ns)?;
     crate::prompts::set_chat_settings(&s.db, &ns, settings)
+}
+
+// ---------- Inbox (#104) ----------
+
+#[tauri::command]
+pub fn inbox_list(s: Core<'_>, ns: String) -> Result<Vec<crate::inbox::Notification>> {
+    s.inbox.list(&ns, 300)
+}
+
+#[tauri::command]
+pub fn inbox_unread(s: Core<'_>, ns: String) -> Result<u32> {
+    s.inbox.unread(&ns)
+}
+
+/// One notification, or all of them without an `id`.
+#[tauri::command]
+pub fn inbox_mark(s: Core<'_>, ns: String, id: Option<i64>, read: bool) -> Result<()> {
+    s.inbox.mark(&ns, id, read)
+}
+
+/// 0 minutes unmutes.
+#[tauri::command]
+pub fn inbox_mute(s: Core<'_>, ns: String, agent_id: String, minutes: u32) -> Result<()> {
+    s.inbox.mute(&ns, &agent_id, minutes)
+}
+
+#[tauri::command]
+pub fn channel_list(s: Core<'_>, ns: String) -> Result<Vec<crate::inbox::Channel>> {
+    s.inbox.channels(&ns)
+}
+
+#[tauri::command]
+pub fn channel_save(s: Core<'_>, ns: String, channel: crate::inbox::ChannelInput) -> Result<crate::inbox::Channel> {
+    ensure_ns(&s, &ns)?;
+    s.inbox.save_channel(&ns, channel)
+}
+
+#[tauri::command]
+pub fn channel_delete(s: Core<'_>, ns: String, id: String) -> Result<()> {
+    s.inbox.delete_channel(&ns, &id)
+}
+
+#[tauri::command]
+pub async fn channel_test(s: Core<'_>, ns: String, id: String) -> Result<()> {
+    s.inbox.test_channel(&ns, &id).await
 }
 
 /// Memories for the Memory page (#129): all of them, narrowed by scope, agent or a search.
@@ -992,6 +1052,13 @@ pub async fn agent_attach(s: Core<'_>, ns: String, id: String, name: String, dat
 }
 
 // MCP servers (#25): tools for agents.
+
+/// Which MCP servers answer, as the running agents that have them see it (#25).
+#[tauri::command]
+pub fn mcp_health(s: Core<'_>, ns: String) -> Result<Vec<crate::agent::supervisor::McpHealth>> {
+    ensure_ns(&s, &ns)?;
+    s.agents.mcp_health(&ns)
+}
 
 #[tauri::command]
 pub fn mcp_list(s: Core<'_>, ns: String) -> Result<Vec<crate::mcp::McpServer>> {

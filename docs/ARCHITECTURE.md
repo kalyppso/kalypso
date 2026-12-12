@@ -253,7 +253,7 @@ Users write a policy in plain language ("Never force-push to main"). It is store
 - `host`: allowed or denied hosts, with `*.example.com` for subdomains.
 - `secrets`: any of the namespace's secret values appearing in the call.
 - `cost`: a per-call limit.
-- `text`: plain language only. Stored and shown, but enforced only once the judge exists (#30). The judge will be a small, fast model given the action and the rule. It **fails closed**: if it times out, the action is blocked.
+- `text`: plain language only, checked by the judge: a small, fast model given the action and the rule. Each namespace can pick its model in Settings, a local one included; by default it is Claude Haiku or GPT-4.1 mini, whichever has a key. Its calls are metered as `policy judge` and count toward budgets, and a verdict is remembered for identical calls within a run. It **fails closed**: if it times out, has no key or the budget is reached, the rule counts as tripped.
 
 Checks run in Rust, block before approve before warn.
 

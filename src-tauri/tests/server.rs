@@ -27,6 +27,7 @@ fn state() -> AppState {
     let gateway = Gateway::new(db.clone(), vault.clone(), Pricing::builtin());
     let agents = kalypso_lib::agent::supervisor::Supervisor::new(db.clone(), vault.clone(), Runtime::none());
     let board = kalypso_lib::task::Board::new(db.clone(), agents.clone());
+    let inbox = kalypso_lib::inbox::Inbox::new(db.clone(), vault.clone());
     AppState {
         db,
         vault,
@@ -39,6 +40,7 @@ fn state() -> AppState {
         github: Default::default(),
         gitlab: Default::default(),
         events: Default::default(),
+        inbox,
     }
 }
 

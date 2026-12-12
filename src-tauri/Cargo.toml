@@ -1,6 +1,6 @@
 [package]
 name = "kalypso"
-version = "0.3.0-beta"
+version = "0.3.1-beta"
 license = "MIT"
 edition = "2021"
 # `kalypso` is the desktop app (`cargo tauri dev`); `kalypso-server` is the headless one.

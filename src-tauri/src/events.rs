@@ -72,19 +72,39 @@ pub fn spawn_forwarders<H: Host>(host: H) {
     spawn_policy_events(host.clone(), gw.approvals.subscribe(), gw.subscribe_policy_log());
     spawn_approval_settled(host.clone(), gw.approvals.subscribe_settled());
     spawn_task_events(host.clone(), board.subscribe());
-    spawn_agent_events(host, agents, gw.subscribe_blocks());
+    spawn_agent_events(host.clone(), agents, gw.subscribe_blocks());
+    spawn_inbox(host);
 }
 
 /// The core's background work for the life of the app: the container engine and its
 /// sandbox events, monitoring, link health and Changes sync.
 pub fn spawn_watchers<H: Host>(host: H) {
-    spawn_sandbox_watcher(host.clone());
-    // No engine yet (Podman or Docker not running, or started after KALYPSO): keep looking,
-    // and connect as soon as one answers, without a restart.
+    // Prepares every namespace's network, follows sandbox events, and connects to an engine
+    // started (or restarted) after KALYPSO, without a restart.
     spawn_engine_watcher(host.clone());
     spawn_metrics(host.clone());
     spawn_links(host.clone());
-    spawn_changes(host);
+    spawn_changes(host.clone());
+    spawn_prices(host);
+}
+
+/// Prices of other providers' models (#138), checked hourly and downloaded once a day.
+fn spawn_prices<H: Host>(app: H) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let on = wants(&app, "refreshPrices");
+            let gw = app.state().gateway.clone();
+            gw.pricing.use_downloaded(on);
+            if on {
+                match gw.pricing.refresh().await {
+                    Ok(Some(models)) => tracing::info!(models, "model prices refreshed"),
+                    Ok(None) => {}
+                    Err(e) => tracing::warn!(error = %e, "could not refresh model prices; the last ones stay"),
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+    });
 }
 
 pub const SANDBOX_STATUS: &str = "sandbox://status";
@@ -100,38 +120,97 @@ pub const AGENT_DELTA: &str = "agent://delta";
 /// A namespace's Board changed (src/task.rs); the payload is the namespace.
 pub const TASK_CHANGED: &str = "task://changed";
 
-/// Follow the container engine's event stream for the life of the app,
-/// reconnecting with backoff if the engine restarts.
-/// Emitted when a container engine connects after KALYPSO started.
+/// The container engine connected, went away or is being started; the payload is its kind,
+/// "none" or "starting".
 pub const ENGINE: &str = "core://engine";
 
-/// While no container engine is connected, look for one every few seconds. When one answers,
-/// prepare every namespace's network, start watching sandbox events and tell the UI.
+/// Follow the container engine for the life of the app. Every few seconds: while one is
+/// connected, check it still answers; while none is, look for one. When one connects, prepare
+/// every namespace's network and watch its events. Either way, the sandboxes' stored status is
+/// corrected (#197) and the UI told.
 fn spawn_engine_watcher<H: Host>(app: H) {
     tauri::async_runtime::spawn(async move {
+        let mut was: Option<bool> = None;
+        let mut events: Option<tauri::async_runtime::JoinHandle<()>> = None;
+        // Once per launch, so a machine you stop while KALYPSO is open stays stopped.
+        let mut may_start_podman = true;
         loop {
             let state = app.state();
-            if state.rt.available() {
-                return;
-            }
-            if state.rt.reconnect().await {
-                let kind = state.rt.kind();
-                tracing::info!(runtime = %kind, "container engine connected");
-                for n in crate::ns::list(&state.db).unwrap_or_default() {
-                    if let Err(e) = state.rt.ensure_network(&n.id).await {
-                        tracing::warn!(ns = %n.id, error = %e, "could not prepare namespace network");
+            let rt = &state.rt;
+            let up = if rt.available() { !rt.disconnect_dead().await } else { rt.reconnect().await || rt.available() };
+            if was != Some(up) {
+                if let Some(e) = events.take() {
+                    e.abort();
+                }
+                if up {
+                    tracing::info!(runtime = %rt.kind(), "container engine connected");
+                    for n in crate::ns::list(&state.db).unwrap_or_default() {
+                        if let Err(e) = rt.ensure_network(&n.id).await {
+                            tracing::warn!(ns = %n.id, error = %e, "could not prepare namespace network");
+                        }
+                    }
+                    events = Some(spawn_sandbox_watcher(app.clone()));
+                } else {
+                    tracing::warn!("no container engine answers");
+                }
+                let mut hit = std::collections::BTreeSet::new();
+                match crate::sandbox::reconcile(&state.db, rt).await {
+                    Ok(changed) => changed.into_iter().for_each(|ev| {
+                        emit_status(&app, &ev);
+                        hit.insert(ev.ns);
+                    }),
+                    Err(e) => tracing::warn!(error = %e, "could not update sandbox statuses"),
+                }
+                // Sandboxes that kept running may hold secrets changed or revoked meanwhile.
+                if up && was == Some(false) {
+                    for n in crate::ns::list(&state.db).unwrap_or_default() {
+                        crate::sandbox::redeliver_running(&state.db, &state.vault, rt, &n.id).await;
                     }
                 }
-                spawn_sandbox_watcher(app.clone());
-                app.emit(ENGINE, &kind);
-                return;
+                // Only when something was running: otherwise nothing stopped.
+                if !up && was == Some(true) {
+                    for ns in &hit {
+                        state.inbox.notify(
+                            ns,
+                            crate::inbox::New {
+                                kind: "engine",
+                                title: "Sandboxes stopped".into(),
+                                body: "Podman or Docker is no longer running. KALYPSO reconnects when it is back.".into(),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+                // At startup the UI reads the engine from `core_info`.
+                if was.is_some() {
+                    app.emit(ENGINE, rt.state());
+                }
+                was = Some(up);
+            }
+            if !up && may_start_podman {
+                may_start_podman = false;
+                if wants(&app, "startPodman") && crate::sandbox::oci::podman_machine_stopped().await {
+                    tracing::info!("starting the Podman machine");
+                    rt.set_starting(true);
+                    app.emit(ENGINE, rt.state());
+                    let started = crate::sandbox::oci::start_podman_machine().await;
+                    rt.set_starting(false);
+                    match started {
+                        Ok(()) => continue, // connect now
+                        Err(e) => {
+                            tracing::warn!(error = %e, "could not start the Podman machine");
+                            app.emit(ENGINE, rt.state());
+                        }
+                    }
+                }
             }
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
     });
 }
 
-fn spawn_sandbox_watcher<H: Host>(app: H) {
+/// Follow the engine's event stream, reconnecting with backoff if it ends.
+fn spawn_sandbox_watcher<H: Host>(app: H) -> tauri::async_runtime::JoinHandle<()> {
     tauri::async_runtime::spawn(async move {
         let mut backoff = Duration::from_secs(1);
         loop {
@@ -149,12 +228,16 @@ fn spawn_sandbox_watcher<H: Host>(app: H) {
             tokio::time::sleep(backoff).await;
             backoff = (backoff * 2).min(Duration::from_secs(30));
         }
-    });
+    })
+}
+
+fn emit_status<H: Host>(app: &H, ev: &SandboxStatusEvent) {
+    app.emit(SANDBOX_STATUS, ev);
 }
 
 fn forward<H: Host>(app: &H, ev: SandboxStatusEvent) {
     match crate::sandbox::apply_event(&app.state().db, &ev) {
-        Ok(true) => app.emit(SANDBOX_STATUS, &ev),
+        Ok(true) => emit_status(app, &ev),
         Ok(false) => {} // Already known, or a sandbox this database no longer has.
         Err(e) => tracing::warn!(error = %e, "could not record sandbox status"),
     }
@@ -227,7 +310,7 @@ fn spawn_policy_events<H: Host>(
 }
 
 /// A desktop-notification switch from the user's preferences (Settings → Preferences). On unless turned off.
-fn wants<H: Host>(app: &H, key: &str) -> bool {
+pub(crate) fn wants<H: Host>(app: &H, key: &str) -> bool {
     let prefs = app.state().db.setting("preferences").ok().flatten();
     prefs.as_ref().and_then(|p| p.get(key)).and_then(|v| v.as_bool()).unwrap_or(true)
 }
@@ -282,6 +365,69 @@ fn spawn_task_events<H: Host>(app: H, mut changes: tokio::sync::broadcast::Recei
                 Err(_) => return,
             }
         }
+    });
+}
+
+/// A namespace's inbox changed (#104); the payload is the namespace.
+pub const INBOX: &str = "inbox://changed";
+
+/// Put what needs the user in the inbox: approvals, budget alerts, and agents that fail or finish.
+fn spawn_inbox<H: Host>(app: H) {
+    let s = app.state();
+    let (inbox, gw, agents, db) = (s.inbox.clone(), s.gateway.clone(), s.agents.clone(), s.db.clone());
+    use crate::inbox::New;
+    /// Call `f` for everything `rx` receives, for the life of the app.
+    fn each<T: Clone + Send + 'static>(mut rx: tokio::sync::broadcast::Receiver<T>, mut f: impl FnMut(T) + Send + 'static) {
+        tauri::async_runtime::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(v) => f(v),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => return,
+                }
+            }
+        });
+    }
+    each(inbox.subscribe(), move |ns| {
+        app.emit(INBOX, &ns);
+    });
+    let (i, d) = (inbox.clone(), db.clone());
+    each(gw.approvals.subscribe(), move |r| {
+        let agent = crate::inbox::agent_named(&d, &r.ns, &r.source);
+        i.notify(
+            &r.ns,
+            New {
+                kind: "approval",
+                title: format!("{} needs your approval", r.source),
+                body: format!("{}\n{}: {}", r.action, r.policy, r.reason),
+                agent_id: agent.as_deref(),
+                approval: Some(&r.id),
+            },
+        );
+    });
+    let i = inbox.clone();
+    each(gw.approvals.subscribe_settled(), move |id| i.settled(&id));
+    let i = inbox.clone();
+    each(gw.subscribe_alerts(), move |a| {
+        i.notify(&a.ns, New { kind: "budget", title: "Budget".into(), body: a.message, ..Default::default() });
+    });
+    each(agents.subscribe(), move |u| {
+        let failed = u.status.as_deref() == Some("failed");
+        let done = u.event.as_ref().filter(|e| e.kind == "result");
+        if !failed && done.is_none() {
+            return;
+        }
+        let Ok(a) = crate::agent::get(&db, &u.ns, &u.agent_id) else { return };
+        // You're in the conversation with kalypso when it answers.
+        if !failed && a.master {
+            return;
+        }
+        let (kind, title, body) = if failed {
+            ("agent_failed", format!("{} failed", a.name), u.reason.unwrap_or_default())
+        } else {
+            ("agent_done", format!("{} finished", a.name), done.map(|e| e.text.clone()).unwrap_or_default())
+        };
+        inbox.notify(&u.ns, New { kind, title, body, agent_id: Some(&a.id), approval: None });
     });
 }
 
