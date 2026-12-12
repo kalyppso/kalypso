@@ -779,5 +779,5 @@ button.repo-row:hover, button.repo-row:focus-visible { background: var(--hover);
 .voice-tour-line { margin: 0; font-size: 21px; line-height: 1.45; letter-spacing: -.01em; color: var(--text); text-wrap: balance; }
 .voice-tour.on-page .voice-tour-line { font-size: 15px; line-height: 1.5; text-shadow: 0 0 18px var(--bg), 0 0 6px var(--bg); }
 .voice-tour-skip { position: fixed; top: 18px; right: 20px; }
-.nav-item.tour-lit { position: relative; color: var(--text) !important; background: color-mix(in srgb, var(--accent) 20%, transparent) !important; box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent-hi) 70%, transparent); border-radius: 8px; transition: background .3s, box-shadow .3s; }
+.nav-item.tour-lit, .astryx-side-nav-item.tour-lit { position: relative; color: var(--text) !important; background: color-mix(in srgb, var(--accent) 20%, transparent) !important; box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent-hi) 70%, transparent); border-radius: 8px; transition: background .3s, box-shadow .3s; }
 @media (prefers-reduced-motion: reduce) { .voice-tour, .voice-tour-orb { transition: none; } }

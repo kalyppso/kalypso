@@ -2,6 +2,8 @@ import type { Agent } from "./types";
 import { sanitizePrefs } from "./prefs";
 import { setTerminalPrefs } from "./components/shell";
 import { useEffect, useRef, useState, type JSX } from "react";
+import { AstryxLook } from "./components/AstryxLook";
+
 import { revealWindow } from "./window";
 import { WindowControls } from "./components/WindowControls";
 import { ApprovalPrompt } from "./components/ApprovalPrompt";
@@ -219,6 +221,7 @@ export function App() {
   const expanded = state.sidebarOpen && !narrow;
   const mode = pos === "top" ? "top" : expanded ? "expanded" : state.prefs.collapseTo === "hidden" ? "hidden" : "rail";
   return (
+    <AstryxLook>
     <>
       {state.ambient && <NeuralWeb theme={state.appearance.theme} active />}
       <div className={`shell pos-${pos} mode-${mode} density-${state.prefs.density}`} data-tauri-drag-region>
@@ -268,5 +271,6 @@ export function App() {
       <UpdateNotice />
       <Setup />
     </>
+    </AstryxLook>
   );
 }

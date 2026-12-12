@@ -14,7 +14,10 @@
   },
   "dependencies": {
     "@astryxdesign/core": "^0.7.22",
+    "@astryxdesign/theme-gothic": "0.7.22",
+    "@astryxdesign/theme-matcha": "0.7.22",
     "@astryxdesign/theme-neutral": "0.7.22",
+    "@astryxdesign/theme-stone": "0.7.22",
     "@fontsource-variable/dm-sans": "^5.3.0",
     "@fontsource-variable/geist": "^5.3.0",
     "@fontsource-variable/geist-mono": "^5.3.0",
