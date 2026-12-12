@@ -31,6 +31,8 @@ import { api, errorMessage, isLive, toNamespace } from "../backend";
 import { Field, Modal, ModalActions, useErrors, usePopover } from "./ui";
 import type { ViewId } from "../types";
 import { useUnread } from "../views/Inbox";
+import { SideNav, SideNavItem, SideNavSection } from "@astryxdesign/core/SideNav";
+import { Badge } from "@astryxdesign/core/Badge";
 
 export interface NavDef {
   id: ViewId;
@@ -120,6 +122,39 @@ export function Sidebar({ rail = false, hidden = false }: { rail?: boolean; hidd
     const el = navRef.current?.querySelector<HTMLElement>(".nav-item.active");
     setMark(el ? { top: el.offsetTop, height: el.offsetHeight } : null);
   }, [state.view, folded, rail]);
+
+  // The labelled sidebar is Astryx's SideNav (#106); the icon rail stays as it was.
+  if (!rail && !hidden) {
+    return (
+      <aside className="sidebar astryx" aria-label="Navigation" data-tauri-drag-region>
+          <SideNav
+            header={<div className="astryx-ns"><NamespaceSwitcher /></div>}
+            footer={
+              <div className="sidebar-me">
+                <UserMenu />
+                <SettingsButton />
+              </div>
+            }
+          >
+            {NAV.map((g) => (
+              <SideNavSection key={g.title} title={g.title}>
+                {g.items.map(({ id, label, icon: Icon }) => (
+                  <SideNavItem
+                    key={id}
+                    label={label}
+                    // data-nav: the voice tour lights the item up (VoiceWelcome).
+                    icon={<span className="nav-ico" data-nav={id}><Icon size={16} /></span>}
+                    isSelected={state.view === id}
+                    endContent={counts[id] ? <Badge label={String(counts[id])} /> : undefined}
+                    onClick={() => dispatch({ type: "view", view: id })}
+                  />
+                ))}
+              </SideNavSection>
+            ))}
+          </SideNav>
+      </aside>
+    );
+  }
 
   return (
     <aside className={`sidebar ${rail ? "rail" : ""}`} aria-hidden={hidden || undefined} aria-label="Navigation" data-tauri-drag-region>

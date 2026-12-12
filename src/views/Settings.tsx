@@ -16,6 +16,7 @@ import { PRESETS, currentPreset, presetPatch, themePatch, themes } from "../them
 import { ACCENTS, FONTS, bestText, fixAccent, fontFamily, themeChecks } from "../appearance";
 import { Field, PageHead, Toggle, modKey, useErrors } from "../components/ui";
 import { NAV } from "../components/Sidebar";
+import { STYLES, useStyle } from "../components/AstryxLook";
 import { APPROVAL_TIMEOUTS, DEFAULT_PREFS, SCROLLBACK, TERM_FONT_SIZES, formatDateTime, formatTime, fromDb, timeZones, type Prefs } from "../prefs";
 import { ColorPicker } from "../components/ColorPicker";
 import { BrandIcon, providerIcon, providerLabel } from "./Auth";
@@ -247,9 +248,27 @@ function AppearanceSection() {
   const toast = useToast();
   const a = state.appearance;
   const set = (patch: Partial<Appearance>) => dispatch({ type: "appearance", patch });
+  const [style, setStyle] = useStyle();
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 22 }}>
+      <div className="field">
+        Style
+        <div className="grid" style={{ gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 8 }}>
+          {STYLES.map((st) => (
+            <button key={st.id} className="tile" aria-pressed={style === st.id} onClick={() => setStyle(st.id)} style={{ borderColor: style === st.id ? "var(--accent-hi)" : undefined }}>
+              <div>
+                <div style={{ fontWeight: 500, color: "var(--text)" }}>{st.label}</div>
+                <div className="faint small">{st.hint}</div>
+              </div>
+              <span className="spacer" />
+              {style === st.id && <Check size={15} color="var(--accent-hi)" />}
+            </button>
+          ))}
+        </div>
+        <span className="faint small">The Astryx styles keep light or dark from your theme below. Gothic is always dark.</span>
+      </div>
+
       <div className="field">
         Theme
         <div className="grid" style={{ gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 8 }}>

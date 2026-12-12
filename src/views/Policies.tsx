@@ -1,5 +1,5 @@
 import { formatTime, fromDb } from "../prefs";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type JSX } from "react";
 import { Ban, Eye, Hand, Plus, ShieldCheck, Trash2 } from "lucide-react";
 import { uid, useNamespaced, useStore, useToast, useCompose } from "../store";
 import { CodeReveal, EmptyState, Field, Modal, ModalActions, PageHead, PrimaryButton, Status, Toggle, useErrors, Skeleton } from "../components/ui";
