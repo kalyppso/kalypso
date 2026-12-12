@@ -2,21 +2,24 @@ import { useEffect, useState, type ReactNode } from "react";
 import { Theme } from "@astryxdesign/core/theme";
 import { themes, themeModes, type ThemeSlug } from "../astryx-themes";
 
-// The app's style (#106): KALYPSO's own look, or one of the Astryx themes.
+// The app's style (#106): KALYPSO's own look, or one of the Astryx themes (Stone by default).
+// The names users see don't mention the library.
 // Per machine, like the folded sidebar sections.
 export type Style = "kalypso" | ThemeSlug;
 const STYLE_KEY = "kalypso.style";
 const STYLE_EVENT = "kalypso:style";
 export const STYLES: { id: Style; label: string; hint: string }[] = [
+  { id: "stone", label: "Stone", hint: "Cool stone and slate. The default" },
   { id: "kalypso", label: "KALYPSO", hint: "Your theme's colours and font" },
-  { id: "neutral", label: "Neutral", hint: "Astryx: quiet greys, Figtree" },
-  { id: "stone", label: "Stone", hint: "Astryx: cool stone and slate" },
-  { id: "matcha", label: "Matcha", hint: "Astryx: earthy greens, script headings" },
-  { id: "gothic", label: "Gothic", hint: "Astryx: dark blue-grey, always dark" },
+  { id: "neutral", label: "Neutral", hint: "Quiet greys" },
+  { id: "matcha", label: "Matcha", hint: "Earthy greens" },
+  { id: "gothic", label: "Gothic", hint: "Dark blue-grey, always dark" },
 ];
+/** What a new install starts with. */
+export const DEFAULT_STYLE: Style = "stone";
 const readStyle = (): Style => {
   const v = localStorage.getItem(STYLE_KEY);
-  return v && STYLES.some((s) => s.id === v) ? (v as Style) : "kalypso";
+  return v && STYLES.some((s) => s.id === v) ? (v as Style) : DEFAULT_STYLE;
 };
 
 export function useStyle(): [Style, (s: Style) => void] {

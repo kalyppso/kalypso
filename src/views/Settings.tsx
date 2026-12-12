@@ -270,7 +270,7 @@ function AppearanceSection() {
             </button>
           ))}
         </div>
-        <span className="faint small">The Astryx styles keep light or dark from your theme below. Gothic is always dark.</span>
+        <span className="faint small">Styles other than KALYPSO keep light or dark from your theme below. Gothic is always dark.</span>
       </div>
 
       <div className="field">
