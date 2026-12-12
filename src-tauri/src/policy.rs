@@ -23,8 +23,8 @@ use crate::providers::{preset, secret_prefix};
 use crate::store::Db;
 use crate::vault::Vault;
 
-/// The most characters of a call an approval shows.
-const MAX_DETAIL: usize = 100_000;
+/// The longest call someone can be asked to approve: nobody reads more than this.
+pub const MAX_DETAIL: usize = 100_000;
 
 /// How long a call waits for the user before it is denied.
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(600);
@@ -301,12 +301,9 @@ fn check_spec(spec: &Spec, call: &ToolCall, secrets: &[String]) -> Option<String
             }
         }
         Spec::Secrets => {
-            let fields = [&call.command, &call.path, &call.url, &call.content];
-            let leaked = secrets
-                .iter()
-                .filter(|s| s.len() >= 6)
-                .find(|s| fields.iter().any(|f| f.as_deref().is_some_and(|t| t.contains(s.as_str()))));
-            leaked.map(|_| "the call contains a secret value".into())
+            let fields = [&call.tool, &call.command, &call.path, &call.url, &call.content];
+            let leaked = secret_forms(secrets).iter().any(|s| fields.iter().any(|f| f.as_deref().is_some_and(|t| t.contains(s.as_str()))));
+            leaked.then(|| "the call contains a secret value".into())
         }
         Spec::Cost { max } => {
             let cost = call.cost?;
@@ -554,10 +551,9 @@ async fn ask_judge(
     }
 }
 
-/// `text` with every secret value in it hidden: as it is, on one line, or as it looks inside JSON.
-/// Longest first, so a value that contains another goes whole. Do this before shortening a text:
-/// half a secret can't be recognised.
-pub fn hide_secrets(text: &str, secrets: &[String]) -> String {
+/// How secret values can look in a call: as they are, on one line, or inside JSON. Longest first;
+/// very short ones are left out, since they match ordinary text.
+fn secret_forms(secrets: &[String]) -> Vec<String> {
     let mut forms: Vec<String> = secrets
         .iter()
         .map(|s| s.trim())
@@ -567,23 +563,25 @@ pub fn hide_secrets(text: &str, secrets: &[String]) -> String {
         })
         .filter(|s| s.len() >= 6)
         .collect();
-    forms.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    forms.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
     forms.dedup();
+    forms
+}
+
+/// `text` with every secret value in it hidden: as it is, on one line, or as it looks inside JSON.
+/// Longest first, so a value that contains another goes whole. Do this before shortening a text:
+/// half a secret can't be recognised.
+pub fn hide_secrets(text: &str, secrets: &[String]) -> String {
+    let forms = secret_forms(secrets);
     forms.iter().fold(text.to_string(), |t, s| t.replace(s.as_str(), "••••••"))
 }
 
 /// Everything in the call, for the person approving it: line breaks kept, nothing cut, secret
-/// values hidden. What is too long to show on screen is left out, and the text starts by saying so.
+/// values hidden. A call longer than [`MAX_DETAIL`] can't be approved (`gateway::decide`).
 pub fn describe_whole(call: &ToolCall, secrets: &[String]) -> String {
     let fields = [&call.tool, &call.command, &call.url, &call.path, &call.content];
     let parts: Vec<&str> = fields.into_iter().flatten().map(String::as_str).filter(|s| !s.is_empty()).collect();
-    let whole = hide_secrets(&format!("{}: {}", call.kind, parts.join("\n")), secrets);
-    let left_out = whole.chars().count().saturating_sub(MAX_DETAIL);
-    if left_out == 0 {
-        return whole;
-    }
-    let shown: String = whole.chars().take(MAX_DETAIL).collect();
-    format!("[Too long to show: the last {left_out} characters are missing here]\n{shown}")
+    hide_secrets(&format!("{}: {}", call.kind, parts.join("\n")), secrets)
 }
 
 /// One line describing the call for logs and notifications, with secret values hidden.
@@ -1235,8 +1233,10 @@ mod tests {
         let long =
             ToolCall { kind: "bash".into(), command: Some(format!("{}\nrm -rf / # token-123", "x".repeat(5000))), ..Default::default() };
         assert!(describe_whole(&long, &secrets).ends_with("\nrm -rf / # ••••••"), "whoever approves sees the end");
-        let huge = ToolCall { kind: "file_write".into(), content: Some("x".repeat(MAX_DETAIL * 2)), ..Default::default() };
-        assert!(describe_whole(&huge, &secrets).starts_with("[Too long to show: the last 100012 characters"));
+        // The leak check knows the same forms.
+        let json = ToolCall { kind: "mcp".into(), content: Some(serde_json::json!({ "k": key }).to_string()), ..Default::default() };
+        assert!(check_spec(&Spec::Secrets, &json, &secrets).is_some());
+        assert!(check_spec(&Spec::Secrets, &ToolCall { content: Some("{}".into()), ..json }, &secrets).is_none());
         // Cut at 240 characters, in the middle of the value.
         assert!(!bash(format!("{} token-123-longer", "x".repeat(225))).contains("tok"));
         let ask = ToolCall { kind: "secret".into(), tool: Some("K".into()), command: Some("run token-123".into()), ..Default::default() };

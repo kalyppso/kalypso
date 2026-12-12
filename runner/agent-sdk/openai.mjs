@@ -298,7 +298,7 @@ const TOOLS = [
       const text = fs.readFileSync(file, "utf8");
       const n = text.split(String(a.old_text)).length - 1;
       if (n !== 1) return `not changed: old_text appears ${n} times in ${file} (it must appear exactly once)`;
-      fs.writeFileSync(file, text.replace(String(a.old_text), String(a.new_text)));
+      fs.writeFileSync(file, text.replace(String(a.old_text), () => String(a.new_text ?? "")));
       return `edited ${file}`;
     },
   },

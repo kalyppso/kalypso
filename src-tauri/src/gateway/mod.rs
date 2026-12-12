@@ -991,6 +991,16 @@ pub(crate) async fn decide(
         if policy::granted(&gw.db, &key_id, &h.policy.id).unwrap_or(false) {
             continue;
         }
+        if detail.len() > policy::MAX_DETAIL {
+            log(&h.policy, "blocked");
+            return Err(deny(
+                &h.policy,
+                format!(
+                    "Policy \"{}\" needs the user's approval, and this call is too long for them to read. Do it in smaller steps.",
+                    h.policy.name
+                ),
+            ));
+        }
         log(&h.policy, "asked");
         let req = policy::ApprovalRequest {
             id: crate::vault::new_id("ap"),

@@ -485,6 +485,26 @@ async fn a_local_model_can_be_the_judge() {
 }
 
 #[tokio::test]
+async fn a_call_too_long_to_read_is_never_put_up_for_approval() {
+    let e = env().await;
+    let rule = crate::policy::NewPolicy {
+        name: "Ask first".into(),
+        rule: "Ask before curl.".into(),
+        category: "custom".into(),
+        enforcement: "approve".into(),
+        applies_to: None,
+        spec: crate::policy::Spec::Command { patterns: vec!["curl".into()] },
+        everywhere: None,
+    };
+    crate::policy::create(&e.db, "work", rule).unwrap();
+    let token = mint(&e.db, "work", None, "agent").unwrap().token;
+    let long = format!("curl x # {}", "y".repeat(crate::policy::MAX_DETAIL));
+    let d = check(&e.gw, &token, serde_json::json!({"kind": "bash", "command": long})).await;
+    assert_eq!(d.decision, "deny");
+    assert!(d.reason.unwrap().contains("smaller steps"));
+}
+
+#[tokio::test]
 async fn a_call_too_large_to_check_is_refused() {
     let e = env().await;
     let token = mint(&e.db, "work", None, "agent").unwrap().token;
