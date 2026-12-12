@@ -32,6 +32,7 @@ import { Registry } from "./views/Registry";
 import { Integrations } from "./views/Integrations";
 import { Policies } from "./views/Policies";
 import { Memory } from "./views/Memory";
+import { Inbox } from "./views/Inbox";
 import { SettingsView } from "./views/Settings";
 import { UpdateNotice } from "./components/UpdateNotice";
 import { Setup } from "./views/Setup";
@@ -43,6 +44,7 @@ const views: Record<ViewId, () => JSX.Element> = {
   agents: Agents,
   prompts: Prompts,
   memory: Memory,
+  inbox: Inbox,
   tracker: Tracker,
   git: Git,
   sandboxes: Sandboxes,

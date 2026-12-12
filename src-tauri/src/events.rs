@@ -55,14 +55,32 @@ pub fn spawn_engine_watcher(app: AppHandle) {
                 } else {
                     tracing::warn!("no container engine answers");
                 }
+                let mut hit = std::collections::BTreeSet::new();
                 match crate::sandbox::reconcile(&state.db, rt).await {
-                    Ok(changed) => changed.iter().for_each(|ev| emit_status(&app, ev)),
+                    Ok(changed) => changed.into_iter().for_each(|ev| {
+                        emit_status(&app, &ev);
+                        hit.insert(ev.ns);
+                    }),
                     Err(e) => tracing::warn!(error = %e, "could not update sandbox statuses"),
                 }
                 // Sandboxes that kept running may hold secrets changed or revoked meanwhile.
                 if up && was == Some(false) {
                     for n in crate::ns::list(&state.db).unwrap_or_default() {
                         crate::sandbox::redeliver_running(&state.db, &state.vault, rt, &n.id).await;
+                    }
+                }
+                // Only when something was running: otherwise nothing stopped.
+                if !up && was == Some(true) {
+                    for ns in &hit {
+                        state.inbox.notify(
+                            ns,
+                            crate::inbox::New {
+                                kind: "engine",
+                                title: "Sandboxes stopped".into(),
+                                body: "Podman or Docker is no longer running. KALYPSO reconnects when it is back.".into(),
+                                ..Default::default()
+                            },
+                        );
                     }
                 }
                 // At startup the UI reads the engine from `core_info`.
@@ -270,6 +288,73 @@ pub fn spawn_task_events(app: AppHandle, mut changes: tokio::sync::broadcast::Re
                 Err(_) => return,
             }
         }
+    });
+}
+
+/// A namespace's inbox changed (#104); the payload is the namespace.
+pub const INBOX: &str = "inbox://changed";
+
+/// Put what needs the user in the inbox: approvals, budget alerts, and agents that fail or finish.
+pub fn spawn_inbox(
+    app: AppHandle,
+    inbox: std::sync::Arc<crate::inbox::Inbox>,
+    gw: &crate::gateway::Gateway,
+    agents: &crate::agent::supervisor::Supervisor,
+    db: std::sync::Arc<crate::store::Db>,
+) {
+    use crate::inbox::New;
+    /// Call `f` for everything `rx` receives, for the life of the app.
+    fn each<T: Clone + Send + 'static>(mut rx: tokio::sync::broadcast::Receiver<T>, mut f: impl FnMut(T) + Send + 'static) {
+        tauri::async_runtime::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(v) => f(v),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => return,
+                }
+            }
+        });
+    }
+    each(inbox.subscribe(), move |ns| {
+        let _ = app.emit(INBOX, &ns);
+    });
+    let (i, d) = (inbox.clone(), db.clone());
+    each(gw.approvals.subscribe(), move |r| {
+        let agent = crate::inbox::agent_named(&d, &r.ns, &r.source);
+        i.notify(
+            &r.ns,
+            New {
+                kind: "approval",
+                title: format!("{} needs your approval", r.source),
+                body: format!("{}\n{}: {}", r.action, r.policy, r.reason),
+                agent_id: agent.as_deref(),
+                approval: Some(&r.id),
+            },
+        );
+    });
+    let i = inbox.clone();
+    each(gw.approvals.subscribe_settled(), move |id| i.settled(&id));
+    let i = inbox.clone();
+    each(gw.subscribe_alerts(), move |a| {
+        i.notify(&a.ns, New { kind: "budget", title: "Budget".into(), body: a.message, ..Default::default() });
+    });
+    each(agents.subscribe(), move |u| {
+        let failed = u.status.as_deref() == Some("failed");
+        let done = u.event.as_ref().filter(|e| e.kind == "result");
+        if !failed && done.is_none() {
+            return;
+        }
+        let Ok(a) = crate::agent::get(&db, &u.ns, &u.agent_id) else { return };
+        // You're in the conversation with kalypso when it answers.
+        if !failed && a.master {
+            return;
+        }
+        let (kind, title, body) = if failed {
+            ("agent_failed", format!("{} failed", a.name), u.reason.unwrap_or_default())
+        } else {
+            ("agent_done", format!("{} finished", a.name), done.map(|e| e.text.clone()).unwrap_or_default())
+        };
+        inbox.notify(&u.ns, New { kind, title, body, agent_id: Some(&a.id), approval: None });
     });
 }
 

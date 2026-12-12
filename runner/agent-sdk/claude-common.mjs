@@ -7,10 +7,9 @@ import http from "node:http";
 import net from "node:net";
 import path from "node:path";
 
-/** Translate a Claude tool call into the policy engine's terms. */
+/** Translate a Claude tool call into the policy engine's terms: all of it, so rules see what runs. */
 export function toolCall(name, input = {}) {
   const s = (v) => (typeof v === "string" ? v : undefined);
-  const clip = (t, n = 4000) => (t.length > n ? t.slice(0, n) + ` … (${t.length - n} more characters)` : t);
   switch (name) {
     case "Bash":
       return { kind: "bash", command: s(input.command) };
@@ -31,8 +30,8 @@ export function toolCall(name, input = {}) {
     case "WebSearch":
       return { kind: "web_search", content: s(input.query) };
     default:
-      if (name.startsWith("mcp__")) return { kind: "mcp", tool: name, content: clip(JSON.stringify(input)) };
-      return { kind: name.toLowerCase(), tool: name, content: clip(JSON.stringify(input)) };
+      if (name.startsWith("mcp__")) return { kind: "mcp", tool: name, content: JSON.stringify(input) };
+      return { kind: name.toLowerCase(), tool: name, content: JSON.stringify(input) };
   }
 }
 

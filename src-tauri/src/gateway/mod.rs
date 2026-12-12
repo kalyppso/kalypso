@@ -54,6 +54,9 @@ pub const SANDBOX_URL: &str = "http://gateway.kalypso";
 /// Where sandboxes find the gateway socket.
 pub const SANDBOX_SOCKET_DIR: &str = "/run/kalypso/gateway";
 const MAX_REQUEST: usize = 64 << 20;
+/// The largest tool call that can be checked, far above what a model writes in one. The runner
+/// takes a refused check as a no.
+const MAX_CHECK: usize = 2 << 20;
 
 static SOCKET_DIR: OnceLock<PathBuf> = OnceLock::new();
 
@@ -563,7 +566,7 @@ impl Gateway {
         Router::new()
             .route("/health", get(|| async { "ok" }))
             // "_" can't start a provider name, so this never shadows a provider route.
-            .route("/_kalypso/policy/check", post(policy_check))
+            .route("/_kalypso/policy/check", post(policy_check).layer(DefaultBodyLimit::max(MAX_CHECK)))
             .fallback(proxy)
             .layer(DefaultBodyLimit::max(MAX_REQUEST))
             .with_state(self.clone())
@@ -951,16 +954,14 @@ pub(crate) async fn decide(
         Ok(p) => p,
         Err(e) => return Err(internal(&e)),
     };
-    let secrets = if policies.iter().any(|p| p.spec == policy::Spec::Secrets) {
-        match gw.vault.values_for_scan(&gw.db, &ns) {
-            Ok(s) => s,
-            // Can't check for leaks: fail closed.
-            Err(e) => return Err(internal(&e)),
-        }
-    } else {
-        Vec::new()
+    // For the leak check, and to keep values out of logs, prompts and notifications. Without them
+    // neither can be done: fail closed.
+    let secrets = match gw.vault.values_for_scan(&gw.db, &ns) {
+        Ok(s) => s,
+        Err(e) => return Err(internal(&e)),
     };
     let action = policy::describe(call, &secrets);
+    let detail = policy::describe_whole(call, &secrets);
     let log = |p: &policy::Policy, outcome: &str| {
         if let Err(e) = policy::log(&gw.db, &ns, p, &source, &action, outcome) {
             tracing::error!(error = %e, "could not record a policy decision");
@@ -1004,6 +1005,16 @@ pub(crate) async fn decide(
         if policy::granted(&gw.db, &key_id, &h.policy.id).unwrap_or(false) {
             continue;
         }
+        if detail.len() > policy::MAX_DETAIL {
+            log(&h.policy, "blocked");
+            return Err(deny(
+                &h.policy,
+                format!(
+                    "Policy \"{}\" needs the user's approval, and this call is too long for them to read. Do it in smaller steps.",
+                    h.policy.name
+                ),
+            ));
+        }
         log(&h.policy, "asked");
         let req = policy::ApprovalRequest {
             id: crate::vault::new_id("ap"),
@@ -1014,6 +1025,7 @@ pub(crate) async fn decide(
             reason: h.reason.clone(),
             source: source.clone(),
             action: action.clone(),
+            detail: detail.clone(),
         };
         match gw.approvals.ask(req, gw.approval_wait()).await {
             Answer::Approved { remember } => {
@@ -1056,6 +1068,7 @@ pub(crate) async fn decide(
                 reason: d.reason.clone(),
                 source: source.clone(),
                 action: action.clone(),
+                detail: detail.clone(),
             };
             match gw.approvals.ask(req, gw.approval_wait()).await {
                 Answer::Approved { remember } => {

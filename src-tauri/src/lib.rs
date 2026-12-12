@@ -12,6 +12,7 @@ pub mod forward;
 pub mod gateway;
 pub mod github;
 pub mod gitlab;
+pub mod inbox;
 pub mod ipc;
 pub mod kx_changes;
 pub mod links;
@@ -205,6 +206,14 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
         ipc::prompt_delete,
         ipc::chat_settings_get,
         ipc::chat_settings_set,
+        ipc::inbox_list,
+        ipc::inbox_unread,
+        ipc::inbox_mark,
+        ipc::inbox_mute,
+        ipc::channel_list,
+        ipc::channel_save,
+        ipc::channel_delete,
+        ipc::channel_test,
         ipc::memory_list,
         ipc::memory_graph,
         ipc::memory_add,
@@ -373,6 +382,9 @@ pub fn run() {
                 }
             });
         }
+        let inbox = inbox::Inbox::new(db.clone(), vault.clone());
+        inbox.reset_after_restart();
+        events::spawn_inbox(app.handle().clone(), inbox.clone(), &gw, &agents, db.clone());
         app.manage(AppState {
             db,
             vault,
@@ -384,6 +396,7 @@ pub fn run() {
             board,
             github,
             gitlab: gitlab::GitLab::default(),
+            inbox: inbox.clone(),
         });
         // Prepares every namespace's network, follows sandbox events, and connects to an engine
         // started (or restarted) after KALYPSO, without a restart.

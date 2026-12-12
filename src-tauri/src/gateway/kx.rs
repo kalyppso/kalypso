@@ -372,6 +372,7 @@ async fn ask_as(gw: &Gateway, me: &AgentRecord, policy_id: &str, what: &str, why
         rule: POLICY_RULE.into(),
         reason: why.into(),
         source: me.name.clone(),
+        detail: what.into(),
         action: what.into(),
     };
     // Each change is asked for on its own: "don't ask again" doesn't carry over.
@@ -1330,6 +1331,14 @@ mod parity {
         ("provider_save", "provider keys come from the user"),
         ("provider_remove", "provider keys come from the user"),
         ("mcp_health", "shown in Toolkit"),
+        ("inbox_list", "the user's inbox"),
+        ("inbox_unread", "the user's inbox"),
+        ("inbox_mark", "the user's inbox"),
+        ("inbox_mute", "the user's inbox"),
+        ("channel_list", "where the user is notified"),
+        ("channel_save", "kalypso can't send the user's notifications elsewhere"),
+        ("channel_delete", "where the user is notified"),
+        ("channel_test", "where the user is notified"),
         ("skill_save", "adding code agents run is the user's"),
         ("skill_delete", "removing skills is the user's"),
         ("mcp_save", "adding servers agents run is the user's"),

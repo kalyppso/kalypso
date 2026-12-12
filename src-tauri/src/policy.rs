@@ -23,6 +23,9 @@ use crate::providers::{preset, secret_prefix};
 use crate::store::Db;
 use crate::vault::Vault;
 
+/// The longest call someone can be asked to approve: nobody reads more than this.
+pub const MAX_DETAIL: usize = 100_000;
+
 /// How long a call waits for the user before it is denied.
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -298,12 +301,9 @@ fn check_spec(spec: &Spec, call: &ToolCall, secrets: &[String]) -> Option<String
             }
         }
         Spec::Secrets => {
-            let fields = [&call.command, &call.path, &call.url, &call.content];
-            let leaked = secrets
-                .iter()
-                .filter(|s| s.len() >= 6)
-                .find(|s| fields.iter().any(|f| f.as_deref().is_some_and(|t| t.contains(s.as_str()))));
-            leaked.map(|_| "the call contains a secret value".into())
+            let fields = [&call.tool, &call.command, &call.path, &call.url, &call.content];
+            let leaked = secret_forms(secrets).iter().any(|s| fields.iter().any(|f| f.as_deref().is_some_and(|t| t.contains(s.as_str()))));
+            leaked.then(|| "the call contains a secret value".into())
         }
         Spec::Cost { max } => {
             let cost = call.cost?;
@@ -587,7 +587,40 @@ fn clip_for_judge(call_json: &str) -> std::borrow::Cow<'_, str> {
     format!("{} [... {} characters left out ...] {}", &call_json[..head], tail - head, &call_json[tail..]).into()
 }
 
-/// One line describing the call for logs and approval prompts, with secret values hidden.
+/// How secret values can look in a call: as they are, on one line, or inside JSON. Longest first;
+/// very short ones are left out, since they match ordinary text.
+fn secret_forms(secrets: &[String]) -> Vec<String> {
+    let mut forms: Vec<String> = secrets
+        .iter()
+        .map(|s| s.trim())
+        .flat_map(|s| {
+            let json = serde_json::to_string(s).unwrap_or_default();
+            [s.to_string(), s.replace('\n', " "), json.trim_matches('"').to_string()]
+        })
+        .filter(|s| s.len() >= 6)
+        .collect();
+    forms.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
+    forms.dedup();
+    forms
+}
+
+/// `text` with every secret value in it hidden: as it is, on one line, or as it looks inside JSON.
+/// Longest first, so a value that contains another goes whole. Do this before shortening a text:
+/// half a secret can't be recognised.
+pub fn hide_secrets(text: &str, secrets: &[String]) -> String {
+    let forms = secret_forms(secrets);
+    forms.iter().fold(text.to_string(), |t, s| t.replace(s.as_str(), "••••••"))
+}
+
+/// Everything in the call, for the person approving it: line breaks kept, nothing cut, secret
+/// values hidden. A call longer than [`MAX_DETAIL`] can't be approved (`gateway::decide`).
+pub fn describe_whole(call: &ToolCall, secrets: &[String]) -> String {
+    let fields = [&call.tool, &call.command, &call.url, &call.path, &call.content];
+    let parts: Vec<&str> = fields.into_iter().flatten().map(String::as_str).filter(|s| !s.is_empty()).collect();
+    hide_secrets(&format!("{}: {}", call.kind, parts.join("\n")), secrets)
+}
+
+/// One line describing the call for logs and notifications, with secret values hidden.
 pub fn describe(call: &ToolCall, secrets: &[String]) -> String {
     if call.kind == "secret" {
         // "secret STRIPE_KEY for `npm test`: run the billing tests"
@@ -597,6 +630,7 @@ pub fn describe(call: &ToolCall, secrets: &[String]) -> String {
             call.command.as_deref().unwrap_or_default().replace('\n', " "),
             call.content.as_deref().unwrap_or("no reason given").replace('\n', " ")
         );
+        line = hide_secrets(&line, secrets);
         if line.chars().count() > 300 {
             line = line.chars().take(299).collect::<String>() + "…";
         }
@@ -604,10 +638,8 @@ pub fn describe(call: &ToolCall, secrets: &[String]) -> String {
     }
     let what =
         call.command.clone().or_else(|| call.url.clone()).or_else(|| call.path.clone()).or_else(|| call.tool.clone()).unwrap_or_default();
-    let mut line = format!("{}: {}", call.kind, what.replace('\n', " "));
-    for s in secrets.iter().filter(|s| s.len() >= 6) {
-        line = line.replace(s.as_str(), "••••••");
-    }
+    let mut line = format!("{}: {}", call.kind, what);
+    line = hide_secrets(&line, secrets).replace('\n', " ");
     if line.chars().count() > 240 {
         line = line.chars().take(239).collect::<String>() + "…";
     }
@@ -905,7 +937,10 @@ pub struct ApprovalRequest {
     pub rule: String,
     pub reason: String,
     pub source: String,
+    /// The call in one short line.
     pub action: String,
+    /// The whole call: what approval prompts show.
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1207,6 +1242,7 @@ mod tests {
             reason: "".into(),
             source: "api".into(),
             action: "git push".into(),
+            detail: String::new(),
         };
         // Answered (here from the chat): announced.
         let a = approvals.clone();
@@ -1222,6 +1258,28 @@ mod tests {
         assert_eq!(settled.recv().await.unwrap(), "two");
     }
 
+    #[test]
+    fn descriptions_hide_secrets_before_they_are_shortened() {
+        let key = "-----BEGIN KEY-----\nabcdefghij\n-----END KEY-----\n".to_string();
+        let secrets = vec!["token-123".to_string(), "token-123-longer".to_string(), key.clone()];
+        let bash = |c: String| describe(&ToolCall { kind: "bash".into(), command: Some(c), ..Default::default() }, &secrets);
+        assert_eq!(bash("curl -H token-123-longer".into()), "bash: curl -H ••••••");
+        assert!(!bash(format!("echo '{key}'")).contains("abcdefghij"), "over several lines");
+        assert!(!describe(&ToolCall { kind: "token-123".into(), ..Default::default() }, &secrets).contains("token-123"), "in any field");
+        let long =
+            ToolCall { kind: "bash".into(), command: Some(format!("{}\nrm -rf / # token-123", "x".repeat(5000))), ..Default::default() };
+        assert!(describe_whole(&long, &secrets).ends_with("\nrm -rf / # ••••••"), "whoever approves sees the end");
+        // The leak check knows the same forms.
+        let json = ToolCall { kind: "mcp".into(), content: Some(serde_json::json!({ "k": key }).to_string()), ..Default::default() };
+        assert!(check_spec(&Spec::Secrets, &json, &secrets).is_some());
+        assert!(check_spec(&Spec::Secrets, &ToolCall { content: Some("{}".into()), ..json }, &secrets).is_none());
+        // Cut at 240 characters, in the middle of the value.
+        assert!(!bash(format!("{} token-123-longer", "x".repeat(225))).contains("tok"));
+        let ask = ToolCall { kind: "secret".into(), tool: Some("K".into()), command: Some("run token-123".into()), ..Default::default() };
+        assert!(!describe(&ask, &secrets).contains("token-123"));
+        assert!(!hide_secrets(&serde_json::json!({ "k": key }).to_string(), &secrets).contains("abcdefghij"));
+    }
+
     #[tokio::test]
     async fn approvals_wait_for_an_answer() {
         let a = std::sync::Arc::new(Approvals::default());
@@ -1235,6 +1293,7 @@ mod tests {
             reason: "x".into(),
             source: "box".into(),
             action: "http: https://x".into(),
+            detail: String::new(),
         };
         let waiter = tokio::spawn({
             let a = a.clone();
