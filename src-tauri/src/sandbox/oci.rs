@@ -166,9 +166,21 @@ impl OciProvider {
             _ => return, // No relay yet, or not running: starting it comes back here.
         };
         let Some(ip) = host_gateway_ip(&hosts) else { return };
+        // Asking Windows which adapter has the address starts PowerShell (a second or two), and
+        // this runs on every sandbox start: ask once per address.
+        static ON_WSL: std::sync::Mutex<Option<std::collections::HashMap<std::net::IpAddr, bool>>> = std::sync::Mutex::new(None);
+        let known = ON_WSL.lock().unwrap().as_ref().and_then(|m| m.get(&ip).copied());
+        let on_wsl = match known {
+            Some(v) => v,
+            None => {
+                let v = super::host_bridge::on_wsl_adapter(ip).await;
+                ON_WSL.lock().unwrap().get_or_insert_with(Default::default).insert(ip, v);
+                v
+            }
+        };
         // Any other address is either the engine's own, which it forwards to loopback itself, or
         // one that other computers may reach.
-        if !super::host_bridge::on_wsl_adapter(ip).await {
+        if !on_wsl {
             tracing::info!(%ip, "the engine's host address isn't the WSL adapter's; not listening there");
             return;
         }

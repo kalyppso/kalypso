@@ -212,5 +212,6 @@ claude.on("exit", (code, signal) => {
   hooks.close();
   gw.shim?.close();
   if (code && !refused) emit({ t: "error", text: `Claude Code stopped (exit ${code}).` });
-  process.exit(refused ? 3 : code ?? (signal ? 1 : 0));
+  // 64 means "this image has no runner" to the supervisor, which then stops retrying: never pass it on.
+  process.exit(refused ? 3 : code === 64 ? 1 : code ?? (signal ? 1 : 0));
 });
