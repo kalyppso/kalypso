@@ -1,6 +1,10 @@
 import { useEffect, useState } from "react";
 import { invoke, listen, mode } from "./transport";
 import type { PullRequest } from "./bindings/PullRequest";
+import type { Server } from "./bindings/Server";
+import type { ServerInput } from "./bindings/ServerInput";
+import type { ServerCheck } from "./bindings/ServerCheck";
+import type { Found as FoundServer } from "./bindings/Found";
 import type { BackupInfo } from "./bindings/BackupInfo";
 import type { DataInfo } from "./bindings/DataInfo";
 import type { PruneReport } from "./bindings/PruneReport";
@@ -239,6 +243,15 @@ export const api = {
   connectionCreate: (ns: string, link: NewLink) => invoke<LinkRecord>("connection_create", { ns, link }),
   connectionTest: (ns: string, id: string) => invoke<LinkRecord>("connection_test", { ns, id }),
   connectionDelete: (ns: string, id: string) => invoke<void>("connection_delete", { ns, id }),
+  serverList: (ns: string) => invoke<Server[]>("server_list", { ns }),
+  serverSave: (ns: string, server: ServerInput) => invoke<Server>("server_save", { ns, server }),
+  serverCheck: (ns: string, id: string) => invoke<Server>("server_check", { ns, id }),
+  serverTrustKey: (ns: string, id: string) => invoke<Server>("server_trust_key", { ns, id }),
+  serverHistory: (ns: string, id: string) => invoke<ServerCheck[]>("server_history", { ns, id }),
+  serverDelete: (ns: string, id: string) => invoke<void>("server_delete", { ns, id }),
+  serverImportSshConfig: () => invoke<FoundServer[]>("server_import_ssh_config"),
+  serverImportCsv: (text: string) => invoke<FoundServer[]>("server_import_csv", { text }),
+  serverReadKey: (path: string) => invoke<string>("server_read_key", { path }),
   sandboxProviders: () => invoke<ProviderInfo[]>("sandbox_providers"),
   sandboxList: (ns: string) => invoke<SandboxRecord[]>("sandbox_list", { ns }),
   sandboxCreate: (ns: string, spec: NewSandbox) => invoke<SandboxRecord>("sandbox_create", { ns, spec }),
@@ -309,6 +322,7 @@ export const onUsage = (fn: (e: UsageEvent) => void) => listen<UsageEvent>("usag
 /** The current minute's numbers per namespace, every 2 s (src-tauri/src/events.rs, #21). */
 export const onMetricsTick = (fn: (t: MetricsTick) => void) => listen<MetricsTick>("metrics://tick", (e) => fn(e.payload));
 /** A namespace's links went up or down (src-tauri/src/events.rs, #23). */
+export const onServersChanged = (fn: (ns: string) => void) => listen<string>("servers://changed", (e) => fn(e.payload));
 export const onLinksChanged = (fn: (ns: string) => void) => listen<string>("links://changed", (e) => fn(e.payload));
 
 /** Budget caps reached or crossed (src-tauri/src/budget.rs). Also shown as desktop notifications. */

@@ -21,6 +21,7 @@ export type ViewId =
   | "sandboxes"
   | "secrets"
   | "connections"
+  | "servers"
   | "budget"
   | "registry"
   | "integrations"

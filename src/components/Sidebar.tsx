@@ -9,6 +9,7 @@ import {
   Brain,
   BrainCircuit,
   Cable,
+  Server,
   Check,
   ChevronDown,
   ChevronsUpDown,
@@ -53,6 +54,7 @@ export const NAV: { title: string; items: NavDef[] }[] = [
       { id: "git", label: "Changes", icon: GitCommitHorizontal },
       { id: "sandboxes", label: "Sandboxes", icon: Boxes },
       { id: "connections", label: "Links", icon: Cable },
+      { id: "servers", label: "Servers", icon: Server },
     ],
   },
 

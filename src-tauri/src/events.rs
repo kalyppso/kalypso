@@ -85,6 +85,7 @@ pub fn spawn_watchers<H: Host>(host: H) {
     spawn_metrics(host.clone());
     spawn_links(host.clone());
     spawn_changes(host.clone());
+    spawn_servers(host.clone());
     spawn_prices(host);
 }
 
@@ -506,6 +507,28 @@ fn spawn_links<H: Host>(app: H) {
                 app.emit(LINKS_CHANGED, &ns);
             }
             tokio::time::sleep(crate::links::HEARTBEAT).await;
+        }
+    });
+}
+
+/// A namespace's servers changed status (#71); the payload is the namespace.
+pub const SERVERS_CHANGED: &str = "servers://changed";
+
+/// Check every server every few minutes: reachability, latency, OS and engines (#71).
+fn spawn_servers<H: Host>(app: H) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let state = app.state();
+            let mut changed = std::collections::BTreeSet::new();
+            for srv in crate::servers::all(&state.db).unwrap_or_default() {
+                if crate::ipc::check_server(state, &srv).await {
+                    changed.insert(srv.ns.clone());
+                }
+            }
+            for ns in changed {
+                app.emit(SERVERS_CHANGED, &ns);
+            }
+            tokio::time::sleep(crate::servers::HEARTBEAT).await;
         }
     });
 }

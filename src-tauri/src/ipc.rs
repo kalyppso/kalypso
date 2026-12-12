@@ -1218,6 +1218,120 @@ pub fn connection_delete(s: Core<'_>, ns: String, id: String) -> Result<()> {
     crate::links::delete(&s.db, &ns, &id)
 }
 
+// ---------- Servers (#71) ----------
+
+#[tauri::command]
+pub fn server_list(s: Core<'_>, ns: String) -> Result<Vec<crate::servers::Server>> {
+    ensure_ns(&s, &ns)?;
+    crate::servers::list(&s.db, &ns)
+}
+
+/// Add or edit a server, then check it once.
+#[tauri::command]
+pub async fn server_save(s: Core<'_>, ns: String, server: crate::servers::ServerInput) -> Result<crate::servers::Server> {
+    ensure_ns(&s, &ns)?;
+    let editing = server.id.is_some();
+    let saved = crate::servers::save(&s.db, &s.vault, &ns, server)?;
+    s.db.audit(Some(&ns), "user", if editing { "server.update" } else { "server.create" }, &saved.name)?;
+    check_server(&s, &saved).await;
+    crate::servers::get(&s.db, &ns, &saved.id)
+}
+
+#[tauri::command]
+pub async fn server_check(s: Core<'_>, ns: String, id: String) -> Result<crate::servers::Server> {
+    ensure_ns(&s, &ns)?;
+    let srv = crate::servers::get(&s.db, &ns, &id)?;
+    check_server(&s, &srv).await;
+    crate::servers::get(&s.db, &ns, &id)
+}
+
+/// Trust the host key a server shows now, after it changed (a reinstalled machine).
+#[tauri::command]
+pub async fn server_trust_key(s: Core<'_>, ns: String, id: String) -> Result<crate::servers::Server> {
+    ensure_ns(&s, &ns)?;
+    let srv = crate::servers::forget_host_key(&s.db, &ns, &id)?;
+    s.db.audit(Some(&ns), "user", "server.trust_key", &srv.name)?;
+    check_server(&s, &srv).await;
+    crate::servers::get(&s.db, &ns, &id)
+}
+
+#[tauri::command]
+pub fn server_history(s: Core<'_>, ns: String, id: String) -> Result<Vec<crate::servers::ServerCheck>> {
+    ensure_ns(&s, &ns)?;
+    crate::servers::history(&s.db, &ns, &id)
+}
+
+#[tauri::command]
+pub fn server_delete(s: Core<'_>, ns: String, id: String) -> Result<()> {
+    ensure_ns(&s, &ns)?;
+    let srv = crate::servers::get(&s.db, &ns, &id)?;
+    crate::servers::delete(&s.db, &s.vault, &ns, &id)?;
+    s.db.audit(Some(&ns), "user", "server.delete", &srv.name)
+}
+
+/// Servers to import from `~/.ssh/config` on the machine the core runs on.
+#[tauri::command]
+pub fn server_import_ssh_config() -> Result<Vec<crate::servers::Found>> {
+    let path = home_ssh()?.join("config");
+    let text = std::fs::read_to_string(&path).map_err(|e| KalypsoError::NotFound(format!("{}: {e}", path.display())))?;
+    Ok(crate::servers::parse_ssh_config(&text))
+}
+
+/// Servers in a CSV the person pasted or picked.
+#[tauri::command]
+pub fn server_import_csv(text: String) -> Result<Vec<crate::servers::Found>> {
+    crate::servers::parse_csv(&text)
+}
+
+/// A private key named by `~/.ssh/config`, read only from `~/.ssh` so the import can't be
+/// pointed at other files.
+#[tauri::command]
+pub fn server_read_key(path: String) -> Result<String> {
+    let dir = home_ssh()?;
+    let p = match path.strip_prefix("~/") {
+        Some(rest) => dir.parent().unwrap_or(&dir).join(rest),
+        None => std::path::PathBuf::from(&path),
+    };
+    let p = p.canonicalize().map_err(|e| KalypsoError::NotFound(format!("{path}: {e}")))?;
+    if !p.starts_with(dir.canonicalize().unwrap_or(dir)) {
+        return Err(KalypsoError::Invalid("only keys in ~/.ssh can be imported".into()));
+    }
+    let key = std::fs::read_to_string(&p).map_err(|e| KalypsoError::NotFound(format!("{path}: {e}")))?;
+    if !key.contains("PRIVATE KEY-----") {
+        return Err(KalypsoError::Invalid(format!("{path} isn't a private key")));
+    }
+    Ok(key)
+}
+
+fn home_ssh() -> Result<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .ok_or_else(|| KalypsoError::NotFound("no home folder".into()))?;
+    Ok(std::path::PathBuf::from(home).join(".ssh"))
+}
+
+/// Check a server, write the result, and when its host key just changed, log it and say so in
+/// the Inbox. True when what the Servers page shows changed.
+pub(crate) async fn check_server(s: &AppState, srv: &crate::servers::Server) -> bool {
+    let c = crate::ssh::check(&s.db, &s.vault, srv).await;
+    let newly_changed = c.status == "host_key_changed" && srv.status != "host_key_changed";
+    let changed = crate::servers::record(&s.db, srv, &c).unwrap_or(false);
+    if newly_changed {
+        tracing::warn!(ns = %srv.ns, server = %srv.name, "server host key changed; refused");
+        let _ = s.db.audit(Some(&srv.ns), "core", "server.host_key_changed", &srv.name);
+        s.inbox.notify(
+            &srv.ns,
+            crate::inbox::New {
+                kind: "server",
+                title: format!("{}'s host key changed", srv.name),
+                body: c.reason.clone(),
+                ..Default::default()
+            },
+        );
+    }
+    changed
+}
+
 // ---------- Changes (#29) ----------
 
 /// Followed repositories, the last `days` days of commits, pull requests and a year of contributions.

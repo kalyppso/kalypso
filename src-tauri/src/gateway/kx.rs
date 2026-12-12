@@ -1261,6 +1261,16 @@ mod parity {
     /// App command → why it stays the user's.
     const USERS_OWN: &[(&str, &str)] = &[
         ("core_info", "app internals"),
+        // Servers (#71): kalypso gets server tools, policy-checked, with #72 and #133.
+        ("server_list", "the user's server inventory (kalypso's server tools come with #72)"),
+        ("server_save", "server logins, which only the user hands over"),
+        ("server_check", "the user's server inventory (kalypso's server tools come with #72)"),
+        ("server_trust_key", "trusting a changed host key is the user's call"),
+        ("server_history", "the user's server inventory (kalypso's server tools come with #72)"),
+        ("server_delete", "the user's server inventory"),
+        ("server_import_ssh_config", "reads the user's ~/.ssh"),
+        ("server_import_csv", "the user's server inventory"),
+        ("server_read_key", "reads the user's ~/.ssh"),
         ("app_restart", "the user's app"),
         ("setup_engine", "first-run setup on the user's machine"),
         ("setup_key_check", "first-run setup on the user's machine"),

@@ -55,6 +55,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0033_reasoning_tokens.sql"),
     include_str!("migrations/0034_block_unpriced.sql"),
     include_str!("migrations/0035_inbox.sql"),
+    include_str!("migrations/0036_servers.sql"),
 ];
 
 #[derive(Debug, Clone, Serialize, TS)]
