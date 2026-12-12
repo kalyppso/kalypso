@@ -1184,6 +1184,23 @@ pub fn cleanup_set(s: Core<'_>, ns: String, off: Vec<String>) -> Result<()> {
     s.db.audit(Some(&ns), "user", "cleanup.set", "tool output cleanup rules")
 }
 
+// ---------- Cache keep-alive (#131) ----------
+
+/// Whether Claude caches are kept warm while runs wait, and what that cost and saved over `days` days.
+#[tauri::command]
+pub fn cache_warm_report(s: Core<'_>, ns: String, days: u32) -> Result<crate::gateway::warm::WarmReport> {
+    ensure_ns(&s, &ns)?;
+    crate::gateway::warm::report(&s.db, &ns, days.clamp(1, 90))
+}
+
+/// Turn the cache keep-alive on or off for a namespace, and how long a wait it covers.
+#[tauri::command]
+pub fn cache_warm_set(s: Core<'_>, ns: String, settings: crate::gateway::warm::WarmSettings) -> Result<()> {
+    ensure_ns(&s, &ns)?;
+    crate::gateway::warm::set_settings(&s.db, &ns, &settings)?;
+    s.db.audit(Some(&ns), "user", "cache_warm.set", if settings.on { "cache keep-alive on" } else { "cache keep-alive off" })
+}
+
 // ---------- Links (#23) ----------
 
 #[tauri::command]

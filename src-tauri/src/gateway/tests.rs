@@ -39,6 +39,8 @@ async fn fake(State(seen): State<Upstream>, req: Request) -> Response {
             "ALLOW"
         }
     });
+    let keep_warm = body.pointer("/system/0/text").and_then(|t| t.as_str()) == Some("keep me warm");
+    let ping = body["max_tokens"] == 0;
     *seen.lock().unwrap() = Seen {
         path: path.clone(),
         headers: parts.headers.iter().map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string())).collect(),
@@ -60,6 +62,18 @@ async fn fake(State(seen): State<Upstream>, req: Request) -> Response {
         let usage = serde_json::json!({"model": "local-llama", "usage": {"prompt_tokens": 40, "completion_tokens": 2}});
         return axum::Json(usage).into_response();
     }
+    if keep_warm {
+        let usage = if ping {
+            serde_json::json!({"input_tokens": 10, "output_tokens": 0, "cache_read_input_tokens": 50_000})
+        } else {
+            serde_json::json!({"input_tokens": 10, "output_tokens": 200, "cache_creation_input_tokens": 50_000})
+        };
+        let stop = if ping { "max_tokens" } else { "tool_use" };
+        return axum::Json(
+            serde_json::json!({"type": "message", "model": "claude-opus-5-5", "content": [], "stop_reason": stop, "usage": usage}),
+        )
+        .into_response();
+    }
     if stream {
         return ([("content-type", "text/event-stream")], SSE).into_response();
     }
@@ -76,6 +90,7 @@ struct Env {
     gw: String,
     seen: Upstream,
     events: tokio::sync::broadcast::Receiver<UsageEvent>,
+    gateway: Arc<Gateway>,
 }
 
 async fn env() -> Env {
@@ -98,7 +113,7 @@ async fn env() -> Env {
     let gw = Gateway::new(db.clone(), vault.clone(), Pricing::builtin());
     let events = gw.subscribe();
     let addr = gw.listen_tcp(0).await.unwrap();
-    Env { db, vault, gw: format!("http://{addr}"), seen, events }
+    Env { db, vault, gw: format!("http://{addr}"), seen, events, gateway: gw }
 }
 
 fn header<'a>(seen: &'a Seen, name: &str) -> Option<&'a str> {
@@ -1300,4 +1315,90 @@ async fn agents_message_each_other_only_over_a_link() {
     assert_eq!(send(&kc, "coder").await.unwrap().status(), 403);
     assert_eq!(send(&ka, "ghost").await.unwrap().status(), 404);
     assert!(db.audit_list(Some("work"), Some("link."), 10).unwrap().iter().any(|a| a.action == "link.create"));
+}
+
+#[tokio::test]
+async fn a_waiting_claude_run_keeps_its_cache_warm() {
+    let mut e = env().await;
+    let token = mint(&e.db, "work", None, "agent").unwrap().token;
+    let req = serde_json::json!({
+        "model": "claude-opus-5-5", "max_tokens": 32000, "stream": false,
+        "thinking": {"type": "adaptive"}, "output_config": {"effort": "low"},
+        "system": [{"type": "text", "text": "keep me warm", "cache_control": {"type": "ephemeral"}}],
+        "messages": [{"role": "user", "content": "run the migration"}],
+    });
+    let send = |body: serde_json::Value| {
+        reqwest::Client::new()
+            .post(format!("{}/anthropic/v1/messages", e.gw))
+            .header("x-api-key", &token)
+            .header("anthropic-version", "2023-06-01")
+            .header("anthropic-beta", "some-beta")
+            .json(&body)
+            .send()
+    };
+    let res = send(req.clone()).await.unwrap();
+    assert_eq!(res.status(), 200);
+    res.bytes().await.unwrap();
+    e.events.recv().await.unwrap();
+    assert_eq!(e.gateway.warm.waiting(), 1, "asked for a tool, so the run waits with a cache to keep");
+
+    // Nothing is due yet; four and a half minutes on, the last request goes again without output.
+    let now = Instant::now();
+    e.gateway.keep_warm(now).await;
+    assert_eq!(e.seen.lock().unwrap().body["max_tokens"], 32000);
+    e.gateway.keep_warm(now + warm::INTERVAL).await;
+    {
+        let seen = e.seen.lock().unwrap();
+        assert_eq!(seen.body["max_tokens"], 0);
+        assert!(seen.body.get("stream").is_none());
+        assert_eq!(seen.body["thinking"], req["thinking"]);
+        assert_eq!(seen.body["output_config"], req["output_config"]);
+        assert_eq!(seen.body["messages"], req["messages"]);
+        assert_eq!(header(&seen, "x-api-key"), Some("sk-ant-real-provider-key"));
+        assert_eq!(header(&seen, "anthropic-beta"), Some("some-beta"));
+    }
+    let ping = e.events.recv().await.unwrap();
+    assert_eq!((ping.source.as_str(), ping.cache_read, ping.output_tokens), ("agent", 50_000, 0));
+    let r = warm::report(&e.db, "work", 30).unwrap();
+    assert_eq!(r.pings, 1);
+    assert!(r.ping_micros > 0);
+
+    // The run comes back: it stops being kept warm.
+    let mut next = req.clone();
+    next["messages"].as_array_mut().unwrap().push(serde_json::json!({"role": "assistant", "content": [{"type": "text", "text": "ok"}]}));
+    next["messages"].as_array_mut().unwrap().push(serde_json::json!({"role": "user", "content": "done"}));
+    let res = send(next).await.unwrap();
+    res.bytes().await.unwrap();
+    e.events.recv().await.unwrap();
+    assert_eq!(e.gateway.warm.waiting(), 1, "asked for a tool again: waiting again, from now");
+    e.gateway.keep_warm(Instant::now() + std::time::Duration::from_secs(60)).await;
+    assert_eq!(warm::report(&e.db, "work", 30).unwrap().pings, 1, "not due: the real request read the cache");
+
+    // Turned off: nothing is kept.
+    warm::set_settings(&e.db, "work", &warm::WarmSettings { on: false, minutes: 60 }).unwrap();
+    e.gateway.keep_warm(Instant::now() + warm::INTERVAL).await;
+    assert_eq!(e.gateway.warm.waiting(), 0);
+    assert!(warm::set_settings(&e.db, "work", &warm::WarmSettings { on: true, minutes: 1 }).is_err());
+}
+
+#[tokio::test]
+async fn a_revoked_key_is_not_kept_warm() {
+    let mut e = env().await;
+    let minted = mint(&e.db, "work", None, "agent").unwrap();
+    let res = reqwest::Client::new()
+        .post(format!("{}/anthropic/v1/messages", e.gw))
+        .header("x-api-key", &minted.token)
+        .json(&serde_json::json!({"model": "claude-opus-5-5", "max_tokens": 100,
+            "system": [{"type": "text", "text": "keep me warm", "cache_control": {"type": "ephemeral"}}],
+            "messages": [{"role": "user", "content": "x"}]}))
+        .send()
+        .await
+        .unwrap();
+    res.bytes().await.unwrap();
+    e.events.recv().await.unwrap();
+    assert_eq!(e.gateway.warm.waiting(), 1);
+    revoke_key(&e.db, "work", &minted.key.id).unwrap();
+    e.gateway.keep_warm(Instant::now() + warm::INTERVAL).await;
+    assert_eq!(e.gateway.warm.waiting(), 0);
+    assert_eq!(warm::report(&e.db, "work", 30).unwrap().pings, 0);
 }

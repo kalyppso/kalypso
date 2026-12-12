@@ -4,6 +4,12 @@ import { dailySeries, monthSpend, uid, useNamespaced, useStore, useToast } from 
 import { api, errorMessage, isLive, onUsage, useBudgetOverview } from "../backend";
 import type { BudgetOverview } from "../bindings/BudgetOverview";
 import type { CleanupReport } from "../bindings/CleanupReport";
+import type { WarmReport } from "../bindings/WarmReport";
+import { Card } from "@astryxdesign/core/Card";
+import { HStack, VStack, StackItem } from "@astryxdesign/core/Layout";
+import { Heading, Text } from "@astryxdesign/core/Text";
+import { Switch } from "@astryxdesign/core/Switch";
+import { Selector } from "@astryxdesign/core/Selector";
 import { Field, Modal, ModalActions, PageHead, PrimaryButton, usd, useErrors, StatusDot, Toggle } from "../components/ui";
 import "../styles/pages.css";
 import type { BudgetAction, BudgetPeriod, BudgetRule, UsageDay } from "../types";
@@ -286,7 +292,12 @@ export function Budget() {
         </div>
       </div>
 
-      {isLive() && <ToolCleanup ns={state.ns} />}
+      {isLive() && (
+        <VStack gap={4}>
+          <ToolCleanup ns={state.ns} />
+          <CacheKeepAlive ns={state.ns} />
+        </VStack>
+      )}
 
       {adding && (overview
         ? <AddLiveBudget overview={overview} onAdded={reload} onClose={() => setAdding(null)} />
@@ -460,5 +471,55 @@ function ToolCleanup({ ns }: { ns: string }) {
         );
       })}
     </div>
+  );
+}
+
+const WARM_MINUTES = ["15", "30", "60", "120"];
+
+/**
+ * Cache keep-alive (#131): while a Claude run waits on a tool (an approval, a long command), the
+ * gateway keeps its prompt cache from expiring, and shows what that cost against what it saved.
+ */
+function CacheKeepAlive({ ns }: { ns: string }) {
+  const toast = useToast();
+  const [report, setReport] = useState<WarmReport | null>(null);
+  useEffect(() => { api.cacheWarmReport(ns, 30).then(setReport).catch(() => {}); }, [ns]);
+  if (!report) return null;
+  const { settings } = report;
+  const save = (next: typeof settings) =>
+    api.cacheWarmSet(ns, next).then(() => setReport({ ...report, settings: next })).catch((e) => toast(errorMessage(e), "err"));
+  const dollars = (micros: number) => usd(micros / 1e6);
+  const summary = report.pings
+    ? `Kept warm ${report.pings} ${report.pings === 1 ? "time" : "times"} for ${dollars(report.ping_micros)}. ${report.rescues} ${report.rescues === 1 ? "run" : "runs"} came back to a warm cache, saving ${dollars(report.saved_micros)}.`
+    : "Nothing kept warm in the last 30 days";
+  const minutes = String(settings.minutes);
+  const choices = WARM_MINUTES.includes(minutes) ? WARM_MINUTES : [...WARM_MINUTES, minutes].sort((a, b) => Number(a) - Number(b));
+  return (
+    <Card padding={4}>
+      <VStack gap={3}>
+        <HStack gap={3} vAlign="center">
+          <StackItem size="fill">
+            <Heading level={3}>Keep caches warm while agents wait</Heading>
+          </StackItem>
+          <Text type="supporting" color="secondary">{summary}</Text>
+        </HStack>
+        <Text type="supporting" color="secondary">
+          A Claude prompt cache expires 5 minutes after it was last used. When a run waits longer on an approval or a long command, KALYPSO renews the cache every 4.5 minutes for a small read charge, so the run doesn't pay to write its whole conversation again.
+        </Text>
+        <HStack gap={4} vAlign="center">
+          <StackItem size="fill">
+            <Switch label="Keep caches warm" value={settings.on} onChange={(on) => save({ ...settings, on })} />
+          </StackItem>
+          <Selector
+            label="For waits up to"
+            size="sm"
+            isDisabled={!settings.on}
+            value={minutes}
+            options={choices.map((m) => ({ value: m, label: `${m} minutes` }))}
+            onChange={(v) => { if (v) save({ ...settings, minutes: Number(v) }); }}
+          />
+        </HStack>
+      </VStack>
+    </Card>
   );
 }

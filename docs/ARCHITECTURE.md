@@ -357,11 +357,17 @@ The gateway (§4.5) checks the applicable caps before forwarding each request; w
   - outputs over 40,000 characters keep the first and last 15,000.
 - **Cleanup guarantees:** every rule is deterministic, so cached prefixes survive. Results of file-reading tools are never changed. Each rule can be turned off per namespace (setting `cleanup.<ns>`, Spend page), and the characters saved per rule and day go to `cleanup_savings` (migration 0028).
 - **Loop guard** (`gateway/loops.rs`): the tool-call check counts identical calls per gateway key. On the sixth in a row, with nothing in between, the call is refused and the agents behind that key are paused with a `stuck:` reason. Deliberate waits (`kx agent wait`, `plan-wait`, `task-wait`, `sleep`) don't count.
+- **Cache keep-alive** (`gateway/warm.rs`): a Claude prompt cache expires 5 minutes after its last read, so a run that waits longer (an approval, a long command, another agent) would pay to write its whole conversation again. When a Messages response stops on `tool_use` and the request was cached, the gateway remembers it. While no next request comes, it replays it every 4.5 minutes with `max_tokens: 0`, not streamed, with the same thinking and effort, which bills only a cache read and renews the entry.
+  - **Stops** when the run sends its next request, after the namespace's cap (setting `warm.<ns>`, 60 minutes by default, 5 to 240), when the key is revoked or a budget pauses it, or when a keep-alive fails. A conversation that ended its turn is left to lapse: nobody may come back to it.
+  - **Conversations** are told apart by their opening (model, system, tools, first message), so a sub-agent under the same key doesn't stop its parent's cache from being kept warm; at most four per key.
+  - **Skipped** where the request has nothing cached or a setting `max_tokens: 0` rejects (structured output, a forced tool, compaction, fixed thinking budgets).
+  - **Visibility:** keep-alives are metered like any request. Their count and cost, and what runs that came back after more than 5 minutes saved (the tokens they read, priced as a 5-minute write less the read), go to `cache_warmth` (migration 0037) and show on Spend, with the switch and the cap.
 - **Already in place:**
+  - Provider cache hints (#190) and each agent's cache hit rate and thinking share on Spend (#191).
   - Claude models are refused on the OpenAI-compatible runtime, which has no prompt caching.
   - A budget downgrade only applies when a new conversation starts.
   - Effort is set per agent.
-- **Left for #138 (provider profiles):** cache keep-alive while waiting, provider cache hints, on-demand tool definitions, batch APIs and the per-request token breakdown.
+- **Left:** on-demand tool definitions, batch APIs for background work, and the per-request token breakdown and cost per run.
 
 ### 4.18 Board (agent tracker)
 - **Tasks** are the unit of work given to one agent (`src-tauri/src/task.rs`, table `tasks`). A task moves `queued → running → review → done`, or ends `failed`. The master agent isn't given tasks; it works from Ask.

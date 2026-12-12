@@ -165,6 +165,8 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
         ipc::metrics_query,
         ipc::cleanup_report,
         ipc::cleanup_set,
+        ipc::cache_warm_report,
+        ipc::cache_warm_set,
         ipc::connection_list,
         ipc::server_list,
         ipc::server_save,

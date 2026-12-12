@@ -78,6 +78,8 @@ import type { AgentSession } from "./bindings/AgentSession";
 import type { MetricsRange } from "./bindings/MetricsRange";
 import type { MetricsTick } from "./bindings/MetricsTick";
 import type { CleanupReport } from "./bindings/CleanupReport";
+import type { WarmReport } from "./bindings/WarmReport";
+import type { WarmSettings } from "./bindings/WarmSettings";
 import type { Link as LinkRecord } from "./bindings/Link";
 import type { NewLink } from "./bindings/NewLink";
 import type { Changes as ChangesRecord } from "./bindings/Changes";
@@ -239,6 +241,8 @@ export const api = {
   metricsQuery: (ns: string, keys: string[], minutes: number, points: number) => invoke<MetricsRange>("metrics_query", { ns, keys, minutes, points }),
   cleanupReport: (ns: string, days: number) => invoke<CleanupReport>("cleanup_report", { ns, days }),
   cleanupSet: (ns: string, off: string[]) => invoke<void>("cleanup_set", { ns, off }),
+  cacheWarmReport: (ns: string, days: number) => invoke<WarmReport>("cache_warm_report", { ns, days }),
+  cacheWarmSet: (ns: string, settings: WarmSettings) => invoke<void>("cache_warm_set", { ns, settings }),
   connectionList: (ns: string) => invoke<LinkRecord[]>("connection_list", { ns }),
   connectionCreate: (ns: string, link: NewLink) => invoke<LinkRecord>("connection_create", { ns, link }),
   connectionTest: (ns: string, id: string) => invoke<LinkRecord>("connection_test", { ns, id }),

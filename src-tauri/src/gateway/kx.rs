@@ -1367,6 +1367,8 @@ mod parity {
         ("metrics_query", "the live charts on Analytics; kalypso reads spend with kx insight spend"),
         ("cleanup_report", "tool output cleanup is set by the user on Spend"),
         ("cleanup_set", "tool output cleanup is set by the user on Spend"),
+        ("cache_warm_report", "the cache keep-alive is set by the user on Spend"),
+        ("cache_warm_set", "the cache keep-alive is set by the user on Spend"),
         ("connection_list", "links are the user's: they decide which agents may talk"),
         ("connection_create", "links are the user's: they decide which agents may talk"),
         ("connection_test", "links are the user's: they decide which agents may talk"),

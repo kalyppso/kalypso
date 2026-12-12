@@ -36,11 +36,12 @@ pub struct Meter {
     overflow: bool,
     usage: Option<Usage>,
     model: Option<String>,
+    stop: Option<String>,
 }
 
 impl Meter {
     pub fn new(format: Format, sse: bool) -> Self {
-        Self { format, sse, buf: Vec::new(), overflow: false, usage: None, model: None }
+        Self { format, sse, buf: Vec::new(), overflow: false, usage: None, model: None, stop: None }
     }
 
     pub fn feed(&mut self, chunk: &[u8]) {
@@ -70,7 +71,13 @@ impl Meter {
     }
 
     /// Usage (if the response carried any) and the model the provider reported.
-    pub fn finish(mut self) -> (Option<Usage>, Option<String>) {
+    pub fn finish(self) -> (Option<Usage>, Option<String>) {
+        let (u, m, _) = self.finish_with_stop();
+        (u, m)
+    }
+
+    /// As [`Meter::finish`], plus why an Anthropic response stopped (`tool_use`, `end_turn`, ...).
+    pub fn finish_with_stop(mut self) -> (Option<Usage>, Option<String>, Option<String>) {
         if self.sse {
             if !self.buf.is_empty() && !self.overflow {
                 let line = std::mem::take(&mut self.buf);
@@ -81,7 +88,7 @@ impl Meter {
                 self.event(&v);
             }
         }
-        (self.usage, self.model)
+        (self.usage, self.model, self.stop)
     }
 
     fn line(&mut self, line: &[u8]) {
@@ -100,6 +107,9 @@ impl Meter {
                 let msg = v.get("message").unwrap_or(v);
                 if let Some(m) = msg.get("model").and_then(Value::as_str) {
                     self.model = Some(m.to_string());
+                }
+                if let Some(s) = msg.get("stop_reason").or_else(|| v.pointer("/delta/stop_reason")).and_then(Value::as_str) {
+                    self.stop = Some(s.to_string());
                 }
                 let u = msg.get("usage").or_else(|| v.get("usage"));
                 if let Some(u) = u.filter(|u| u.is_object()) {
@@ -258,5 +268,16 @@ event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{
         assert_eq!(run(Format::Anthropic, false, "{\"type\":\"error\"}", 4), (None, None));
         assert_eq!(run(Format::OpenAi, true, "data: {not json\n\n: comment\n", 2), (None, None));
         assert_eq!(run(Format::OpenAi, false, "<html>", 2), (None, None));
+    }
+
+    #[test]
+    fn anthropic_stop_reason_from_json_and_stream() {
+        let mut m = Meter::new(Format::Anthropic, false);
+        m.feed(br#"{"model":"m","stop_reason":"tool_use","usage":{"input_tokens":1}}"#);
+        assert_eq!(m.finish_with_stop().2.as_deref(), Some("tool_use"));
+        let mut m = Meter::new(Format::Anthropic, true);
+        m.feed(b"data: {\"type\":\"message_start\",\"message\":{\"model\":\"m\",\"stop_reason\":null,\"usage\":{\"input_tokens\":1}}}\n\n");
+        m.feed(b"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":3}}\n\n");
+        assert_eq!(m.finish_with_stop().2.as_deref(), Some("tool_use"));
     }
 }

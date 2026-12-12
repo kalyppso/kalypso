@@ -44,6 +44,7 @@ pub mod loops;
 pub mod secrets;
 pub mod sessions;
 pub mod tasks;
+pub mod warm;
 pub use secrets::{Grants, SecretGrant};
 use usage::{Format, Meter, Usage};
 
@@ -375,6 +376,8 @@ pub struct Gateway {
     loops: loops::LoopGuard,
     /// The policy judge's answers so far (`judge`).
     verdicts: Mutex<std::collections::HashMap<Vec<u8>, Option<String>>>,
+    /// Claude runs waiting with a cache to keep warm (#131).
+    pub(crate) warm: warm::Warmth,
 }
 
 /// Called with (namespace, sandbox id) after a sandbox is stopped or deleted.
@@ -490,6 +493,7 @@ impl Gateway {
             sandbox_gone: OnceLock::new(),
             loops: Default::default(),
             verdicts: Default::default(),
+            warm: Default::default(),
         })
     }
 
@@ -508,6 +512,84 @@ impl Gateway {
             Some(m @ 1..=60) => std::time::Duration::from_secs(m * 60),
             _ => self.approval_timeout,
         }
+    }
+
+    /// Start the cache keep-alive loop, once (#131).
+    pub(crate) fn start_keep_warm(self: &Arc<Self>) {
+        if self.warm.started.set(()).is_err() {
+            return;
+        }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+        let gw = Arc::downgrade(self);
+        rt.spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));
+            loop {
+                tick.tick().await;
+                let Some(gw) = gw.upgrade() else { return };
+                gw.keep_warm(Instant::now()).await;
+            }
+        });
+    }
+
+    /// Send the keep-alives due at `now`: the run's last request again, with `max_tokens: 0`.
+    pub(crate) async fn keep_warm(self: &Arc<Self>, now: Instant) {
+        let due = self.warm.due(now, |ns| {
+            let s = warm::settings(&self.db, ns);
+            s.on.then(|| std::time::Duration::from_secs(u64::from(s.minutes) * 60))
+        });
+        for (k, e) in due {
+            let ok = self.ping(&e).await;
+            self.warm.pinged(&k, now, ok);
+        }
+    }
+
+    /// One keep-alive. False when the run should no longer be kept warm.
+    async fn ping(self: &Arc<Self>, e: &warm::Entry) -> bool {
+        let live = self
+            .db
+            .with(|c| {
+                Ok(c.query_row("SELECT 1 FROM gateway_keys WHERE id = ?1 AND revoked_at IS NULL", [&e.key_id], |_| Ok(())).optional()?)
+            })
+            .ok()
+            .flatten()
+            .is_some();
+        // A revoked key (the sandbox stopped) or a paused budget ends it.
+        if !live || crate::budget::check(&self.db, &e.ns, &e.key_id).map_or(true, |d| d.block.is_some()) {
+            return false;
+        }
+        let Ok(Some(key)) = self.vault.lookup(&self.db, &e.ns, &format!("{}_API_KEY", secret_prefix(&e.provider))) else { return false };
+        let Ok(key) = HeaderValue::from_str(&key) else { return false };
+        let mut headers = e.headers.clone();
+        headers.insert(HeaderName::from_static("x-api-key"), key);
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let call = Call {
+            gw: self.clone(),
+            key_id: e.key_id.clone(),
+            ns: e.ns.clone(),
+            source: e.source.clone(),
+            provider: e.provider.clone(),
+            model: e.model.clone(),
+            stream: false,
+            started: Instant::now(),
+        };
+        let res = self.http.post(&e.url).headers(headers).body(e.body.clone()).timeout(std::time::Duration::from_secs(60)).send().await;
+        let Ok(res) = res else {
+            call.finish(502, None, None);
+            return false;
+        };
+        let status = res.status().as_u16();
+        let body = res.bytes().await.unwrap_or_default();
+        let mut meter = Meter::new(Format::Anthropic, false);
+        meter.feed(&body);
+        let (usage, model) = meter.finish();
+        let cost = usage.and_then(|u| self.pricing.table().cost_micros(model.as_deref().unwrap_or(&e.model), &u)).unwrap_or(0);
+        call.finish(status, usage, model);
+        if status != 200 {
+            tracing::debug!(status, ns = %e.ns, "cache keep-alive refused; letting it lapse");
+            return false;
+        }
+        warm::record(&self.db, &e.ns, 1, cost, 0, 0);
+        true
     }
 
     pub fn subscribe_blocks(&self) -> tokio::sync::broadcast::Receiver<BudgetBlocked> {
@@ -768,12 +850,64 @@ struct Metered {
     call: Call,
     status: u16,
     meter: Option<Meter>,
+    warm: Option<WarmCandidate>,
+}
+
+/// A Claude request whose cache may be kept warm if the run waits on a tool (#131).
+struct WarmCandidate {
+    conv: Vec<u8>,
+    ping: Option<Vec<u8>>,
+    url: String,
+    headers: reqwest::header::HeaderMap,
+    /// It came back to a conversation that was being kept warm.
+    returned: Option<warm::Returned>,
 }
 
 impl Drop for Metered {
     fn drop(&mut self) {
-        let (usage, model) = self.meter.take().map(Meter::finish).unwrap_or((None, None));
+        let (usage, model, stop) = self.meter.take().map(Meter::finish_with_stop).unwrap_or((None, None, None));
+        if let Some(w) = self.warm.take() {
+            self.call.after_warm(w, self.status, usage.as_ref(), model.as_deref(), stop.as_deref());
+        }
         self.call.finish(self.status, usage, model);
+    }
+}
+
+impl Call {
+    fn after_warm(&self, w: WarmCandidate, status: u16, usage: Option<&Usage>, model: Option<&str>, stop: Option<&str>) {
+        let Some(u) = usage.filter(|_| status == 200) else { return };
+        let gw = &self.gw;
+        // Back to a warm cache after a wait it wouldn't have lived through: what re-writing it would
+        // have cost, less the read.
+        if let Some(r) = w.returned.filter(|r| r.rescued && u.cache_read > 0) {
+            let table = gw.pricing.table();
+            let write = table.cost_micros(&r.model, &Usage { cache_write_5m: u.cache_read, ..Default::default() });
+            let read = table.cost_micros(&r.model, &Usage { cache_read: u.cache_read, ..Default::default() });
+            let saved = write.zip(read).map(|(w, r)| w - r).unwrap_or(0);
+            warm::record(&gw.db, &self.ns, 0, 0, u.cache_read as i64, saved);
+        }
+        let cached = u.cache_read + u.cache_write_5m > 0;
+        let (Some(body), true, true) = (w.ping, stop == Some("tool_use"), cached) else { return };
+        if !warm::settings(&gw.db, &self.ns).on {
+            return;
+        }
+        gw.warm.wait(
+            w.conv,
+            warm::Entry {
+                key_id: self.key_id.clone(),
+                ns: self.ns.clone(),
+                source: self.source.clone(),
+                provider: self.provider.clone(),
+                model: model.unwrap_or(&self.model).to_string(),
+                url: w.url,
+                headers: w.headers,
+                body,
+                since: self.started,
+                read_at: self.started,
+                pings: 0,
+            },
+        );
+        gw.start_keep_warm();
     }
 }
 
@@ -1181,6 +1315,7 @@ async fn proxy(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
     }
     let mut model = String::from("unknown");
     let mut stream = false;
+    let mut warm_req: Option<(Vec<u8>, Option<Vec<u8>>)> = None;
     if let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(&bytes) {
         if let Some(m) = json.get("model").and_then(|m| m.as_str()) {
             model = m.to_string();
@@ -1214,6 +1349,10 @@ async fn proxy(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
         if changed {
             bytes = serde_json::to_vec(&json).unwrap_or_default().into();
         }
+        // Claude conversations: the cache keep-alive needs to know which one this is (#131).
+        if format == Format::Anthropic && parts.method == axum::http::Method::POST && rest == "v1/messages" {
+            warm_req = Some((warm::conversation(&json), warm::ping_body(&json)));
+        }
     }
 
     let mut url = format!("{}/{}", base.trim_end_matches('/'), rest);
@@ -1240,7 +1379,18 @@ async fn proxy(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
         }
     }
 
-    let call = Call { gw: gw.clone(), key_id, ns, source, provider: provider.to_string(), model, stream, started: Instant::now() };
+    let started = Instant::now();
+    let warm = warm_req.map(|(conv, ping)| {
+        let mut kept = reqwest::header::HeaderMap::new();
+        for (name, value) in &parts.headers {
+            if !hop_header(name) {
+                kept.append(name.clone(), value.clone());
+            }
+        }
+        let returned = gw.warm.back(&key_id, &conv, started);
+        WarmCandidate { conv, ping, url: url.clone(), headers: kept, returned }
+    });
+    let call = Call { gw: gw.clone(), key_id, ns, source, provider: provider.to_string(), model, stream, started };
     if let Some(msg) = decision.block {
         let _ = gw.blocks.send(BudgetBlocked {
             ns: call.ns.clone(),
@@ -1273,7 +1423,7 @@ async fn proxy(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
             builder = builder.header(name, value);
         }
     }
-    let mut metered = Metered { call, status: status.as_u16(), meter: Some(Meter::new(format, sse)) };
+    let mut metered = Metered { call, status: status.as_u16(), meter: Some(Meter::new(format, sse)), warm };
     let body = upstream.bytes_stream().map(move |chunk| {
         if let (Ok(b), Some(m)) = (&chunk, metered.meter.as_mut()) {
             m.feed(b);
