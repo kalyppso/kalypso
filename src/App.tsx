@@ -3,6 +3,7 @@ import { sanitizePrefs } from "./prefs";
 import { setTerminalPrefs } from "./components/shell";
 import { useEffect, useRef, useState, type JSX } from "react";
 import { AstryxLook } from "./components/AstryxLook";
+import { setSoundsEnabled } from "./sound";
 
 import { revealWindow } from "./window";
 import { WindowControls } from "./components/WindowControls";
@@ -139,6 +140,7 @@ export function App() {
   useEffect(() => {
     document.documentElement.classList.toggle("reduce-motion", state.prefs.reduceMotion);
   }, [state.prefs.reduceMotion]);
+  useEffect(() => setSoundsEnabled(state.prefs.sounds), [state.prefs.sounds]);
   useEffect(() => {
     setTerminalPrefs({ fontSize: state.prefs.termFontSize, cursorStyle: state.prefs.termCursor, scrollback: state.prefs.termScrollback });
   }, [state.prefs.termFontSize, state.prefs.termCursor, state.prefs.termScrollback]);

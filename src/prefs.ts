@@ -13,6 +13,8 @@ export interface Prefs {
   /** Desktop notifications from the core. In-app notices always show. */
   notifyBudget: boolean;
   notifyApprovals: boolean;
+  /** A soft chime when something needs you or fails. */
+  sounds: boolean;
   /** Start the Podman machine when KALYPSO opens and it is installed but stopped. */
   startPodman: boolean;
   /** Download other providers' model prices once a day. */
@@ -38,6 +40,7 @@ export const DEFAULT_PREFS: Prefs = {
   reduceMotion: false,
   notifyBudget: true,
   notifyApprovals: true,
+  sounds: true,
   startPodman: true,
   refreshPrices: true,
   termFontSize: 12.5,
@@ -72,7 +75,7 @@ export function sanitizePrefs(x: unknown): Partial<Prefs> {
   if (typeof o.defaultNs === "string" && /^(last|[a-z0-9][a-z0-9-]{0,39})$/.test(o.defaultNs)) out.defaultNs = o.defaultNs;
   if (o.clock === "auto" || o.clock === "12h" || o.clock === "24h") out.clock = o.clock;
   if (typeof o.timeZone === "string" && (o.timeZone === "auto" || timeZones().includes(o.timeZone))) out.timeZone = o.timeZone;
-  for (const k of ["reduceMotion", "notifyBudget", "notifyApprovals", "startPodman", "refreshPrices"] as const) if (typeof o[k] === "boolean") out[k] = o[k] as boolean;
+  for (const k of ["reduceMotion", "notifyBudget", "notifyApprovals", "sounds", "startPodman", "refreshPrices"] as const) if (typeof o[k] === "boolean") out[k] = o[k] as boolean;
   if (typeof o.termFontSize === "number" && TERM_FONT_SIZES.includes(o.termFontSize)) out.termFontSize = o.termFontSize;
   if (o.termCursor === "block" || o.termCursor === "bar" || o.termCursor === "underline") out.termCursor = o.termCursor;
   if (typeof o.termScrollback === "number" && SCROLLBACK.includes(o.termScrollback)) out.termScrollback = o.termScrollback;

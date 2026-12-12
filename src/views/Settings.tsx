@@ -19,6 +19,7 @@ import { NAV } from "../components/Sidebar";
 import { STYLES, useStyle } from "../components/AstryxLook";
 import { APPROVAL_TIMEOUTS, DEFAULT_PREFS, SCROLLBACK, TERM_FONT_SIZES, formatDateTime, formatTime, fromDb, timeZones, type Prefs } from "../prefs";
 import { ColorPicker } from "../components/ColorPicker";
+import { chime, setSoundsEnabled } from "../sound";
 import { BrandIcon, providerIcon, providerLabel } from "./Auth";
 import type { Appearance, AuthProvider } from "../types";
 
@@ -152,6 +153,9 @@ function Preferences() {
         </Setting>
         <Setting title="Approval requests" desc="A desktop notification when an agent's call waits for your approval.">
           <Toggle on={p.notifyApprovals} onChange={(v) => set({ notifyApprovals: v })} label="Approval notifications" />
+        </Setting>
+        <Setting title="Sounds" desc="A soft chime when something new reaches the Inbox, and a lower one when something fails.">
+          <Toggle on={p.sounds} onChange={(v) => { set({ sounds: v }); setSoundsEnabled(v); if (v) chime("notify"); }} label="Sounds" />
         </Setting>
       </Group>
 

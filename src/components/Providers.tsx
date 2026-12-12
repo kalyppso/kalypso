@@ -126,9 +126,9 @@ export function ConnectProvider({ providers, onConnected, compact }: { providers
   return (
     <div className={compact ? "provider-connect compact" : "provider-connect"}>
       <div className="field-row">
-        <Field label="Provider" hint={custom ? "Anything that speaks the OpenAI chat API." : preset?.note}>
+        <Field label="Provider" hint={custom ? "Anything that speaks the OpenAI chat API." : preset?.free ? `${preset.note} ${preset.free}` : preset?.note}>
           <select className="select" value={id} onChange={(e) => setId(e.target.value)}>
-            {choices.map((p) => <option key={p.id} value={p.id}>{p.name}{p.connected ? " (connected)" : ""}</option>)}
+            {choices.map((p) => <option key={p.id} value={p.id}>{p.name}{p.connected ? " (connected)" : p.free ? " · free tier" : ""}</option>)}
             <option value="__custom">Other (OpenAI-compatible)…</option>
           </select>
         </Field>
@@ -151,7 +151,11 @@ export function ConnectProvider({ providers, onConnected, compact }: { providers
           <input className="input mono" type="password" autoComplete="off" value={key} onChange={(e) => setKey(e.target.value)} onKeyDown={(e) => e.key === "Enter" && ready && save()} placeholder={preset?.has_key ? "Saved. Paste a new one to replace it." : "Paste the key"} />
         </Field>
       )}
-      <div className="row" style={{ justifyContent: "flex-end" }}>
+      <div className="row" style={{ justifyContent: "space-between" }}>
+        {/* A maintained list (CC BY 4.0), since free tiers change every few weeks. */}
+        <a className="faint small row" style={{ gap: 4, display: "inline-flex" }} href={FREE_LIST} target="_blank" rel="noreferrer">
+          More free providers <ExternalLink size={11} />
+        </a>
         <button className="btn primary" disabled={!ready || saving} onClick={save}>{saving ? "Checking…" : preset?.connected ? "Save" : "Connect"}</button>
       </div>
     </div>
@@ -226,10 +230,14 @@ function ProviderRow({ p, onRemove }: { p: ModelProvider; onRemove: () => void }
   );
 }
 
+/** Free AI APIs, kept current by its author: "Awesome Free AI APIs" by @RitOnchain. */
+export const FREE_LIST = "https://github.com/RitOnchain/awesome-free-ai-apis";
+
 /** Browser preview: what a namespace with Anthropic and Ollama connected looks like. */
 const SAMPLE: ModelProvider[] = [
-  { id: "anthropic", name: "Anthropic", base_url: "https://api.anthropic.com", needs_key: true, keys_url: "https://console.anthropic.com/settings/keys", local: false, note: "Claude models, on the Claude runtime with prompt caching.", connected: true, has_key: true, custom: false, runtime: "claude-sdk" },
-  { id: "openai", name: "OpenAI", base_url: "https://api.openai.com/v1", needs_key: true, keys_url: "https://platform.openai.com/api-keys", local: false, note: "GPT models.", connected: false, has_key: false, custom: false, runtime: "openai-compat" },
-  { id: "google", name: "Google Gemini", base_url: "https://generativelanguage.googleapis.com/v1beta/openai", needs_key: true, keys_url: "https://aistudio.google.com/apikey", local: false, note: "Gemini models, through Google's OpenAI-compatible endpoint.", connected: false, has_key: false, custom: false, runtime: "openai-compat" },
-  { id: "ollama", name: "Ollama", base_url: "http://localhost:11434/v1", needs_key: false, keys_url: "", local: true, note: "Models on this machine. Free per token.", connected: false, has_key: false, custom: false, runtime: "openai-compat" },
+  { id: "anthropic", name: "Anthropic", base_url: "https://api.anthropic.com", needs_key: true, keys_url: "https://console.anthropic.com/settings/keys", local: false, note: "Claude models, on the Claude runtime with prompt caching.", free: "", connected: true, has_key: true, custom: false, runtime: "claude-sdk" },
+  { id: "openai", name: "OpenAI", base_url: "https://api.openai.com/v1", needs_key: true, keys_url: "https://platform.openai.com/api-keys", local: false, note: "GPT models.", free: "", connected: false, has_key: false, custom: false, runtime: "openai-compat" },
+  { id: "google", name: "Google Gemini", base_url: "https://generativelanguage.googleapis.com/v1beta/openai", needs_key: true, keys_url: "https://aistudio.google.com/apikey", local: false, note: "Gemini models, through Google's OpenAI-compatible endpoint.", free: "Free tier in Google AI Studio without a card. Limits depend on the model.", connected: false, has_key: false, custom: false, runtime: "openai-compat" },
+  { id: "groq", name: "Groq", base_url: "https://api.groq.com/openai/v1", needs_key: true, keys_url: "https://console.groq.com/keys", local: false, note: "Open models on fast hardware.", free: "Free without a card: about 30 requests a minute and 1,000 a day.", connected: false, has_key: false, custom: false, runtime: "openai-compat" },
+  { id: "ollama", name: "Ollama", base_url: "http://localhost:11434/v1", needs_key: false, keys_url: "", local: true, note: "Models on this machine. Free per token.", free: "", connected: false, has_key: false, custom: false, runtime: "openai-compat" },
 ];

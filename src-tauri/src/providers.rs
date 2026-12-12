@@ -26,6 +26,9 @@ pub struct Preset {
     /// Runs on this machine.
     pub local: bool,
     pub note: &'static str,
+    /// What its free tier gives, if it has one; empty when it has none. From "Awesome Free AI
+    /// APIs" (github.com/RitOnchain/awesome-free-ai-apis); limits change often.
+    pub free: &'static str,
 }
 
 /// The providers KALYPSO knows. Others work as custom providers.
@@ -38,6 +41,7 @@ pub const PRESETS: &[Preset] = &[
         keys_url: "https://console.anthropic.com/settings/keys",
         local: false,
         note: "Claude models, on the Claude runtime with prompt caching.",
+        free: "",
     },
     Preset {
         id: "openai",
@@ -47,6 +51,7 @@ pub const PRESETS: &[Preset] = &[
         keys_url: "https://platform.openai.com/api-keys",
         local: false,
         note: "GPT models.",
+        free: "",
     },
     Preset {
         id: "google",
@@ -56,6 +61,7 @@ pub const PRESETS: &[Preset] = &[
         keys_url: "https://aistudio.google.com/apikey",
         local: false,
         note: "Gemini models, through Google's OpenAI-compatible endpoint.",
+        free: "Free tier in Google AI Studio without a card. Limits depend on the model.",
     },
     Preset {
         id: "mistral",
@@ -65,6 +71,7 @@ pub const PRESETS: &[Preset] = &[
         keys_url: "https://console.mistral.ai/api-keys",
         local: false,
         note: "Mistral and Codestral models.",
+        free: "",
     },
     Preset {
         id: "deepseek",
@@ -74,6 +81,7 @@ pub const PRESETS: &[Preset] = &[
         keys_url: "https://platform.deepseek.com/api_keys",
         local: false,
         note: "DeepSeek chat and reasoning models.",
+        free: "",
     },
     Preset {
         id: "xai",
@@ -83,6 +91,7 @@ pub const PRESETS: &[Preset] = &[
         keys_url: "https://console.x.ai",
         local: false,
         note: "Grok models.",
+        free: "",
     },
     Preset {
         id: "groq",
@@ -92,6 +101,7 @@ pub const PRESETS: &[Preset] = &[
         keys_url: "https://console.groq.com/keys",
         local: false,
         note: "Open models on fast hardware.",
+        free: "Free without a card: about 30 requests a minute and 1,000 a day.",
     },
     Preset {
         id: "openrouter",
@@ -101,6 +111,7 @@ pub const PRESETS: &[Preset] = &[
         keys_url: "https://openrouter.ai/keys",
         local: false,
         note: "Hundreds of models from many providers, with one key.",
+        free: "Free models (names ending in :free) without a card: 20 requests a minute, 50 a day.",
     },
     Preset {
         id: "together",
@@ -110,6 +121,7 @@ pub const PRESETS: &[Preset] = &[
         keys_url: "https://api.together.ai/settings/api-keys",
         local: false,
         note: "Open models, hosted.",
+        free: "",
     },
     Preset {
         id: "fireworks",
@@ -119,6 +131,7 @@ pub const PRESETS: &[Preset] = &[
         keys_url: "https://fireworks.ai/account/api-keys",
         local: false,
         note: "Open models, hosted.",
+        free: "",
     },
     Preset {
         id: "cerebras",
@@ -128,6 +141,7 @@ pub const PRESETS: &[Preset] = &[
         keys_url: "https://cloud.cerebras.ai",
         local: false,
         note: "Open models on fast hardware.",
+        free: "",
     },
     Preset {
         id: "ollama",
@@ -137,6 +151,7 @@ pub const PRESETS: &[Preset] = &[
         keys_url: "",
         local: true,
         note: "Models on this machine. Free per token.",
+        free: "",
     },
     Preset {
         id: "lmstudio",
@@ -146,6 +161,7 @@ pub const PRESETS: &[Preset] = &[
         keys_url: "",
         local: true,
         note: "Models on this machine. Free per token.",
+        free: "",
     },
     Preset {
         id: "vllm",
@@ -155,6 +171,7 @@ pub const PRESETS: &[Preset] = &[
         keys_url: "",
         local: true,
         note: "Your own model server.",
+        free: "",
     },
 ];
 
@@ -178,6 +195,8 @@ pub struct ModelProvider {
     pub keys_url: String,
     pub local: bool,
     pub note: String,
+    /// Its free tier, if it has one; empty otherwise.
+    pub free: String,
     /// Set up in this namespace: its key is saved, or (with no key needed) it was added.
     pub connected: bool,
     pub has_key: bool,
@@ -241,6 +260,7 @@ pub fn list(db: &Db, vault: &Vault, ns: &str) -> Result<Vec<ModelProvider>> {
             keys_url: p.keys_url.into(),
             local: p.local,
             note: p.note.into(),
+            free: p.free.into(),
             connected: if p.needs_key { has_key } else { has_key || has_base },
             has_key,
             custom: false,
@@ -262,6 +282,7 @@ pub fn list(db: &Db, vault: &Vault, ns: &str) -> Result<Vec<ModelProvider>> {
             keys_url: String::new(),
             local: false,
             note: "Your own OpenAI-compatible provider.".into(),
+            free: String::new(),
             connected: true,
             has_key,
             custom: true,

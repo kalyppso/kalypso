@@ -6,6 +6,10 @@ export type ModelProvider = {
  */
 id: string, name: string, base_url: string, needs_key: boolean, keys_url: string, local: boolean, note: string, 
 /**
+ * Its free tier, if it has one; empty otherwise.
+ */
+free: string, 
+/**
  * Set up in this namespace: its key is saved, or (with no key needed) it was added.
  */
 connected: boolean, has_key: boolean, 

@@ -10,6 +10,7 @@ import { formatDateTime, fromDb } from "../prefs";
 import { useNamespaced, useStore, useToast } from "../store";
 import type { ViewId } from "../types";
 import "../styles/inbox.css";
+import { chime } from "../sound";
 
 const KINDS: { id: string; label: string; view: ViewId }[] = [
   { id: "approval", label: "Approvals", view: "policies" },
@@ -20,14 +21,27 @@ const KINDS: { id: string; label: string; view: ViewId }[] = [
   { id: "server", label: "Servers", view: "servers" },
 ];
 
-/** How many notifications in the current namespace are unread, kept current. */
+/** Kinds that mean something went wrong: they get the lower chime. */
+const FAILURES = new Set(["agent_failed", "engine", "server"]);
+
+/** How many notifications in the current namespace are unread, kept current, with a chime when one arrives. */
 export function useUnread(): number {
   const { state } = useStore();
   const [n, setN] = useState(0);
   useEffect(() => {
     if (!isLive() || !state.session) return;
     let gone = false;
-    const load = () => api.inboxUnread(state.ns).then((x) => { if (!gone) setN(x); }).catch(() => {});
+    let prev: number | null = null;
+    const load = () =>
+      api.inboxUnread(state.ns).then((x) => {
+        if (gone) return;
+        // Something new arrived (not the first count, nor reading one).
+        if (prev !== null && x > prev) {
+          api.inboxList(state.ns).then((list) => chime(FAILURES.has(list[0]?.kind ?? "") ? "fail" : "notify")).catch(() => chime("notify"));
+        }
+        prev = x;
+        setN(x);
+      }).catch(() => {});
     setN(0);
     load();
     const off = onInbox((ns) => { if (ns === state.ns) load(); });
