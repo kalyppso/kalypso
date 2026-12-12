@@ -210,8 +210,31 @@ export function usePopover() {
   useEffect(() => {
     if (!open) return;
     const close = (e: MouseEvent) => ref.current && !ref.current.contains(e.target as Node) && setOpen(false);
+    const items = () => [...(ref.current?.querySelectorAll<HTMLElement>(".popover button:not(:disabled), .popover a[href]") ?? [])];
+    const trigger = () => [...(ref.current?.querySelectorAll<HTMLElement>("button") ?? [])].find((b) => !b.closest(".popover"));
+    // Opened from its button: the first choice takes focus, so the arrow keys work straight away.
+    if (ref.current?.contains(document.activeElement)) items()[0]?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        // The menu is the top layer: it alone closes, and the key goes no further.
+        e.preventDefault();
+        e.stopPropagation();
+        const inside = ref.current?.contains(document.activeElement);
+        setOpen(false);
+        if (inside) trigger()?.focus();
+        return;
+      }
+      // Arrow keys belong to a field inside the menu while you type in it.
+      if (!ref.current?.contains(document.activeElement) || document.activeElement?.matches("input, textarea, select")) return;
+      const list = items();
+      const at = list.indexOf(document.activeElement as HTMLElement);
+      const next = e.key === "ArrowDown" ? list[(at + 1) % list.length] : e.key === "ArrowUp" ? list[(at - 1 + list.length) % list.length] : e.key === "Home" ? list[0] : e.key === "End" ? list[list.length - 1] : null;
+      if (next) { e.preventDefault(); next.focus(); }
+    };
     window.addEventListener("mousedown", close);
-    return () => window.removeEventListener("mousedown", close);
+    // Capture, so the menu sees Escape before a page, panel or layer listening on the window does.
+    window.addEventListener("keydown", onKey, true);
+    return () => { window.removeEventListener("mousedown", close); window.removeEventListener("keydown", onKey, true); };
   }, [open]);
   return { open, setOpen, ref };
 }

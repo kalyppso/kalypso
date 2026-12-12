@@ -87,20 +87,26 @@ export function CommandPalette() {
 
   useEffect(() => inputRef.current?.focus(), []);
   useEffect(() => setIndex(0), [query]);
+  // Keep the highlighted command in view as the arrow keys move past the end of the list.
+  const listRef = useRef<HTMLDivElement>(null);
+  // In braces: newer browsers return a promise from scrollIntoView, which React would take for a clean-up.
+  useEffect(() => { listRef.current?.querySelector(".palette-item.active")?.scrollIntoView({ block: "nearest" }); }, [index]);
 
   const onKey = (e: React.KeyboardEvent) => {
     if (e.key === "ArrowDown") { e.preventDefault(); setIndex((i) => Math.min(i + 1, filtered.length - 1)); }
     if (e.key === "ArrowUp") { e.preventDefault(); setIndex((i) => Math.max(i - 1, 0)); }
-    if (e.key === "Enter") filtered[index]?.run();
+    // Enter on a focused command is that button's own click.
+    if (e.key === "Enter" && e.target === inputRef.current) filtered[index]?.run();
     if (e.key === "Escape") close();
   };
 
   let lastGroup = "";
   return (
     <div className="overlay palette-overlay" onMouseDown={close}>
-      <div className="palette" onMouseDown={(e) => e.stopPropagation()}>
-        <input ref={inputRef} value={query} onChange={(e) => setQuery(e.target.value)} onKeyDown={onKey} placeholder="Type a command or search…" />
-        <div className="palette-list">
+      {/* Keys are handled on the whole palette, so they still work after Tab moves focus off the field. */}
+      <div className="palette" role="dialog" aria-label="Command palette" onMouseDown={(e) => e.stopPropagation()} onKeyDown={onKey}>
+        <input ref={inputRef} value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Type a command or search…" />
+        <div className="palette-list" ref={listRef}>
           {filtered.length === 0 && <div className="faint" style={{ padding: 16 }}>No matches.</div>}
           {filtered.map((c, i) => {
             const header = c.group !== lastGroup ? <div className="palette-group">{c.group}</div> : null;
