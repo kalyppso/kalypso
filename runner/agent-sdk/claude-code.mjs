@@ -173,6 +173,10 @@ readline.createInterface({ input: claude.stdout }).on("line", (line) => {
     return;
   }
   if (m.type === "system" && m.subtype === "init" && m.session_id) fs.writeFileSync(sessionFile, m.session_id);
+  if (m.type === "system" && m.subtype === "init" && m.mcp_servers?.length) {
+    const count = (name) => (m.tools ?? []).filter((t) => t.startsWith(`mcp__${name}__`)).length;
+    emit({ t: "mcp", text: JSON.stringify(m.mcp_servers.map((s) => ({ name: s.name, ok: s.status === "connected", tools: count(s.name), ...(s.status === "connected" ? {} : { error: s.status }) }))) });
+  }
   if (m.type === "system" && m.subtype === "api_retry" && (m.error_status === 401 || m.error_status === 403)) {
     // A refused key won't fix itself: say so at once instead of retrying for minutes.
     emit({ t: "error", text: `The model provider refused KALYPSO's request (${m.error_status}). Check the provider key in the Vault page (gateway scope), for example ANTHROPIC_API_KEY.` });

@@ -15,6 +15,7 @@ import net from "node:net";
 import path from "node:path";
 import readline from "node:readline";
 import { openSession, projectInstructions, transcript, unreachable } from "./session.mjs";
+import { watchMcp } from "./mcp.mjs";
 
 const SOCK = process.env.KALYPSO_GATEWAY_SOCK || "/run/kalypso/gateway/gateway.sock";
 const KEY_FILE = process.env.KALYPSO_GATEWAY_KEY_FILE || "/run/kalypso/secrets/KALYPSO_GATEWAY_KEY";
@@ -317,8 +318,10 @@ const options = {
   },
 };
 
+let watching = false;
 try {
-  for await (const m of query({ prompt: messages(), options })) {
+  const run = query({ prompt: messages(), options });
+  for await (const m of run) {
     if (m.type === "system" && m.subtype === "api_retry") {
       // Say so at once instead of retrying in silence for minutes. A refused key won't fix itself.
       const status = m.error_status;
@@ -331,6 +334,11 @@ try {
       }
     } else if (m.type === "system" && m.subtype === "init") {
       fs.writeFileSync(sessionFile, m.session_id);
+      if (options.mcpServers && !watching) {
+        watching = true;
+        // Only these fields: a server's config holds its secrets.
+        watchMcp(async () => (await run.mcpServerStatus()).map((s) => ({ name: s.name, ok: s.status === "connected", tools: s.tools?.length ?? 0, ...(s.status === "connected" ? {} : { error: s.error ?? s.status }) })), emit);
+      }
       store.record([], { native_id: m.session_id, model: m.model });
       emit({ t: "ready", text: `${m.model} · ${m.tools.length} tools${resume ? " · resumed" : ""}` });
     } else if (m.type === "stream_event") {

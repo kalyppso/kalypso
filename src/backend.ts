@@ -41,6 +41,7 @@ import type { JudgeStatus } from "./bindings/JudgeStatus";
 import type { PolicyPatch } from "./bindings/PolicyPatch";
 import type { GatewayInfo } from "./bindings/GatewayInfo";
 import type { Prompt } from "./bindings/Prompt";
+import type { McpHealth } from "./bindings/McpHealth";
 import type { McpServer } from "./bindings/McpServer";
 import type { Skill } from "./bindings/Skill";
 import type { SkillInput } from "./bindings/SkillInput";
@@ -172,6 +173,7 @@ export const api = {
   chatImport: (ns: string, chats: ChatImport[]) => invoke<number>("chat_import", { ns, chats }),
   kxChanges: (ns: string, since: string) => invoke<KxChange[]>("kx_changes", { ns, since }),
   kxUndo: (ns: string, id: string) => invoke<KxChange>("kx_undo", { ns, id }),
+  mcpHealth: (ns: string) => invoke<McpHealth[]>("mcp_health", { ns }),
   mcpList: (ns: string) => invoke<McpServer[]>("mcp_list", { ns }),
   mcpSave: (ns: string, server: McpInput) => invoke<McpServer>("mcp_save", { ns, server }),
   mcpDelete: (ns: string, id: string) => invoke<void>("mcp_delete", { ns, id }),

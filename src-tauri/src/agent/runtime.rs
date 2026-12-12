@@ -229,7 +229,11 @@ impl AgentRuntime for OpenAiRuntime {
             format!("KALYPSO_MAX_TURNS={}", a.max_turns),
             // Empty: the model's own default.
             format!("KALYPSO_EFFORT={}", a.effort),
+            format!("KALYPSO_MCP={}", ctx.mcp),
             format!("KALYPSO_SKILLS={}", ctx.skills),
+            // MCP servers at a URL go out through the sandbox's proxy settings, which Node
+            // only follows when told to.
+            "NODE_USE_ENV_PROXY=1".into(),
         ];
         let setup = if a.master { super::master::install(&mut env) } else { String::new() };
         let wrapper = format!(
@@ -427,6 +431,8 @@ fn sdk_event(e: Event) -> Event {
         Some("text") => "text",
         // Part of a reply still being written: shown live, never stored (the full text follows).
         Some("delta") => "delta",
+        // How its MCP servers are doing (#25): kept by the supervisor, never stored.
+        Some("mcp") => "mcp",
         Some("tool") => "tool",
         Some("output") => "output",
         // A run that stopped short (turn limit, budget, an error) didn't finish its work.
