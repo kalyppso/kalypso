@@ -209,7 +209,7 @@ pub fn spawn_policy_events(
 }
 
 /// A desktop-notification switch from the user's preferences (Settings → Preferences). On unless turned off.
-fn wants(app: &AppHandle, key: &str) -> bool {
+pub(crate) fn wants(app: &AppHandle, key: &str) -> bool {
     let prefs = app.state::<AppState>().db.setting("preferences").ok().flatten();
     prefs.as_ref().and_then(|p| p.get(key)).and_then(|v| v.as_bool()).unwrap_or(true)
 }
