@@ -68,9 +68,10 @@ pub fn init_secret(db: &crate::store::Db) -> crate::error::Result<()> {
     Ok(())
 }
 
-fn hmac(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
+/// HMAC-SHA256, for keys of at most 64 bytes.
+pub(crate) fn hmac(key: &[u8], msg: &[u8]) -> [u8; 32] {
     let mut k = [0u8; 64];
-    k[..32].copy_from_slice(key);
+    k[..key.len()].copy_from_slice(key);
     let pad = |b: u8| k.iter().map(|x| x ^ b).collect::<Vec<u8>>();
     let inner = Sha256::new().chain_update(pad(0x36)).chain_update(msg).finalize();
     Sha256::new().chain_update(pad(0x5c)).chain_update(inner).finalize().into()

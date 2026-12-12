@@ -25,8 +25,9 @@ export function ApprovalPrompt() {
   }, [state.ns, state.session]);
 
   const req = queue[0];
-  // On Ask, approvals show inside the conversation instead (#90).
-  if (!req || state.view === "chat") return null;
+  // On Ask, approvals show inside the conversation instead (#90), and in the Inbox on their own
+  // row (#104), except a request for a secret, which needs its value typed in here.
+  if (!req || state.view === "chat" || (state.view === "inbox" && !secretAsked(req))) return null;
 
   const answer = (approve: boolean) => {
     api.policyDecide(req.ns, req.id, approve, approve && remember)

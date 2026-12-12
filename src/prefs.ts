@@ -53,7 +53,7 @@ export const TERM_FONT_SIZES = [11, 12, 12.5, 13, 14, 15, 16];
 export const SCROLLBACK = [1000, 5000, 10000, 50000];
 export const APPROVAL_TIMEOUTS = [1, 2, 5, 10, 15, 30, 60];
 
-const VIEWS = ["last", "overview", "analytics", "agents", "tracker", "git", "sandboxes", "connections", "policies", "budget", "secrets", "integrations", "registry", "settings"];
+const VIEWS = ["last", "overview", "inbox", "analytics", "agents", "tracker", "git", "sandboxes", "connections", "policies", "budget", "secrets", "integrations", "registry", "settings"];
 
 export function timeZones(): string[] {
   try {

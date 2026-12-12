@@ -31,6 +31,7 @@ pub struct AppState {
     pub board: Arc<crate::task::Board>,
     pub github: crate::github::GitHub,
     pub gitlab: crate::gitlab::GitLab,
+    pub inbox: Arc<crate::inbox::Inbox>,
 }
 
 fn ensure_ns(s: &AppState, ns: &str) -> Result<()> {
@@ -708,6 +709,51 @@ pub fn chat_settings_set(
 ) -> Result<crate::prompts::ChatSettings> {
     ensure_ns(&s, &ns)?;
     crate::prompts::set_chat_settings(&s.db, &ns, settings)
+}
+
+// ---------- Inbox (#104) ----------
+
+#[tauri::command]
+pub fn inbox_list(s: State<'_, AppState>, ns: String) -> Result<Vec<crate::inbox::Notification>> {
+    s.inbox.list(&ns, 300)
+}
+
+#[tauri::command]
+pub fn inbox_unread(s: State<'_, AppState>, ns: String) -> Result<u32> {
+    s.inbox.unread(&ns)
+}
+
+/// One notification, or all of them without an `id`.
+#[tauri::command]
+pub fn inbox_mark(s: State<'_, AppState>, ns: String, id: Option<i64>, read: bool) -> Result<()> {
+    s.inbox.mark(&ns, id, read)
+}
+
+/// 0 minutes unmutes.
+#[tauri::command]
+pub fn inbox_mute(s: State<'_, AppState>, ns: String, agent_id: String, minutes: u32) -> Result<()> {
+    s.inbox.mute(&ns, &agent_id, minutes)
+}
+
+#[tauri::command]
+pub fn channel_list(s: State<'_, AppState>, ns: String) -> Result<Vec<crate::inbox::Channel>> {
+    s.inbox.channels(&ns)
+}
+
+#[tauri::command]
+pub fn channel_save(s: State<'_, AppState>, ns: String, channel: crate::inbox::ChannelInput) -> Result<crate::inbox::Channel> {
+    ensure_ns(&s, &ns)?;
+    s.inbox.save_channel(&ns, channel)
+}
+
+#[tauri::command]
+pub fn channel_delete(s: State<'_, AppState>, ns: String, id: String) -> Result<()> {
+    s.inbox.delete_channel(&ns, &id)
+}
+
+#[tauri::command]
+pub async fn channel_test(s: State<'_, AppState>, ns: String, id: String) -> Result<()> {
+    s.inbox.test_channel(&ns, &id).await
 }
 
 /// Memories for the Memory page (#129): all of them, narrowed by scope, agent or a search.

@@ -3,6 +3,7 @@ import { openSettings } from "../views/Settings";
 import { Logo } from "./Logo";
 import {
   BarChart3,
+  Bell,
   Bot,
   Boxes,
   Brain,
@@ -29,6 +30,7 @@ import { useNamespaced, useStore, useToast } from "../store";
 import { api, errorMessage, isLive, toNamespace } from "../backend";
 import { Field, Modal, ModalActions, useErrors, usePopover } from "./ui";
 import type { ViewId } from "../types";
+import { useUnread } from "../views/Inbox";
 
 export interface NavDef {
   id: ViewId;
@@ -42,6 +44,7 @@ export const NAV: { title: string; items: NavDef[] }[] = [
     items: [
       { id: "chat", label: "Ask", icon: MessageSquare },
       { id: "overview", label: "Today", icon: LayoutDashboard },
+      { id: "inbox", label: "Inbox", icon: Bell },
       { id: "analytics", label: "Pulse", icon: BarChart3 },
       { id: "agents", label: "Crew", icon: Bot },
       { id: "tracker", label: "Board", icon: KanbanSquare },
@@ -77,7 +80,9 @@ export const viewLabel = (id: ViewId) => (id === "settings" ? "Settings" : NAV.f
 /** Badge counts per page, from the current namespace. */
 function useCounts(): Partial<Record<ViewId, number>> {
   const scoped = useNamespaced();
+  const inbox = useUnread();
   return {
+    inbox,
     agents: scoped.agents.length,
     tracker: scoped.tasks.filter((t) => t.status === "running").length,
     sandboxes: scoped.sandboxes.length,

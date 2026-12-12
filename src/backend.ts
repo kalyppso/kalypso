@@ -38,6 +38,9 @@ import type { NewPolicy } from "./bindings/NewPolicy";
 import type { Policy as PolicyRecord } from "./bindings/Policy";
 import type { PolicyEvent as PolicyEventRecord } from "./bindings/PolicyEvent";
 import type { JudgeStatus } from "./bindings/JudgeStatus";
+import type { Channel } from "./bindings/Channel";
+import type { ChannelInput } from "./bindings/ChannelInput";
+import type { Notification } from "./bindings/Notification";
 import type { PolicyPatch } from "./bindings/PolicyPatch";
 import type { GatewayInfo } from "./bindings/GatewayInfo";
 import type { Prompt } from "./bindings/Prompt";
@@ -147,6 +150,14 @@ export const api = {
   policyJudge: (ns: string) => invoke<JudgeStatus>("policy_judge", { ns }),
   /** An empty model goes back to the default. */
   policyJudgeSet: (ns: string, model: string) => invoke<JudgeStatus>("policy_judge_set", { ns, model }),
+  inboxList: (ns: string) => invoke<Notification[]>("inbox_list", { ns }),
+  inboxUnread: (ns: string) => invoke<number>("inbox_unread", { ns }),
+  inboxMark: (ns: string, id: number | null, read: boolean) => invoke<void>("inbox_mark", { ns, id, read }),
+  inboxMute: (ns: string, agentId: string, minutes: number) => invoke<void>("inbox_mute", { ns, agentId, minutes }),
+  channelList: (ns: string) => invoke<Channel[]>("channel_list", { ns }),
+  channelSave: (ns: string, channel: ChannelInput) => invoke<Channel>("channel_save", { ns, channel }),
+  channelDelete: (ns: string, id: string) => invoke<void>("channel_delete", { ns, id }),
+  channelTest: (ns: string, id: string) => invoke<void>("channel_test", { ns, id }),
   policyPending: (ns: string) => invoke<ApprovalRequest[]>("policy_pending", { ns }),
   policyDecide: (ns: string, id: string, approve: boolean, remember: boolean) => invoke<void>("policy_decide", { ns, id, approve, remember }),
   termOpen: (ns: string, sandboxId: string, pane: string, rows: number, cols: number) => invoke<void>("term_open", { ns, sandboxId, pane, rows, cols }),
@@ -280,6 +291,9 @@ export const toPolicy = (p: PolicyRecord): Policy => ({
 
 /** Engine-reported sandbox changes (src-tauri/src/events.rs). Returns an unsubscribe function. */
 export const onSandboxStatus = (fn: (e: SandboxStatusEvent) => void) => listen<SandboxStatusEvent>("sandbox://status", (e) => fn(e.payload));
+
+/** A namespace's inbox or channels changed (src-tauri/src/events.rs); the payload is the namespace. */
+export const onInbox = (fn: (ns: string) => void) => listen<string>("inbox://changed", (e) => fn(e.payload));
 
 /** The container engine connected, went away or is being started ("podman", "docker", "none", "starting"). */
 export const onEngine = (fn: (kind: string) => void) => listen<string>("core://engine", (e) => fn(e.payload));
