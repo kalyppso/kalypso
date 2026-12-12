@@ -87,7 +87,7 @@ impl Browser {
             // As kalypso-server starts: core events relayed to browsers, then the routes.
             let hub = kalypso_lib::server::Hub::new(Arc::new(state()));
             kalypso_lib::events::spawn_forwarders(hub.clone());
-            let app = kalypso_lib::server::router(hub, TOKEN);
+            let app = kalypso_lib::server::router(hub, TOKEN, false);
             tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             format!("http://{addr}")
         });
@@ -156,7 +156,7 @@ impl Browser {
     fn login(&self, token: &str) -> (u16, Option<String>) {
         self.rt.block_on(async {
             let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
-            let res = http.get(format!("{}/login?token={token}", self.url)).send().await.unwrap();
+            let res = http.post(format!("{}/login", self.url)).form(&[("token", token)]).send().await.unwrap();
             let cookie = res.headers().get("set-cookie").map(|v| v.to_str().unwrap().to_string());
             (res.status().as_u16(), cookie)
         })
@@ -235,10 +235,10 @@ fn calls_without_the_token_are_refused() {
     assert_eq!(browser.status("core_info", None), 401);
     assert_eq!(browser.status("core_info", Some(("authorization", "Bearer wrong-token"))), 401);
     assert_eq!(browser.status("core_info", Some(("authorization", &format!("Bearer {TOKEN}x")))), 401);
-    assert_eq!(browser.status("core_info", Some(("cookie", "kalypso_token=wrong-token"))), 401);
+    assert_eq!(browser.status("core_info", Some(("cookie", "kalypso_session=wrong-token"))), 401);
     assert_eq!(browser.status("core_info", Some(("authorization", &format!("Bearer {TOKEN}")))), 200);
     assert_eq!(browser.events_status(None), 401);
-    assert_eq!(browser.events_status(Some(("cookie", "kalypso_token=wrong-token"))), 401);
+    assert_eq!(browser.events_status(Some(("cookie", "kalypso_session=wrong-token"))), 401);
 }
 
 #[test]
@@ -250,7 +250,10 @@ fn the_sign_in_link_gives_a_browser_a_session_cookie() {
     // Scripts in the page can't read it, and other sites can't send it.
     assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"), "{cookie}");
     let pair = cookie.split(';').next().unwrap();
+    assert!(!pair.contains(TOKEN), "the cookie isn't the token: {pair}");
     assert_eq!(browser.status("core_info", Some(("cookie", pair))), 200);
+    // The token as a cookie is no session.
+    assert_eq!(browser.status("core_info", Some(("cookie", &format!("kalypso_session={TOKEN}")))), 401);
 
     assert_eq!(browser.login("wrong-token"), (401, None));
 }

@@ -38,10 +38,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listen = env("KALYPSO_LISTEN").unwrap_or_else(|| "127.0.0.1:8420".into());
     let public = env("KALYPSO_PUBLIC_URL").unwrap_or_else(|| format!("http://{listen}"));
     let web = PathBuf::from(env("KALYPSO_WEB_DIR").unwrap_or_else(|| "dist".into()));
-    let app = server::router(hub, &token).merge(server::ui(&web));
+    let secure = public.starts_with("https://");
+    if !secure && !listen.starts_with("127.") && !listen.starts_with("localhost") && !listen.starts_with("[::1]") {
+        tracing::warn!(%listen, "listening beyond this machine without HTTPS: put a TLS proxy in front and set KALYPSO_PUBLIC_URL to its https:// address");
+    }
+    let app = server::router(hub, &token, secure).merge(server::ui(&web));
     let listener = tokio::net::TcpListener::bind(&listen).await?;
     tracing::info!(%listen, web = %web.display(), "kalypso-server listening");
-    println!("\nKALYPSO is ready. Sign in by opening:\n\n    {}/login?token={token}\n", public.trim_end_matches('/'));
+    // After `#`: browsers don't send it, so it stays out of request logs.
+    println!("\nKALYPSO is ready. Sign in by opening:\n\n    {}/login#token={token}\n", public.trim_end_matches('/'));
 
     tokio::select! {
         served = axum::serve(listener, app) => served?,

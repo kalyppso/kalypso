@@ -10,7 +10,8 @@ services:
     build: .
     image: kalypso-server:local
     restart: unless-stopped
-    depends_on: [engine]
+    # KALYPSO connects to the engine whenever it answers, so it can start first. Starting
+    # first lets its image set who owns the volumes below.
     ports:
       # This machine only. To reach it from elsewhere, put a TLS proxy in front.
       - "127.0.0.1:8420:8420"
@@ -21,25 +22,30 @@ services:
       KALYPSO_GATEWAY_TRANSPORT: socket
     volumes:
       - data:/var/lib/kalypso
+      - sockets:/var/lib/kalypso/run
       - engine-socket:/run/engine
 
-  # Docker in Docker. Sandboxes bind-mount KALYPSO's sockets by path, so the engine sees
-  # the data volume at the same path as kalypso does. Starting containers needs privileges.
+  # Docker in Docker. Sandboxes bind-mount KALYPSO's gateway and egress sockets by path, so
+  # the engine sees the socket folder at the same path as kalypso does, and nothing else of
+  # its data: not the store, the vault key or the logs. Starting containers needs privileges.
   engine:
     image: docker.io/library/docker:29-dind
     restart: unless-stopped
     privileged: true
+    depends_on: [kalypso]
     # The engine's socket only: no TCP port, so nothing else on the network can drive it.
-    command: ["dockerd", "--host=unix:///run/engine/docker.sock"]
+    # Its group is kalypso's (10001), so kalypso can use it without being root.
+    command: ["dockerd", "--host=unix:///run/engine/docker.sock", "--group=10001"]
     environment:
       # So `docker compose exec engine docker ps` shows the sandboxes.
       DOCKER_HOST: unix:///run/engine/docker.sock
     volumes:
-      - data:/var/lib/kalypso
+      - sockets:/var/lib/kalypso/run
       - engine-socket:/run/engine
       - engine-data:/var/lib/docker
 
 volumes:
   data:
+  sockets:
   engine-socket:
   engine-data:

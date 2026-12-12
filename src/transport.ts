@@ -22,7 +22,11 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
     headers: { "content-type": "application/json" },
     body: JSON.stringify(args ?? {}),
   });
-  if (res.status === 401) throw SIGNED_OUT;
+  if (res.status === 401) {
+    // The session expired or the token changed: sign in again.
+    if (typeof location !== "undefined" && location.pathname !== "/login") location.assign("/login");
+    throw SIGNED_OUT;
+  }
   const body = await res.json().catch(() => null);
   if (res.ok) return body as T;
   throw body ?? `${cmd} failed (HTTP ${res.status})`;
@@ -58,9 +62,19 @@ export async function listen<T>(event: string, handler: EventCallback<T>): Promi
   };
 }
 
-/** One stream for every listener (browsers allow only a few connections per server). It reconnects by itself. */
+/**
+ * One stream for every listener (browsers allow only a few connections per server). A dropped
+ * connection reconnects by itself, but one the server refused or answered with an error (a
+ * restart, a proxy's 502) stays closed: open it again a few seconds later, while anyone listens.
+ */
 function openStream(): EventSource {
   const es = new EventSource("/api/events");
+  es.onerror = () => {
+    if (es.readyState !== EventSource.CLOSED) return;
+    setTimeout(() => {
+      if (stream === es && listeners.size) stream = openStream();
+    }, 3000);
+  };
   es.onmessage = (m) => {
     let frame: { event: string; payload: unknown };
     try {

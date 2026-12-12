@@ -10,8 +10,11 @@ function servedByKalypsoServer() {
 
 /** A stand-in for the browser's EventSource that the test can push events through. */
 class FakeEventSource {
+  static CLOSED = 2;
   static opened: FakeEventSource[] = [];
   onmessage: ((m: { data: string }) => void) | null = null;
+  onerror: (() => void) | null = null;
+  readyState = 1;
   closed = false;
   constructor(readonly url: string) {
     FakeEventSource.opened.push(this);
@@ -84,6 +87,24 @@ describe("served by kalypso-server", () => {
     FakeEventSource.opened[FakeEventSource.opened.length - 1].send("task://changed", "work");
     expect(got).toEqual(["work"]);
     offSecond();
+  });
+
+  it("opens the event stream again after the server refused it", async () => {
+    vi.useFakeTimers();
+    FakeEventSource.opened = [];
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const got: string[] = [];
+    const off = await onTaskChanged((ns) => got.push(ns));
+    const first = FakeEventSource.opened[FakeEventSource.opened.length - 1];
+    first.readyState = FakeEventSource.CLOSED;
+    first.onerror?.();
+    vi.advanceTimersByTime(3000);
+    const second = FakeEventSource.opened[FakeEventSource.opened.length - 1];
+    expect(second).not.toBe(first);
+    second.send("task://changed", "work");
+    expect(got).toEqual(["work"]);
+    off();
+    vi.useRealTimers();
   });
 
   it("tells a browser without a session how to sign in", async () => {

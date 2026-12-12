@@ -32,6 +32,14 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=server /usr/local/bin/kalypso-server /usr/local/bin/
 COPY --from=ui /src/dist /usr/share/kalypso/web
+# Not root. The data folder and its socket folder belong to this user, so a new volume
+# mounted there starts out owned by it too.
+RUN useradd --system --uid 10001 --user-group --home-dir /var/lib/kalypso --shell /usr/sbin/nologin kalypso \
+    && install -d -o kalypso -g kalypso -m 0700 /var/lib/kalypso \
+    && install -d -o kalypso -g kalypso -m 0755 /var/lib/kalypso/run
+USER kalypso
+# All addresses inside the container, so a published port reaches it. Which addresses can
+# reach that port is decided where it is published: compose.yml publishes it on this machine only.
 ENV KALYPSO_DATA_DIR=/var/lib/kalypso \
     KALYPSO_WEB_DIR=/usr/share/kalypso/web \
     KALYPSO_LISTEN=0.0.0.0:8420

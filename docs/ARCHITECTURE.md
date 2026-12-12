@@ -421,15 +421,16 @@ The gateway (§4.5) checks the applicable caps before forwarding each request; w
 - **The UI** (`src/transport.ts`) knows the server by a `<meta name="kalypso-transport" content="http">` tag that the server adds to `index.html`, so one build serves both. `isLive()` means "a core is behind me". `isDesktop()` means the desktop app, which has a custom title bar, auto-update and the system browser.
 - **Sign-in.** Every route except `/login` and the UI's files needs the server's token.
   - Scripts send it as `Authorization: Bearer`.
-  - Browsers open `/login?token=…`, which the server prints at start. It sets the token as an `HttpOnly`, `SameSite=Strict` cookie for 7 days.
+  - Browsers open the link the server prints at start, `/login#token=…`. The token is after `#`, which browsers don't send, so it stays out of server and proxy logs; the page posts it and removes it from the address bar. Without a link, the page asks for the token.
+  - The browser gets a session cookie (`HttpOnly`, `SameSite=Strict`, and `Secure` when `KALYPSO_PUBLIC_URL` is `https://`). It holds an expiry 7 days ahead signed with the token (HMAC-SHA256), never the token itself, so a copied cookie stops working and changing the token ends every session. An expired session sends the browser back to sign in.
   - The token comes from `KALYPSO_TOKEN`, or is made once and kept owner-only in the data dir.
-  - The server listens on loopback unless told otherwise. Anything wider needs a TLS proxy in front.
+  - The server listens on loopback unless told otherwise, and warns when it listens wider without an `https://` public address. Anything wider needs a TLS proxy in front.
 - **Containers** (`Dockerfile`, `compose.yml`):
-  - The image holds the server and the UI. The server binary links only libc and D-Bus.
-  - Sandboxes run on a Docker-in-Docker engine beside it (privileged), not on the host's engine, reached through a socket on a shared volume.
-  - The engine mounts KALYPSO's data volume at the same path (`/var/lib/kalypso`), so sandboxes bind-mount the gateway and egress sockets exactly as on a Linux desktop (`KALYPSO_GATEWAY_TRANSPORT=socket`).
+  - The image holds the server and the UI, and runs as its own user (`kalypso`, 10001), not root. The server binary links only libc and D-Bus.
+  - Sandboxes run on a Docker-in-Docker engine beside it (privileged), not on the host's engine, reached through a socket on a shared volume. The socket's group is KALYPSO's, so KALYPSO needs no root to use it.
+  - The engine mounts only KALYPSO's socket folder (`/var/lib/kalypso/run`, its own volume) at the same path, so sandboxes bind-mount the gateway and egress sockets exactly as on a Linux desktop (`KALYPSO_GATEWAY_TRANSPORT=socket`). It never sees the store, the vault key or the logs.
   - Without a keychain, the vault keeps its master key in the data volume (§4.2), next to the data it protects.
-- **Not yet:** port forwards (§4.3) listen on the server's loopback, which a remote browser can't reach, so the Browser and Phone panels can't show an agent's app. There are no desktop notifications (alerts still show in the app) and no auto-update (pull a new image).
+- **Not yet:** port forwards (§4.3) listen on the server's loopback, which a remote browser can't reach, so the Browser and Phone panels can't show an agent's app. There are no desktop notifications (alerts still show in the app and the Inbox) and no auto-update (pull a new image).
 
 ---
 

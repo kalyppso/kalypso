@@ -25,9 +25,11 @@ use crate::ipc::{AppState, Core};
 
 include!(concat!(env!("OUT_DIR"), "/server_dispatch.rs"));
 
-/// The browser's session cookie: the token, set by the sign-in link.
-const COOKIE: &str = "kalypso_token";
-const COOKIE_DAYS: u32 = 7;
+/// The browser's session cookie, set by the sign-in page. It holds a session that expires,
+/// signed with the token, never the token itself: a copied cookie stops working after
+/// [`SESSION_DAYS`], and changing the token ends every session.
+const COOKIE: &str = "kalypso_session";
+const SESSION_DAYS: u64 = 7;
 
 /// The running core, and its events on their way to every open browser. The server's
 /// side of [`crate::events::Host`]; start its relays with [`crate::events::spawn_forwarders`].
@@ -80,18 +82,21 @@ struct Server {
     hub: Hub,
     /// The secret every request must carry: it opens secrets and shells in sandboxes.
     token: Arc<str>,
+    /// Browsers reach the server over HTTPS (a TLS proxy in front): the cookie is only sent there.
+    secure: bool,
 }
 
-/// The server's routes over a running core. Every route but the sign-in link needs
-/// `token`, as `Authorization: Bearer <token>` or the cookie the link sets.
-pub fn router(hub: Hub, token: impl Into<String>) -> Router {
-    let server = Server { hub, token: token.into().into() };
+/// The server's routes over a running core. Every route but the sign-in page needs
+/// `token` as `Authorization: Bearer <token>`, or the session cookie the sign-in page sets.
+/// `secure`: browsers use HTTPS, so the cookie is marked `Secure`.
+pub fn router(hub: Hub, token: impl Into<String>, secure: bool) -> Router {
+    let server = Server { hub, token: token.into().into(), secure };
     Router::new()
         .route("/api/events", get(events))
         // Tauri's IPC has no size limit; leave room for imports and attachments.
         .route("/api/{cmd}", post(call).layer(DefaultBodyLimit::max(64 << 20)))
         .route_layer(middleware::from_fn_with_state(server.clone(), require_token))
-        .route("/login", get(login))
+        .route("/login", get(login_page).post(login))
         .with_state(server)
 }
 
@@ -144,21 +149,46 @@ async fn events(State(s): State<Server>) -> Sse<impl futures_util::Stream<Item =
 }
 
 async fn require_token(State(s): State<Server>, req: Request, next: Next) -> Response {
-    if presented(&req).is_some_and(|t| same(t, &s.token)) {
+    let ok = match presented(&req) {
+        Some(Presented::Bearer(t)) => same(t, &s.token),
+        Some(Presented::Session(c)) => session_valid(&s.token, c, now()),
+        None => false,
+    };
+    if ok {
         next.run(req).await
     } else {
         StatusCode::UNAUTHORIZED.into_response()
     }
 }
 
-/// The token a request carries: a bearer header (scripts) or the session cookie (browsers).
-fn presented(req: &Request) -> Option<&str> {
+enum Presented<'a> {
+    Bearer(&'a str),
+    Session(&'a str),
+}
+
+/// What a request carries: the token as a bearer header (scripts) or a session cookie (browsers).
+fn presented(req: &Request) -> Option<Presented<'_>> {
     let h = req.headers();
-    let bearer = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
-    bearer.or_else(|| {
-        let cookies = h.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';'));
-        cookies.filter_map(|c| c.trim().strip_prefix(COOKIE)?.strip_prefix('=')).next()
-    })
+    if let Some(t) = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")) {
+        return Some(Presented::Bearer(t));
+    }
+    let cookies = h.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';'));
+    cookies.filter_map(|c| c.trim().strip_prefix(COOKIE)?.strip_prefix('=')).next().map(Presented::Session)
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// A session that ends at `until` (Unix seconds): `<until>.<HMAC of it under the token>`.
+fn session(token: &str, until: u64) -> String {
+    let mac = crate::egress::hmac(token.as_bytes(), format!("kalypso-session:{until}").as_bytes());
+    format!("{until}.{}", mac.iter().map(|b| format!("{b:02x}")).collect::<String>())
+}
+
+fn session_valid(token: &str, cookie: &str, now: u64) -> bool {
+    let Some(until) = cookie.split_once('.').and_then(|(u, _)| u.parse::<u64>().ok()) else { return false };
+    until > now && same(cookie, &session(token, until))
 }
 
 #[derive(Deserialize)]
@@ -166,13 +196,29 @@ struct Login {
     token: String,
 }
 
-/// The link the server prints at start (`/login?token=…`): trade the token for a session
-/// cookie that page scripts can't read and other sites can't send, then open the app.
+/// The sign-in page. The link the server prints carries the token after `#`, which browsers
+/// never send, so it stays out of server and proxy logs; the page posts it, then drops it
+/// from the address bar and history. Without one, it asks for the token.
+async fn login_page() -> Html<&'static str> {
+    Html(LOGIN_PAGE)
+}
+
+const LOGIN_PAGE: &str = r#"<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Sign in to KALYPSO</title>
+<style>body{font:15px system-ui,sans-serif;background:#0b0b0e;color:#eee;display:grid;place-items:center;min-height:100vh;margin:0}form{display:grid;gap:10px;width:min(360px,90vw)}input,button{font:inherit;padding:9px 11px;border-radius:6px;border:1px solid #333;background:#16161b;color:inherit}button{background:#eee;color:#111;border:0;cursor:pointer}p{color:#999;margin:0}</style>
+<form method="post" action="/login"><h2 style="margin:0">Sign in to KALYPSO</h2><p>Paste the token kalypso-server printed when it started.</p>
+<input name="token" type="password" autocomplete="current-password" required autofocus><button>Sign in</button></form>
+<script>const m=location.hash.match(/token=([\w-]+)/);history.replaceState(null,"","/login");if(m){const f=document.forms[0];f.token.value=m[1];f.submit()}</script>"#;
+
+/// Trade the token for a session cookie that page scripts can't read and other sites can't
+/// send, then open the app.
 async fn login(State(s): State<Server>, Form(l): Form<Login>) -> Response {
     if !same(&l.token, &s.token) {
-        return StatusCode::UNAUTHORIZED.into_response();
+        return (StatusCode::UNAUTHORIZED, Html(LOGIN_PAGE.replace("Paste the token", "That token is wrong. Paste the token")))
+            .into_response();
     }
-    let cookie = format!("{COOKIE}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}", l.token, COOKIE_DAYS * 86_400);
+    let max_age = SESSION_DAYS * 86_400;
+    let secure = if s.secure { "; Secure" } else { "" };
+    let cookie = format!("{COOKIE}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}{secure}", session(&s.token, now() + max_age));
     (StatusCode::SEE_OTHER, [(header::SET_COOKIE, cookie), (header::LOCATION, "/".into())]).into_response()
 }
 
@@ -233,5 +279,20 @@ impl IntoResponse for Reply {
             Self::Ok(v) => Json(v).into_response(),
             Self::Fail(status, v) => (status, Json(v)).into_response(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sessions_expire_and_end_with_the_token() {
+        let s = session("token-a", 1_000);
+        assert!(session_valid("token-a", &s, 999));
+        assert!(!session_valid("token-a", &s, 1_000), "expired");
+        assert!(!session_valid("token-b", &s, 999), "the token changed");
+        assert!(!session_valid("token-a", &s.replace("1000.", "9999."), 999), "a longer life can't be forged");
+        assert!(!session_valid("token-a", "token-a", 0), "the token itself isn't a session");
     }
 }
