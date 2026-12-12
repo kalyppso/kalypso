@@ -134,7 +134,8 @@ Every IPC command takes `ns` as its first argument. The `ipc` layer checks that 
 
   Secrets delivery, port forwarding, policies and budgets work the same for every provider.
 - `SandboxSpec { runtime, image, cpu, mem_mb, network: isolated|namespace|internet, mounts, ports }`.
-- **Docker/Podman.** Containers are labelled `kalypso.ns=X` and `kalypso.sandbox=<id>`. They run with a read-only root filesystem plus a writable `/work` volume, `--cap-drop=ALL`, `no-new-privileges` and a seccomp profile.
+- **Docker/Podman.** Containers are labelled `kalypso.ns=X` and `kalypso.sandbox=<id>`. They run with a read-only root filesystem plus a writable `/work` volume, `--cap-drop=ALL` (plus `CHOWN`, see below), `no-new-privileges`, the engine's default seccomp profile, a PID limit of 1024, and `/tmp` and `/run/kalypso/secrets` as `nosuid,nodev` tmpfs (the secrets one also `noexec`).
+- **Non-root (#209).** Everything in a sandbox runs as uid/gid `10001`: agents, terminals, tasks and KALYPSO's own helpers (secret delivery, repo setup, port forwards). The uid is numeric, so any image works; the runner image also names it `kalypso`. On start, one root exec hands `/work` and the secrets folder to that user (`chown` only: root keeps `CHOWN` for this and nothing else, and processes of a non-root user get no capabilities, so the agent can't use it); the new owner then sets their modes. Approved secret commands (§4.5) run as their own uid in the agent's group. Sandboxes made before #209 carry no `kalypso.user` label and keep running as root (with no capabilities) until they are made again.
 - Network modes:
   - `isolated`: no network at all.
   - `namespace`: joins `kalypso-ns-X` only.

@@ -97,14 +97,20 @@ pub trait SandboxProvider: Send + Sync + 'static {
         Err(crate::error::KalypsoError::Runtime(format!("{} sandboxes can't run agents yet", self.info().label)))
     }
 
-    /// The exit code of a process from [`Self::open_process`] or [`Self::open_tty`],
-    /// or `None` while it is still running.
+    /// The group of the user a sandbox's agent runs as, so a helper running as another user
+    /// can share its files (0: the agent runs as root, in sandboxes made before #209).
+    async fn agent_group(&self, _ns: &str, _id: &str) -> u32 {
+        0
+    }
+
     /// Like `open_process`, but as `user` ("uid" or "uid:gid") with no stdin. The secret
     /// gateway (#87) runs approved commands this way, as a user the agent isn't.
     async fn run_as(&self, _ns: &str, _id: &str, _cmd: &[&str], _cwd: &str, _env: &[String], _user: &str) -> Result<(ExecStream, String)> {
         Err(KalypsoError::Invalid("this sandbox provider can't run commands as another user".into()))
     }
 
+    /// The exit code of a process from [`Self::open_process`] or [`Self::open_tty`],
+    /// or `None` while it is still running.
     async fn exit_code(&self, _handle: &str) -> Result<Option<i64>> {
         Ok(None)
     }

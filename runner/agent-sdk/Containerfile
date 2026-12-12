@@ -23,4 +23,8 @@ LABEL org.opencontainers.image.title="KALYPSO agent runner" \
       org.opencontainers.image.source="https://github.com/kalyppso/kalypso" \
       dev.kalypso.runner="agent-sdk"
 
+# Agents run as this unprivileged user (#209); KALYPSO uses the same uid for any image.
+RUN groupadd --gid 10001 kalypso \
+ && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /work/.kalypso/home --shell /bin/bash kalypso \
+ && install -d -o 10001 -g 10001 -m 0750 /work
 WORKDIR /work

@@ -23,11 +23,22 @@ use super::provider::{ExecStream, ProviderInfo, SandboxProvider, SandboxStats};
 use super::{NewSandbox, SandboxStatusEvent};
 use crate::error::{KalypsoError, Result};
 
-/// KALYPSO's own commands (secret delivery, port forwards) run as root inside the
-/// sandbox, whatever user the image defaults to. Capabilities stay dropped.
-const EXEC_USER: &str = "0";
+/// Everything in a sandbox runs as this unprivileged user (#209): agents, terminals, tasks and
+/// KALYPSO's own helpers. Numeric, so any image works without a passwd entry for it.
+pub const AGENT_UID: u32 = 10001;
+const AGENT_USER: &str = "10001:10001";
+/// Sandboxes made before #209 ran everything as root (with no capabilities). They keep doing
+/// so until they are made again, since their files belong to root.
+const LEGACY_USER: &str = "0";
+/// Marks a sandbox whose processes run as [`AGENT_USER`].
+const USER_LABEL: &str = "kalypso.user";
+/// The one capability a sandbox keeps, for the root step that hands `/work` to the agent's
+/// user when it starts. Processes of a non-root user get no capabilities, so agents can't use it.
+const START_CAPS: &[&str] = &["CHOWN"];
 
 pub struct OciProvider {
+    /// Which user each sandbox's processes run as, by container name.
+    users: std::sync::Mutex<HashMap<String, &'static str>>,
     docker: Docker,
     kind: &'static str,
     /// The engine runs in a VM (Docker Desktop, Podman machine), so sandboxes can't
@@ -53,7 +64,7 @@ impl OciProvider {
             if docker.ping().await.is_ok() {
                 let vm = runs_in_vm(&docker).await;
                 tracing::info!(kind, endpoint, vm, "container runtime connected");
-                return Some(Self { docker, kind, vm, relay_lock: tokio::sync::Mutex::new(()) });
+                return Some(Self { docker, kind, vm, relay_lock: tokio::sync::Mutex::new(()), users: Default::default() });
             }
         }
         None
@@ -329,13 +340,35 @@ impl OciProvider {
 
     /// Run a command in a container and collect its output.
     async fn run_in(&self, container: &str, cmd: &[&str], detach: bool) -> Result<(i64, String)> {
+        let user = self.user_of(container).await;
+        self.exec_collect(container, cmd, detach, user).await
+    }
+
+    /// Run a command as `user` and collect its output.
+    async fn run_as_user(&self, container: &str, cmd: &[&str], user: &str) -> Result<(i64, String)> {
+        self.exec_collect(container, cmd, false, user).await
+    }
+
+    /// The user a sandbox's processes run as: the agent's user, or root for one made before #209.
+    async fn user_of(&self, container: &str) -> &'static str {
+        if let Some(u) = self.users.lock().unwrap().get(container) {
+            return u;
+        }
+        let Ok(info) = self.docker.inspect_container(container, None::<InspectContainerOptions>).await else { return AGENT_USER };
+        let labelled = info.config.and_then(|c| c.labels).is_some_and(|l| l.contains_key(USER_LABEL));
+        let user = if labelled { AGENT_USER } else { LEGACY_USER };
+        self.users.lock().unwrap().insert(container.to_string(), user);
+        user
+    }
+
+    async fn exec_collect(&self, container: &str, cmd: &[&str], detach: bool, user: &str) -> Result<(i64, String)> {
         let created = self
             .docker
             .create_exec(
                 container,
                 CreateExecOptions {
                     cmd: Some(cmd.to_vec()),
-                    user: Some(EXEC_USER),
+                    user: Some(user),
                     attach_stdout: Some(!detach),
                     attach_stderr: Some(!detach),
                     ..Default::default()
@@ -475,7 +508,11 @@ impl SandboxProvider for OciProvider {
         if spec.network == "internet" {
             env.extend(crate::egress::sandbox_env(id));
         }
-        let labels = HashMap::from([("kalypso.ns".to_string(), ns.to_string()), ("kalypso.sandbox".to_string(), id.to_string())]);
+        let labels = HashMap::from([
+            ("kalypso.ns".to_string(), ns.to_string()),
+            ("kalypso.sandbox".to_string(), id.to_string()),
+            (USER_LABEL.to_string(), AGENT_UID.to_string()),
+        ]);
         // Anonymous volume: removed together with the container.
         let mut mounts = vec![Mount { target: Some("/work".into()), typ: Some(MountTypeEnum::VOLUME), ..Default::default() }];
         // The model gateway's socket: the only way out to a model, whatever the network mode.
@@ -494,13 +531,15 @@ impl SandboxProvider for OciProvider {
             init: Some(true),
             readonly_rootfs: Some(true),
             cap_drop: Some(vec!["ALL".into()]),
+            cap_add: Some(START_CAPS.iter().map(|c| c.to_string()).collect()),
             security_opt: Some(vec!["no-new-privileges".into()]),
             network_mode: Some(network_mode.clone()),
             nano_cpus: limits.then_some((spec.cpu * 1e9) as i64),
             memory: limits.then(|| spec.mem_mb * 1024 * 1024),
+            pids_limit: limits.then_some(1024),
             tmpfs: Some(HashMap::from([
-                ("/tmp".to_string(), "rw,size=256m".to_string()),
-                ("/run/kalypso/secrets".to_string(), "rw,size=1m,mode=0700".to_string()),
+                ("/tmp".to_string(), "rw,nosuid,nodev,size=256m".to_string()),
+                ("/run/kalypso/secrets".to_string(), "rw,nosuid,nodev,noexec,size=1m,mode=0700".to_string()),
             ])),
             mounts: Some(mounts.clone()),
             ..Default::default()
@@ -549,7 +588,23 @@ impl SandboxProvider for OciProvider {
                 self.ensure_egress(ns).await?;
             }
         }
-        self.docker.start_container(&container_name(ns, id), None::<StartContainerOptions<String>>).await.map_err(rt_err)
+        self.docker.start_container(&container_name(ns, id), None::<StartContainerOptions<String>>).await.map_err(rt_err)?;
+        // Hand the work folder to the agent's user (a new volume belongs to root).
+        if self.user_of(&container_name(ns, id)).await == AGENT_USER {
+            // And the secrets folder: an engine-made tmpfs, whose owner Podman can't set. Root only
+            // changes owners (it has CHOWN, not FOWNER); the new owner then sets the modes.
+            let name = container_name(ns, id);
+            let dir = super::SECRETS_DIR;
+            for (script, user) in
+                [(format!("chown {AGENT_USER} /work {dir}"), LEGACY_USER), (format!("chmod 0750 /work && chmod 0700 {dir}"), AGENT_USER)]
+            {
+                let (code, out) = self.run_as_user(&name, &["sh", "-c", &script], user).await?;
+                if code != 0 {
+                    return Err(KalypsoError::Runtime(format!("could not prepare /work for the agent's user: {}", out.trim())));
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn resume(&self, ns: &str, id: &str) -> Result<()> {
@@ -565,6 +620,7 @@ impl SandboxProvider for OciProvider {
     }
 
     async fn remove(&self, ns: &str, id: &str) -> Result<()> {
+        self.users.lock().unwrap().remove(&container_name(ns, id));
         let opts = Some(RemoveContainerOptions { force: true, v: true, ..Default::default() });
         match self.docker.remove_container(&container_name(ns, id), opts).await {
             Ok(()) | Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }) => {}
@@ -605,13 +661,14 @@ impl SandboxProvider for OciProvider {
 
     async fn exec_with_stdin(&self, ns: &str, id: &str, cmd: &[&str], input: &[u8]) -> Result<i64> {
         use tokio::io::AsyncWriteExt;
+        let user = self.user_of(&container_name(ns, id)).await;
         let created = self
             .docker
             .create_exec(
                 &container_name(ns, id),
                 CreateExecOptions {
                     cmd: Some(cmd.to_vec()),
-                    user: Some(EXEC_USER),
+                    user: Some(user),
                     attach_stdin: Some(true),
                     attach_stdout: Some(true),
                     attach_stderr: Some(true),
@@ -635,13 +692,14 @@ impl SandboxProvider for OciProvider {
     }
 
     async fn open_stream(&self, ns: &str, id: &str, cmd: &[&str]) -> Result<ExecStream> {
+        let user = self.user_of(&container_name(ns, id)).await;
         let created = self
             .docker
             .create_exec(
                 &container_name(ns, id),
                 CreateExecOptions {
                     cmd: Some(cmd.to_vec()),
-                    user: Some(EXEC_USER),
+                    user: Some(user),
                     attach_stdin: Some(true),
                     attach_stdout: Some(true),
                     attach_stderr: Some(true),
@@ -668,13 +726,14 @@ impl SandboxProvider for OciProvider {
     }
 
     async fn open_tty(&self, ns: &str, id: &str, cmd: &[&str], cwd: &str, rows: u16, cols: u16) -> Result<(ExecStream, String)> {
+        let user = self.user_of(&container_name(ns, id)).await;
         let created = self
             .docker
             .create_exec(
                 &container_name(ns, id),
                 CreateExecOptions {
                     cmd: Some(cmd.to_vec()),
-                    user: Some(EXEC_USER),
+                    user: Some(user),
                     working_dir: Some(cwd),
                     env: Some(vec!["TERM=xterm-256color", "COLORTERM=truecolor", "LANG=C.UTF-8"]),
                     tty: Some(true),
@@ -709,7 +768,16 @@ impl SandboxProvider for OciProvider {
     }
 
     async fn open_process(&self, ns: &str, id: &str, cmd: &[&str], cwd: &str, env: &[String]) -> Result<(ExecStream, String)> {
-        self.attach(ns, id, cmd, cwd, env, EXEC_USER, true).await
+        let user = self.user_of(&container_name(ns, id)).await;
+        self.attach(ns, id, cmd, cwd, env, user, true).await
+    }
+
+    async fn agent_group(&self, ns: &str, id: &str) -> u32 {
+        if self.user_of(&container_name(ns, id)).await == AGENT_USER {
+            AGENT_UID
+        } else {
+            0
+        }
     }
 
     async fn run_as(&self, ns: &str, id: &str, cmd: &[&str], cwd: &str, env: &[String], user: &str) -> Result<(ExecStream, String)> {

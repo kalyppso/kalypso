@@ -374,12 +374,12 @@ async fn serve(
     );
     let _ = gw.policy_log.send(ns.to_string());
 
-    // 3. Run, as that uid (group root, so it can use the agent's files), with the secret in its environment only.
-    let user = format!("{uid}:0");
+    // 3. Run, as that uid (in the agent's group, so it can use the agent's files), with the secret in its environment only.
+    let user = format!("{uid}:{}", provider.agent_group(ns, sandbox_id).await);
     let cwd = req.cwd.clone().unwrap_or_else(|| "/work".into());
     let argv: Vec<&str> = req.command.iter().map(String::as_str).collect();
     let env = vec![format!("{}={}", req.name, value.as_str()), format!("HOME=/tmp/.kx-{uid}")];
-    // Let the grant's user work in the folder: group-writable, as the agent's own user (root, no capabilities).
+    // Let the grant's user work in the folder: group-writable, as the agent's own user.
     let _ = crate::sandbox::exec(&rt, ns, sandbox_id, &["chmod", "-R", "g+rwX", &cwd], false).await;
     send(serde_json::json!({ "t": "status", "text": format!("Approved: running with {} for up to {}s.", req.name, ttl) })).await;
     // Revoked while it was being set up: don't start it at all.

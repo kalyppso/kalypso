@@ -1012,6 +1012,17 @@ pub(crate) mod tests {
         let hc = info.host_config.unwrap();
         assert_eq!(hc.readonly_rootfs, Some(true));
         assert_eq!(hc.security_opt.unwrap_or_default(), vec!["no-new-privileges".to_string()]);
+        // Processes run as the agent's user, can use /work, and have no capabilities at all (#209).
+        let (code, out) =
+            exec(&rt, &ns, &sb.id, &["sh", "-c", "id -u; touch /work/ok && echo wrote; grep CapEff /proc/self/status"], false)
+                .await
+                .unwrap();
+        assert_eq!(code, 0, "{out}");
+        assert!(out.lines().next() == Some("10001"), "runs as {out}");
+        assert!(out.contains("wrote"), "{out}");
+        assert!(out.contains("CapEff:\t0000000000000000"), "{out}");
+        let (code, _) = exec(&rt, &ns, &sb.id, &["sh", "-c", "touch /etc/x || chown 0 /work"], false).await.unwrap();
+        assert_ne!(code, 0, "the agent's user changed the system or took /work back");
         // Docker reports the network in NetworkMode, Podman in NetworkSettings; check attachment.
         let nets = info.network_settings.and_then(|n| n.networks).unwrap_or_default();
         assert!(nets.contains_key(&network_name(&ns)), "attached to {:?}", nets.keys());
