@@ -14,6 +14,8 @@ export function ChatApprovals({ ns }: { ns: string }) {
   const toast = useToast();
   const [queue, setQueue] = useState<ApprovalRequest[]>([]);
   const [remember, setRemember] = useState<Record<string, boolean>>({});
+  // Requests being answered: their buttons are off until the core replies.
+  const [answering, setAnswering] = useState<string[]>([]);
 
   useEffect(() => {
     if (!isLive()) return;
@@ -26,11 +28,14 @@ export function ChatApprovals({ ns }: { ns: string }) {
   }, [ns]);
 
   if (!queue.length) return null;
-  const answer = (r: ApprovalRequest, approve: boolean) =>
+  const answer = (r: ApprovalRequest, approve: boolean) => {
+    if (answering.includes(r.id)) return;
+    setAnswering((a) => [...a, r.id]);
     api.policyDecide(r.ns, r.id, approve, approve && !!remember[r.id])
       .then(() => toast(approve ? `Approved for ${r.source}` : `Denied. ${r.source} will be told, and kalypso can adapt the plan.`, approve ? "ok" : "warn"))
       .catch((e) => toast(errorMessage(e), "err"))
-      .finally(() => setQueue((q) => q.filter((x) => x.id !== r.id)));
+      .finally(() => { setQueue((q) => q.filter((x) => x.id !== r.id)); setAnswering((a) => a.filter((id) => id !== r.id)); });
+  };
 
   return (
     <div className="chat-approvals" aria-live="polite">
@@ -53,8 +58,8 @@ export function ChatApprovals({ ns }: { ns: string }) {
               Don't ask again for this run
             </label>
             <span className="spacer" />
-            <button className="btn ghost sm" onClick={() => answer(r, false)}>Deny</button>
-            <button className="btn primary sm" onClick={() => answer(r, true)}>Approve</button>
+            <button className="btn ghost sm" onClick={() => answer(r, false)} disabled={answering.includes(r.id)}>Deny</button>
+            <button className="btn primary sm" onClick={() => answer(r, true)} disabled={answering.includes(r.id)}>Approve</button>
           </div>
         </div>
       ))}

@@ -12,6 +12,8 @@ export function ApprovalPrompt() {
   const toast = useToast();
   const [queue, setQueue] = useState<ApprovalRequest[]>([]);
   const [remember, setRemember] = useState(false);
+  // The request being answered: its buttons are off until the core replies, so a second press can't answer twice.
+  const [answering, setAnswering] = useState<string | null>(null);
 
   useEffect(() => {
     if (!isLive() || !state.session) return;
@@ -30,11 +32,13 @@ export function ApprovalPrompt() {
   if (!req || state.view === "chat" || (state.view === "inbox" && !secretAsked(req))) return null;
 
   const answer = (approve: boolean) => {
+    if (answering) return;
+    setAnswering(req.id);
     api.policyDecide(req.ns, req.id, approve, approve && remember)
       .then(() => toast(approve ? `Approved for ${req.source}` : `Denied ${req.source}`, approve ? "ok" : "warn"))
       // Already answered elsewhere or timed out: drop it either way.
       .catch((e) => toast(errorMessage(e), "err"))
-      .finally(() => { setQueue((q) => q.filter((x) => x.id !== req.id)); setRemember(false); });
+      .finally(() => { setQueue((q) => q.filter((x) => x.id !== req.id)); setRemember(false); setAnswering(null); });
   };
 
   if (secretAsked(req)) {
@@ -46,8 +50,11 @@ export function ApprovalPrompt() {
     );
   }
 
+  // Keyed by request, so the next one in the queue gets new buttons: focus left on Approve by a click
+  // doesn't carry over. Nothing here takes focus by itself either, or a key meant for a form or a
+  // terminal would approve a request the moment it arrived.
   return createPortal(
-    <div className="approval" role="alertdialog" aria-labelledby="approval-title">
+    <div key={req.id} className="approval" role="alertdialog" aria-labelledby="approval-title">
       <div className="row" style={{ gap: 8 }}>
         <span className="action-icon" style={{ width: 28, height: 28 }}><Hand size={14} /></span>
         <div style={{ minWidth: 0 }}>
@@ -64,8 +71,8 @@ export function ApprovalPrompt() {
         Don't ask again for this run
       </label>
       <div className="row" style={{ justifyContent: "flex-end" }}>
-        <button className="btn ghost" onClick={() => answer(false)}>Deny</button>
-        <button className="btn primary" onClick={() => answer(true)} autoFocus>Approve</button>
+        <button className="btn ghost" onClick={() => answer(false)} disabled={answering === req.id}>Deny</button>
+        <button className="btn primary" onClick={() => answer(true)} disabled={answering === req.id}>Approve</button>
       </div>
     </div>,
     document.body,

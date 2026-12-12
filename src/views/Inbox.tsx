@@ -60,8 +60,16 @@ export function Inbox() {
     return () => { gone = true; offs.forEach((o) => void o.then((f) => f())); };
   }, [state.ns]);
 
-  const answer = (r: ApprovalRequest, approve: boolean) =>
-    api.policyDecide(r.ns, r.id, approve, false).then(() => toast(approve ? `Approved for ${r.source}` : `Denied ${r.source}`, approve ? "ok" : "warn")).catch(fail);
+  // Requests being answered: their buttons are off until the core replies, so a second press can't answer twice.
+  const [answering, setAnswering] = useState<string[]>([]);
+  const answer = (r: ApprovalRequest, approve: boolean) => {
+    if (answering.includes(r.id)) return;
+    setAnswering((a) => [...a, r.id]);
+    api.policyDecide(r.ns, r.id, approve, false)
+      .then(() => toast(approve ? `Approved for ${r.source}` : `Denied ${r.source}`, approve ? "ok" : "warn"))
+      .catch(fail)
+      .finally(() => setAnswering((a) => a.filter((id) => id !== r.id)));
+  };
   const open = (n: Notification) => {
     if (!n.read && !n.approval) api.inboxMark(state.ns, n.id, true).catch(fail);
     dispatch({ type: "view", view: KINDS.find((k) => k.id === n.kind)?.view ?? "overview" });
@@ -110,7 +118,7 @@ export function Inbox() {
                 </button>
                 <div className="row" style={{ gap: 6 }}>
                   {/* A request for a secret needs its value, which the prompt on screen asks for. */}
-                  {ask && !secretAsked(ask) && <><button className="btn sm" onClick={() => answer(ask, false)}>Deny</button><button className="btn sm primary" onClick={() => answer(ask, true)}>Approve</button></>}
+                  {ask && !secretAsked(ask) && <><button className="btn sm" onClick={() => answer(ask, false)} disabled={answering.includes(ask.id)}>Deny</button><button className="btn sm primary" onClick={() => answer(ask, true)} disabled={answering.includes(ask.id)}>Approve</button></>}
                   {n.agent_id && <button className="btn ghost sm icon" title="Mute this agent for an hour" aria-label="Mute this agent for an hour" onClick={() => mute(n)}><BellOff size={13} /></button>}
                   {!n.approval && <button className="btn ghost sm" onClick={() => api.inboxMark(state.ns, n.id, !n.read).catch(fail)}>{n.read ? "Mark unread" : "Mark read"}</button>}
                 </div>

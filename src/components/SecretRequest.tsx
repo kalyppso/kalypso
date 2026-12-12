@@ -60,7 +60,7 @@ export function SecretRequestForm({ r, onDone }: { r: ApprovalRequest; onDone: (
       </div>
       {r.reason && <div className="dim small">{r.reason}</div>}
       <input className="input mono" type="password" autoComplete="off" spellCheck={false} value={value} onChange={(e) => setValue(e.target.value)}
-        placeholder={`Value of ${asked.name}`} aria-label={`Value of ${asked.name}`} autoFocus disabled={busy} />
+        placeholder={`Value of ${asked.name}`} aria-label={`Value of ${asked.name}`} disabled={busy} />
       <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
         <button type="button" className="btn ghost sm" onClick={decline} disabled={busy}>Decline</button>
         <button type="submit" className="btn primary sm" disabled={!value || busy}>Add to vault</button>
