@@ -14,7 +14,7 @@ import http from "node:http";
 import net from "node:net";
 import path from "node:path";
 import readline from "node:readline";
-import { openSession, projectInstructions, transcript } from "./session.mjs";
+import { openSession, projectInstructions, transcript, unreachable } from "./session.mjs";
 
 const SOCK = process.env.KALYPSO_GATEWAY_SOCK || "/run/kalypso/gateway/gateway.sock";
 const KEY_FILE = process.env.KALYPSO_GATEWAY_KEY_FILE || "/run/kalypso/secrets/KALYPSO_GATEWAY_KEY";
@@ -66,6 +66,8 @@ const viaSocket = fs.existsSync(SOCK);
 if (!viaSocket && !RELAY) fail("This sandbox has no way to reach the KALYPSO gateway (no socket, no KALYPSO_GATEWAY_URL).");
 /** Where gateway requests go: the socket, or the relay's host and port. */
 const target = viaSocket ? { socketPath: SOCK } : (() => { const u = new URL(RELAY); return { host: u.hostname, port: Number(u.port || 80) }; })();
+const offline = await unreachable(target);
+if (offline) fail(offline);
 
 // The SDK speaks TCP; over a socket, pipe a loopback port to it. The relay is TCP already.
 let shim = null;

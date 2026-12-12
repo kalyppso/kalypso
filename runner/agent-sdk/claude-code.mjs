@@ -17,6 +17,7 @@ import http from "node:http";
 import path from "node:path";
 import readline from "node:readline";
 import { installSkills, instructions, mcpServers, openGateway, policyHook } from "./claude-common.mjs";
+import { unreachable } from "./session.mjs";
 
 const SOCK = process.env.KALYPSO_GATEWAY_SOCK || "/run/kalypso/gateway/gateway.sock";
 const KEY_FILE = process.env.KALYPSO_GATEWAY_KEY_FILE || "/run/kalypso/secrets/KALYPSO_GATEWAY_KEY";
@@ -38,6 +39,8 @@ try {
 } catch (e) {
   fail(e.message);
 }
+const offline = await unreachable(gw.target);
+if (offline) fail(offline);
 
 // The hook runs as its own process for each tool call; it reaches this one on a loopback port,
 // with a token so nothing else can post to it.

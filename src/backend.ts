@@ -279,7 +279,7 @@ export const toPolicy = (p: PolicyRecord): Policy => ({
 /** Engine-reported sandbox changes (src-tauri/src/events.rs). Returns an unsubscribe function. */
 export const onSandboxStatus = (fn: (e: SandboxStatusEvent) => void) => listen<SandboxStatusEvent>("sandbox://status", (e) => fn(e.payload));
 
-/** A container engine connected after KALYPSO started (its kind: "podman", "docker"). */
+/** The container engine connected, went away or is being started ("podman", "docker", "none", "starting"). */
 export const onEngine = (fn: (kind: string) => void) => listen<string>("core://engine", (e) => fn(e.payload));
 
 /** Every model request metered by the gateway (src-tauri/src/events.rs). */

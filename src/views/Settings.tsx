@@ -160,6 +160,9 @@ function Preferences() {
             {APPROVAL_TIMEOUTS.map((m) => <option key={m} value={m}>{m === 1 ? "1 minute" : m === 60 ? "1 hour" : `${m} minutes`}</option>)}
           </select>
         </Setting>
+        <Setting title="Start Podman" desc="On Windows and macOS, start Podman's machine when KALYPSO opens and no container engine is running.">
+          <Toggle on={p.startPodman} onChange={(v) => set({ startPodman: v })} label="Start Podman" />
+        </Setting>
         {live && <JudgeSetting />}
         <Setting title="Show code by default" desc="When off, configs, manifests and policy specs stay hidden until you open them.">
           <Toggle on={state.showCode} onChange={(v) => dispatch({ type: "showCode", value: v })} label="Show code by default" />
