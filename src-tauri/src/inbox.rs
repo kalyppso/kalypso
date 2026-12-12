@@ -141,10 +141,8 @@ impl Inbox {
         let (mut title, mut body) = (new.title, new.body);
         match self.vault.values_for_scan(&self.db, ns) {
             Ok(secrets) => {
-                for s in secrets.iter().map(|s| s.trim()).filter(|s| s.len() >= 6) {
-                    title = title.replace(s, "••••••");
-                    body = body.replace(s, "••••••");
-                }
+                title = crate::policy::hide_secrets(&title, &secrets);
+                body = crate::policy::hide_secrets(&body, &secrets);
             }
             // Can't tell whether it holds one, so leave the text out.
             Err(_) => (title, body) = ("KALYPSO needs you".into(), "Open KALYPSO to see why.".into()),

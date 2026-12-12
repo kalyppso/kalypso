@@ -551,6 +551,24 @@ async fn ask_judge(
     }
 }
 
+/// `text` with every secret value in it hidden: as it is, on one line, or as it looks inside JSON.
+/// Longest first, so a value that contains another goes whole. Do this before shortening a text:
+/// half a secret can't be recognised.
+pub fn hide_secrets(text: &str, secrets: &[String]) -> String {
+    let mut forms: Vec<String> = secrets
+        .iter()
+        .map(|s| s.trim())
+        .flat_map(|s| {
+            let json = serde_json::to_string(s).unwrap_or_default();
+            [s.to_string(), s.replace('\n', " "), json.trim_matches('"').to_string()]
+        })
+        .filter(|s| s.len() >= 6)
+        .collect();
+    forms.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    forms.dedup();
+    forms.iter().fold(text.to_string(), |t, s| t.replace(s.as_str(), "••••••"))
+}
+
 /// One line describing the call for logs and approval prompts, with secret values hidden.
 pub fn describe(call: &ToolCall, secrets: &[String]) -> String {
     if call.kind == "secret" {
@@ -561,6 +579,7 @@ pub fn describe(call: &ToolCall, secrets: &[String]) -> String {
             call.command.as_deref().unwrap_or_default().replace('\n', " "),
             call.content.as_deref().unwrap_or("no reason given").replace('\n', " ")
         );
+        line = hide_secrets(&line, secrets);
         if line.chars().count() > 300 {
             line = line.chars().take(299).collect::<String>() + "…";
         }
@@ -568,10 +587,7 @@ pub fn describe(call: &ToolCall, secrets: &[String]) -> String {
     }
     let what =
         call.command.clone().or_else(|| call.url.clone()).or_else(|| call.path.clone()).or_else(|| call.tool.clone()).unwrap_or_default();
-    let mut line = format!("{}: {}", call.kind, what.replace('\n', " "));
-    for s in secrets.iter().filter(|s| s.len() >= 6) {
-        line = line.replace(s.as_str(), "••••••");
-    }
+    let mut line = format!("{}: {}", call.kind, hide_secrets(&what, secrets).replace('\n', " "));
     if line.chars().count() > 240 {
         line = line.chars().take(239).collect::<String>() + "…";
     }
@@ -1184,6 +1200,20 @@ mod tests {
         // Timed out: announced too.
         assert_eq!(approvals.ask(req("two"), Duration::from_millis(20)).await, Answer::TimedOut);
         assert_eq!(settled.recv().await.unwrap(), "two");
+    }
+
+    #[test]
+    fn descriptions_hide_secrets_before_they_are_shortened() {
+        let key = "-----BEGIN KEY-----\nabcdefghij\n-----END KEY-----\n".to_string();
+        let secrets = vec!["token-123".to_string(), "token-123-longer".to_string(), key.clone()];
+        let bash = |c: String| describe(&ToolCall { kind: "bash".into(), command: Some(c), ..Default::default() }, &secrets);
+        assert_eq!(bash("curl -H token-123-longer".into()), "bash: curl -H ••••••");
+        assert!(!bash(format!("echo '{key}'")).contains("abcdefghij"), "over several lines");
+        // Cut at 240 characters, in the middle of the value.
+        assert!(!bash(format!("{} token-123-longer", "x".repeat(225))).contains("tok"));
+        let ask = ToolCall { kind: "secret".into(), tool: Some("K".into()), command: Some("run token-123".into()), ..Default::default() };
+        assert!(!describe(&ask, &secrets).contains("token-123"));
+        assert!(!hide_secrets(&serde_json::json!({ "k": key }).to_string(), &secrets).contains("abcdefghij"));
     }
 
     #[tokio::test]

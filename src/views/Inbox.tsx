@@ -98,7 +98,13 @@ export function Inbox() {
               <div key={n.id} className={`inbox-row${n.read ? "" : " unread"}`}>
                 <button className="inbox-text" onClick={() => open(n)} aria-label={`${n.read ? "" : "Unread: "}${n.title}`}>
                   <span className="inbox-title">{n.title}</span>
-                  {n.body && <span className="dim small inbox-body">{n.body}</span>}
+                  {/* What you approve is shown whole, from the request itself. */}
+                  {ask ? (
+                    <>
+                      <code className="approval-action">{ask.action}</code>
+                      <span className="dim small">{ask.policy}: {ask.reason}. {ask.rule}</span>
+                    </>
+                  ) : n.body && <span className="dim small inbox-body">{n.body}</span>}
                   <span className="faint small">{formatDateTime(fromDb(n.ts), state.prefs)}</span>
                 </button>
                 <div className="row" style={{ gap: 6 }}>

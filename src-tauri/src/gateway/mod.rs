@@ -937,14 +937,11 @@ pub(crate) async fn decide(
         Ok(p) => p,
         Err(e) => return Err(internal(&e)),
     };
-    let secrets = if policies.iter().any(|p| p.spec == policy::Spec::Secrets) {
-        match gw.vault.values_for_scan(&gw.db, &ns) {
-            Ok(s) => s,
-            // Can't check for leaks: fail closed.
-            Err(e) => return Err(internal(&e)),
-        }
-    } else {
-        Vec::new()
+    // For the leak check, and to keep values out of logs, prompts and notifications. Without them
+    // neither can be done: fail closed.
+    let secrets = match gw.vault.values_for_scan(&gw.db, &ns) {
+        Ok(s) => s,
+        Err(e) => return Err(internal(&e)),
     };
     let action = policy::describe(call, &secrets);
     let log = |p: &policy::Policy, outcome: &str| {
