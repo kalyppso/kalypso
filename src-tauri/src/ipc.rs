@@ -52,7 +52,7 @@ pub struct CoreInfo {
 
 #[tauri::command]
 pub fn core_info(s: State<'_, AppState>) -> CoreInfo {
-    CoreInfo { version: env!("CARGO_PKG_VERSION"), runtime: s.rt.kind(), key_source: s.vault.source }
+    CoreInfo { version: env!("CARGO_PKG_VERSION"), runtime: s.rt.state(), key_source: s.vault.source }
 }
 
 // ---------- First-run setup (#94) ----------
@@ -457,6 +457,18 @@ pub fn secret_grant_revoke(s: State<'_, AppState>, ns: String, id: String) -> Re
 }
 
 /// Calls waiting for the user's decision.
+#[tauri::command]
+pub fn policy_judge(s: State<'_, AppState>, ns: String) -> Result<crate::policy::JudgeStatus> {
+    ensure_ns(&s, &ns)?;
+    crate::policy::judge_status(&s.db, &s.vault, &ns)
+}
+
+#[tauri::command]
+pub fn policy_judge_set(s: State<'_, AppState>, ns: String, model: String) -> Result<crate::policy::JudgeStatus> {
+    ensure_ns(&s, &ns)?;
+    crate::policy::set_judge(&s.db, &s.vault, &ns, &model)
+}
+
 #[tauri::command]
 pub fn policy_pending(s: State<'_, AppState>, ns: String) -> Result<Vec<ApprovalRequest>> {
     ensure_ns(&s, &ns)?;
@@ -988,6 +1000,13 @@ pub async fn agent_attach(s: State<'_, AppState>, ns: String, id: String, name: 
 }
 
 // MCP servers (#25): tools for agents.
+
+/// Which MCP servers answer, as the running agents that have them see it (#25).
+#[tauri::command]
+pub fn mcp_health(s: State<'_, AppState>, ns: String) -> Result<Vec<crate::agent::supervisor::McpHealth>> {
+    ensure_ns(&s, &ns)?;
+    s.agents.mcp_health(&ns)
+}
 
 #[tauri::command]
 pub fn mcp_list(s: State<'_, AppState>, ns: String) -> Result<Vec<crate::mcp::McpServer>> {

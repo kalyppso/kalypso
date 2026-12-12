@@ -124,6 +124,8 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
         ipc::policy_events,
         ipc::secret_grants,
         ipc::secret_grant_revoke,
+        ipc::policy_judge,
+        ipc::policy_judge_set,
         ipc::policy_pending,
         ipc::policy_decide,
         ipc::sandbox_providers,
@@ -177,6 +179,7 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
         ipc::agent_session,
         ipc::agent_continue_from,
         ipc::mcp_list,
+        ipc::mcp_health,
         ipc::mcp_assign,
         ipc::skill_list,
         ipc::skill_save,
@@ -255,14 +258,6 @@ pub fn run() {
         // Namespaces made before policies existed get the defaults once.
         for n in ns::list(&db)? {
             policy::seed_defaults(&db, &n.id)?;
-        }
-        // Networks can vanish (engine reset, manual cleanup); make sure every namespace has one.
-        if rt.available() {
-            for n in ns::list(&db)? {
-                if let Err(e) = tauri::async_runtime::block_on(rt.ensure_network(&n.id)) {
-                    tracing::warn!(ns = %n.id, error = %e, "could not ensure namespace network");
-                }
-            }
         }
         let gw = gateway::Gateway::new(db.clone(), vault.clone(), gateway::pricing::Pricing::load(&dir)?);
         tauri::async_runtime::block_on(async {
@@ -388,9 +383,8 @@ pub fn run() {
             github,
             gitlab: gitlab::GitLab::default(),
         });
-        events::spawn_sandbox_watcher(app.handle().clone());
-        // No engine yet (Podman or Docker not running, or started after KALYPSO): keep looking,
-        // and connect as soon as one answers, without a restart.
+        // Prepares every namespace's network, follows sandbox events, and connects to an engine
+        // started (or restarted) after KALYPSO, without a restart.
         events::spawn_engine_watcher(app.handle().clone());
         events::spawn_metrics(app.handle().clone());
         events::spawn_links(app.handle().clone());

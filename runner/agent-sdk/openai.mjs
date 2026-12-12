@@ -17,7 +17,9 @@ import http from "node:http";
 import path from "node:path";
 import readline from "node:readline";
 import { spawn, spawnSync } from "node:child_process";
-import { fromOpenAI, openSession, projectInstructions, toOpenAI } from "./session.mjs";
+import { fromOpenAI, openSession, projectInstructions, toOpenAI, unreachable } from "./session.mjs";
+import { mcpServers } from "./claude-common.mjs";
+import { connectMcp, watchMcp } from "./mcp.mjs";
 import { assembleResponse, fromResponse, toResponses, usesResponses } from "./responses.mjs";
 import { SUMMARY_PROMPT, afterSummary, clearToolResults, estimate, kTokens, resultLimit, tailStart, thresholds, windowFor } from "./context.mjs";
 
@@ -111,6 +113,8 @@ const RELAY = process.env.KALYPSO_GATEWAY_URL;
 const viaSocket = fs.existsSync(SOCK);
 if (!viaSocket && !RELAY) fail("This sandbox has no way to reach the KALYPSO gateway (no socket, no KALYPSO_GATEWAY_URL).");
 const target = viaSocket ? { socketPath: SOCK } : (() => { const u = new URL(RELAY); return { host: u.hostname, port: Number(u.port || 80) }; })();
+const offline = await unreachable(target);
+if (offline) fail(offline);
 
 /** POST JSON to the gateway; resolves to { status, body } (body parsed when it's JSON). */
 function post(urlPath, payload, timeoutMs = 600_000) {
@@ -310,6 +314,9 @@ const TOOLS = [
     },
   },
 ];
+// MCP servers KALYPSO gives this agent (Toolkit, #25).
+const mcp = await connectMcp(mcpServers(process.env.KALYPSO_MCP, path.dirname(KEY_FILE), (text) => emit({ t: "status", text }), process.env));
+TOOLS.push(...mcp.tools);
 const byName = Object.fromEntries(TOOLS.map((t) => [t.name, t]));
 const toolSpecs = TOOLS.map((t) => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.parameters } }));
 
@@ -339,6 +346,7 @@ const system = [
   "Never answer with a bare refusal. If you can't or shouldn't do something, say why in one sentence and what you can do instead, then keep helping: one thing you decline doesn't change how you answer anything else.",
   repo && `You work in the GitHub repository ${repo}, cloned at ${WORK}, on your own branch ${branch}. Commit your work there. To share it, push your branch (git push -u origin ${branch}) and open a pull request with: gh-api POST /repos/${repo}/pulls '{"title":"…","head":"${branch}","base":"<default branch>","body":"…"}'. Never push to main or master, and never force-push.`,
   "Work step by step, check your results (run the tests), and finish with a short summary of what you did.",
+  mcp.tools.length && "Tools named mcp__<server>__<tool> come from MCP servers the user gave you.",
   skills.length && `Skills you have. When a task matches one, read its file with read_file first and follow it:\n${skills.map((k) => `- ${k.name}: ${k.description} (${k.file})`).join("\n")}`,
   role && `Your role: ${role}`,
   projectInstructions(WORK, true),
@@ -589,6 +597,7 @@ async function work(task) {
   emit({ t: "result", ok: finished, text: finished ? `Done · ${turns} turn${turns === 1 ? "" : "s"}${used}` : `Stopped at its limit of ${MAX_TURNS} turns${used}` });
 }
 
+if (process.env.KALYPSO_MCP) watchMcp(mcp.check, emit);
 emit({ t: "ready", text: `${PROVIDER}/${MODEL} · ${TOOLS.length} tools` });
 
 // The task first, then whatever arrives on stdin, one at a time, until stdin closes.
@@ -614,5 +623,6 @@ rl.on("line", (line) => {
 rl.on("close", async () => {
   while (busy || queue.length) await new Promise((r) => setTimeout(r, 200));
   await store.flush();
+  await mcp.close();
   process.exit(0);
 });

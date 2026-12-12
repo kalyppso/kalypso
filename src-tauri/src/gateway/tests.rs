@@ -30,13 +30,28 @@ async fn fake(State(seen): State<Upstream>, req: Request) -> Response {
     let prompt = body.pointer("/messages/0/content").and_then(|c| c.as_str()).unwrap_or_default();
     let is_judge = body["system"].as_str().is_some_and(|s| s.starts_with("You are a security policy judge"));
     let judge_verdict = is_judge.then(|| if prompt.contains("DROP") { "DENY: dropping tables" } else { "ALLOW" });
+    // The same judge, asked the OpenAI way: its instructions are the first message.
+    let openai_judge = prompt.starts_with("You are a security policy judge").then(|| {
+        let data = body.pointer("/messages/1/content").and_then(|c| c.as_str()).unwrap_or_default();
+        if data.contains("DROP") {
+            "DENY: dropping tables"
+        } else {
+            "ALLOW"
+        }
+    });
     *seen.lock().unwrap() = Seen {
         path: path.clone(),
         headers: parts.headers.iter().map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string())).collect(),
         body,
     };
     if let Some(text) = judge_verdict {
-        return axum::Json(serde_json::json!({"content": [{"type": "text", "text": text}]})).into_response();
+        return axum::Json(serde_json::json!({
+            "model": "claude-haiku-5-5", "content": [{"type": "text", "text": text}], "usage": {"input_tokens": 400, "output_tokens": 5},
+        }))
+        .into_response();
+    }
+    if let Some(text) = openai_judge {
+        return axum::Json(serde_json::json!({"choices": [{"message": {"content": text}}]})).into_response();
     }
     if path.ends_with("/fail") {
         return (StatusCode::TOO_MANY_REQUESTS, axum::Json(serde_json::json!({"type": "error"}))).into_response();
@@ -397,9 +412,76 @@ async fn text_policies_are_judged_and_fail_closed() {
 
     // Judge unreachable: the call is blocked, not waved through.
     e.vault.set(&e.db, "work", "ANTHROPIC_BASE_URL", "http://127.0.0.1:1", "gateway").unwrap();
-    let d = check(&e.gw, &token, serde_json::json!({"kind": "bash", "command": "ls"})).await;
+    let d = check(&e.gw, &token, serde_json::json!({"kind": "bash", "command": "pwd"})).await;
     assert_eq!(d.decision, "deny");
     assert!(d.reason.unwrap().contains("policy judge unavailable"));
+}
+
+/// #91: the judge's calls are metered as its own, repeated calls are free, and a reached budget
+/// stops it like any other model call, which blocks what it would have judged.
+#[tokio::test]
+async fn the_judge_is_metered_remembered_and_budgeted() {
+    let mut e = env().await;
+    let rule = crate::policy::NewPolicy {
+        name: "No dropping tables".into(),
+        rule: "Never drop database tables.".into(),
+        category: "custom".into(),
+        enforcement: "block".into(),
+        applies_to: None,
+        spec: crate::policy::Spec::Text,
+        everywhere: None,
+    };
+    crate::policy::create(&e.db, "work", rule).unwrap();
+    let token = mint(&e.db, "work", None, "agent").unwrap().token;
+    let ls = serde_json::json!({"kind": "bash", "command": "ls"});
+
+    assert_eq!(check(&e.gw, &token, ls.clone()).await.decision, "allow");
+    let ev = e.events.recv().await.unwrap();
+    assert_eq!((ev.source.as_str(), ev.model.as_str(), ev.input_tokens), (JUDGE_SOURCE, "claude-haiku-5-5", 400));
+    assert!(ev.cost_micros.unwrap() > 0);
+    assert_eq!(check(&e.gw, &token, ls.clone()).await.decision, "allow");
+    assert!(e.events.try_recv().is_err(), "the same call isn't judged twice");
+    // Another key is another run.
+    let other = mint(&e.db, "work", None, "other").unwrap().token;
+    assert_eq!(check(&e.gw, &other, ls).await.decision, "allow");
+    assert_eq!(e.events.recv().await.unwrap().source, JUDGE_SOURCE);
+    assert_eq!(summary(&e.db, Some("work"), 1).unwrap().by_source[0].name, JUDGE_SOURCE);
+
+    crate::budget::set(&e.db, "work", 1, 0.8).unwrap();
+    let d = check(&e.gw, &token, serde_json::json!({"kind": "bash", "command": "pwd"})).await;
+    assert_eq!(d.decision, "deny");
+    assert!(d.reason.unwrap().contains("Budget reached"));
+    assert!(e.events.try_recv().is_err(), "nothing was sent");
+}
+
+/// #91: a local model judges without an Anthropic or OpenAI key.
+#[tokio::test]
+async fn a_local_model_can_be_the_judge() {
+    let e = env().await;
+    let key = e.vault.list(&e.db, "work").unwrap().into_iter().find(|s| s.key == "ANTHROPIC_API_KEY").unwrap();
+    e.vault.delete(&e.db, "work", &key.id).unwrap();
+    let rule = crate::policy::NewPolicy {
+        name: "No dropping tables".into(),
+        rule: "Never drop database tables.".into(),
+        category: "custom".into(),
+        enforcement: "block".into(),
+        applies_to: None,
+        spec: crate::policy::Spec::Text,
+        everywhere: None,
+    };
+    crate::policy::create(&e.db, "work", rule).unwrap();
+    let token = mint(&e.db, "work", None, "agent").unwrap().token;
+    let call = |c: &str| serde_json::json!({"kind": "bash", "command": c});
+    let d = check(&e.gw, &token, call("ls")).await;
+    assert!(d.reason.unwrap().contains("no ANTHROPIC_API_KEY"), "no judge yet");
+
+    crate::policy::set_judge(&e.db, &e.vault, "work", "ollama/llama3.1").unwrap();
+    assert_eq!(check(&e.gw, &token, call("ls")).await.decision, "allow");
+    let d = check(&e.gw, &token, call("psql -c 'DROP TABLE users'")).await;
+    assert!(d.reason.unwrap().contains("dropping tables"));
+    let seen = e.seen.lock().unwrap();
+    assert_eq!((seen.path.as_str(), seen.body["model"].as_str()), ("/v1/chat/completions", Some("llama3.1")));
+    assert_eq!(header(&seen, "authorization"), None);
 }
 
 #[tokio::test]

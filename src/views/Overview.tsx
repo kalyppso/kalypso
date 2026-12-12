@@ -1,13 +1,13 @@
 import { openSetup } from "./Setup";
-import { useEffect, useState } from "react";
 import { Bot, Boxes, Cable, Check, ChevronRight, KanbanSquare, KeyRound, ShieldCheck, SquareTerminal, type LucideIcon } from "lucide-react";
 import { useNamespaced, useStore } from "../store";
 import { PageHead } from "../components/ui";
 import { ContributionGraph } from "../components/ContributionGraph";
-import { api, isLive, openUrl, useBudgetOverview } from "../backend";
+import { isLive, openUrl, useBudgetOverview } from "../backend";
 import { BudgetBlocks } from "./Budget";
 import type { ViewId } from "../types";
 import { useChanges } from "../changesData";
+import { engineDown, useEngine } from "../engine";
 
 // Quick actions open the target page with its create form already showing.
 const ACTIONS: { view: ViewId | "terminal"; label: string; hint: string; icon: LucideIcon; compose: boolean }[] = [
@@ -58,14 +58,14 @@ export function Overview() {
 function GettingStarted() {
   const { state, dispatch } = useStore();
   const { sandboxes, agents, secrets, policies } = useNamespaced();
-  const [engine, setEngine] = useState<string | null>(null);
-  useEffect(() => { api.coreInfo().then((c) => setEngine(c?.runtime ?? "none")).catch(() => setEngine("none")); }, []);
+  const engine = useEngine();
+  const connected = !!engine && !engineDown(engine);
 
   const steps: { done: boolean; title: string; hint: string; go: () => void; cta: string }[] = [
     {
-      done: !!engine && engine !== "none",
+      done: connected,
       title: "Connect a container engine",
-      hint: engine && engine !== "none" ? `${engine[0].toUpperCase()}${engine.slice(1)} is connected.` : "Install and start Docker or Podman. KALYPSO finds it on its own.",
+      hint: engine === "starting" ? "Starting Podman…" : connected ? `${engine[0].toUpperCase()}${engine.slice(1)} is connected.` : "Install and start Docker or Podman. KALYPSO finds it on its own.",
       go: () => openUrl("https://podman-desktop.io/downloads"), cta: "Get Podman",
     },
     {
