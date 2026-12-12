@@ -1,5 +1,6 @@
 // Notification sounds: synthesized with Web Audio, so there is no audio file to ship or load.
-// Two short, soft sine notes with a fast attack and a gentle decay, well below full volume:
+// Two low, soft sine notes, like a desk bell heard from across the room: a rounded attack (no
+// click), a long decay, and a low-pass filter so nothing bright or sharp gets through.
 // - "notify": rising (something needs you: an approval, a finished task, an Inbox item).
 // - "fail": falling and lower (something went wrong).
 // Off with Settings > Preferences > Notifications > Sounds. At most one sound per second, so a
@@ -7,9 +8,10 @@
 
 export type Chime = "notify" | "fail";
 
-// Notes in Hz. notify: E5 then A5 (a fourth up). fail: D5 then A4 (a fourth down).
-const NOTES: Record<Chime, [number, number]> = { notify: [659.25, 880], fail: [587.33, 440] };
-const PEAK = 0.05; // About -26 dBFS: audible in a quiet room, never startling.
+// Notes in Hz. notify: G4 then C5 (a fourth up). fail: E4 then B3 (a fourth down).
+const NOTES: Record<Chime, [number, number]> = { notify: [392, 523.25], fail: [329.63, 246.94] };
+const PEAK = 0.06; // About -24 dBFS: low notes sound quieter, so a touch more than before.
+const LOWPASS_HZ = 1400;
 const GAP_MS = 1000;
 
 let ctx: AudioContext | null = null;
@@ -31,15 +33,15 @@ function audio(): AudioContext | null {
   return ctx;
 }
 
-function note(ac: AudioContext, freq: number, start: number, length: number) {
+function note(ac: AudioContext, out: AudioNode, freq: number, start: number, length: number) {
   const osc = ac.createOscillator();
   const gain = ac.createGain();
   osc.type = "sine";
   osc.frequency.setValueAtTime(freq, start);
   gain.gain.setValueAtTime(0, start);
-  gain.gain.linearRampToValueAtTime(PEAK, start + 0.008);
+  gain.gain.linearRampToValueAtTime(PEAK, start + 0.025);
   gain.gain.exponentialRampToValueAtTime(0.0001, start + length);
-  osc.connect(gain).connect(ac.destination);
+  osc.connect(gain).connect(out);
   osc.start(start);
   osc.stop(start + length + 0.02);
 }
@@ -54,6 +56,10 @@ export function chime(kind: Chime) {
   if (!ac) return;
   const [a, b] = NOTES[kind];
   const t = ac.currentTime + 0.01;
-  note(ac, a, t, 0.22);
-  note(ac, b, t + 0.09, 0.32);
+  const soft = ac.createBiquadFilter();
+  soft.type = "lowpass";
+  soft.frequency.value = LOWPASS_HZ;
+  soft.connect(ac.destination);
+  note(ac, soft, a, t, 0.45);
+  note(ac, soft, b, t + 0.12, 0.7);
 }
