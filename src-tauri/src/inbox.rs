@@ -413,12 +413,33 @@ fn hex(b: &[u8]) -> String {
 /// The hosted services are https only. A webhook or ntfy server may be on your own network.
 fn check_url(kind: &str, url: &str) -> Result<()> {
     let own = ["webhook", "ntfy"].contains(&kind);
-    let ok = reqwest::Url::parse(url).is_ok_and(|u| u.host_str().is_some() && (u.scheme() == "https" || (own && u.scheme() == "http")));
-    if ok {
-        Ok(())
-    } else {
-        Err(KalypsoError::Invalid(format!("the address must start with https://{}", if own { " or http://" } else { "" })))
+    let Ok(u) = reqwest::Url::parse(url) else { return Err(KalypsoError::Invalid("that isn't a web address".into())) };
+    if u.host_str().is_none() || !(u.scheme() == "https" || (own && u.scheme() == "http")) {
+        return Err(KalypsoError::Invalid(format!("the address must start with https://{}", if own { " or http://" } else { "" })));
     }
+    // Hosted services only at their own domains.
+    let host = u.host_str().unwrap_or_default().to_ascii_lowercase();
+    let under = |d: &str| host == d || host.ends_with(&format!(".{d}"));
+    let service = match kind {
+        "slack" => Some(("Slack", under("slack.com"))),
+        "discord" => Some(("Discord", under("discord.com") || under("discordapp.com"))),
+        "teams" => Some(("Teams", under("office.com") || under("office365.com") || under("logic.azure.com") || under("powerplatform.com"))),
+        _ => None,
+    };
+    if let Some((name, false)) = service {
+        return Err(KalypsoError::Invalid(format!("that isn't a {name} address")));
+    }
+    // Never cloud metadata or other link-local addresses: nothing to notify there, and they
+    // can hand out credentials. Loopback and private addresses stay allowed for your own receiver.
+    let link_local = match host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => ip.is_link_local(),
+        Ok(std::net::IpAddr::V6(ip)) => (ip.segments()[0] & 0xffc0) == 0xfe80 || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_link_local()),
+        Err(_) => host == "metadata.google.internal",
+    };
+    if link_local {
+        return Err(KalypsoError::Invalid("notifications can't go to link-local or cloud metadata addresses".into()));
+    }
+    Ok(())
 }
 
 /// What each service expects. An agent can choose the words in a notification, so they are never
@@ -594,6 +615,12 @@ mod tests {
             ("slack", "http://hooks.slack.com/x", false),
             ("ntfy", "http://192.168.1.5/topic", true),
             ("webhook", "file:///etc/passwd", false),
+            ("slack", "https://evil.example/hooks.slack.com", false),
+            ("discord", "https://discord.com/api/webhooks/1/x", true),
+            ("webhook", "http://169.254.169.254/latest/meta-data", false),
+            ("webhook", "http://[fe80::1]/x", false),
+            ("webhook", "http://metadata.google.internal/x", false),
+            ("webhook", "http://127.0.0.1:9000/hook", true),
         ] {
             assert_eq!(check_url(kind, url).is_ok(), ok, "{kind} {url}");
         }
