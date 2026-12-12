@@ -485,6 +485,18 @@ async fn a_local_model_can_be_the_judge() {
 }
 
 #[tokio::test]
+async fn a_call_too_large_to_check_is_refused() {
+    let e = env().await;
+    let token = mint(&e.db, "work", None, "agent").unwrap().token;
+    let send = |n: usize| {
+        let body = serde_json::json!({"kind": "file_write", "path": "/work/a", "content": "x".repeat(n)});
+        reqwest::Client::new().post(format!("{}/_kalypso/policy/check", e.gw)).bearer_auth(&token).json(&body).send()
+    };
+    assert_eq!(send(1 << 20).await.unwrap().status(), 200);
+    assert_eq!(send(MAX_CHECK).await.unwrap().status(), 413);
+}
+
+#[tokio::test]
 async fn ask_policies_wait_for_the_user() {
     let e = env().await;
     crate::policy::seed_defaults(&e.db, "work").unwrap();

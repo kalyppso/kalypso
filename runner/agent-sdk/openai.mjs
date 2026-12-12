@@ -279,7 +279,7 @@ const TOOLS = [
     name: "write_file",
     description: "Create or overwrite a file with this content.",
     parameters: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } }, required: ["path", "content"] },
-    policy: (a) => ({ kind: "file_write", path: inWork(a.path), content: String(a.content ?? "").slice(0, 4000) }),
+    policy: (a) => ({ kind: "file_write", path: inWork(a.path), content: String(a.content ?? "") }),
     summary: (a) => a.path,
     run: async (a) => {
       fs.mkdirSync(path.dirname(inWork(a.path)), { recursive: true });
@@ -291,7 +291,7 @@ const TOOLS = [
     name: "edit_file",
     description: "Replace one exact piece of text in a file with another. old_text must appear exactly once.",
     parameters: { type: "object", properties: { path: { type: "string" }, old_text: { type: "string" }, new_text: { type: "string" } }, required: ["path", "old_text", "new_text"] },
-    policy: (a) => ({ kind: "file_write", path: inWork(a.path), content: String(a.new_text ?? "").slice(0, 4000) }),
+    policy: (a) => ({ kind: "file_write", path: inWork(a.path), content: String(a.new_text ?? "") }),
     summary: (a) => a.path,
     run: async (a) => {
       const file = inWork(a.path);

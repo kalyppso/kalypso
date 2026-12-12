@@ -23,6 +23,9 @@ use crate::providers::{preset, secret_prefix};
 use crate::store::Db;
 use crate::vault::Vault;
 
+/// The most characters of a call an approval shows.
+const MAX_DETAIL: usize = 100_000;
+
 /// How long a call waits for the user before it is denied.
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -570,11 +573,17 @@ pub fn hide_secrets(text: &str, secrets: &[String]) -> String {
 }
 
 /// Everything in the call, for the person approving it: line breaks kept, nothing cut, secret
-/// values hidden. (Checks are at most 64 KB, so this is too.)
+/// values hidden. What is too long to show on screen is left out, and the text starts by saying so.
 pub fn describe_whole(call: &ToolCall, secrets: &[String]) -> String {
     let fields = [&call.tool, &call.command, &call.url, &call.path, &call.content];
     let parts: Vec<&str> = fields.into_iter().flatten().map(String::as_str).filter(|s| !s.is_empty()).collect();
-    hide_secrets(&format!("{}: {}", call.kind, parts.join("\n")), secrets)
+    let whole = hide_secrets(&format!("{}: {}", call.kind, parts.join("\n")), secrets);
+    let left_out = whole.chars().count().saturating_sub(MAX_DETAIL);
+    if left_out == 0 {
+        return whole;
+    }
+    let shown: String = whole.chars().take(MAX_DETAIL).collect();
+    format!("[Too long to show: the last {left_out} characters are missing here]\n{shown}")
 }
 
 /// One line describing the call for logs and notifications, with secret values hidden.
@@ -1226,6 +1235,8 @@ mod tests {
         let long =
             ToolCall { kind: "bash".into(), command: Some(format!("{}\nrm -rf / # token-123", "x".repeat(5000))), ..Default::default() };
         assert!(describe_whole(&long, &secrets).ends_with("\nrm -rf / # ••••••"), "whoever approves sees the end");
+        let huge = ToolCall { kind: "file_write".into(), content: Some("x".repeat(MAX_DETAIL * 2)), ..Default::default() };
+        assert!(describe_whole(&huge, &secrets).starts_with("[Too long to show: the last 100012 characters"));
         // Cut at 240 characters, in the middle of the value.
         assert!(!bash(format!("{} token-123-longer", "x".repeat(225))).contains("tok"));
         let ask = ToolCall { kind: "secret".into(), tool: Some("K".into()), command: Some("run token-123".into()), ..Default::default() };

@@ -138,8 +138,8 @@ export function toolCall(name, input = {}) {
     case "WebSearch":
       return { kind: "web_search", content: s(input.query) };
     default:
-      if (name.startsWith("mcp__")) return { kind: "mcp", tool: name, content: clip(JSON.stringify(input), 4000) };
-      return { kind: name.toLowerCase(), tool: name, content: clip(JSON.stringify(input), 4000) };
+      if (name.startsWith("mcp__")) return { kind: "mcp", tool: name, content: JSON.stringify(input) };
+      return { kind: name.toLowerCase(), tool: name, content: JSON.stringify(input) };
   }
 }
 

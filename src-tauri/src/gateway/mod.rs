@@ -54,6 +54,9 @@ pub const SANDBOX_URL: &str = "http://gateway.kalypso";
 /// Where sandboxes find the gateway socket.
 pub const SANDBOX_SOCKET_DIR: &str = "/run/kalypso/gateway";
 const MAX_REQUEST: usize = 64 << 20;
+/// The largest tool call that can be checked, far above what a model writes in one. The runner
+/// takes a refused check as a no.
+const MAX_CHECK: usize = 2 << 20;
 
 static SOCKET_DIR: OnceLock<PathBuf> = OnceLock::new();
 
@@ -563,7 +566,7 @@ impl Gateway {
         Router::new()
             .route("/health", get(|| async { "ok" }))
             // "_" can't start a provider name, so this never shadows a provider route.
-            .route("/_kalypso/policy/check", post(policy_check))
+            .route("/_kalypso/policy/check", post(policy_check).layer(DefaultBodyLimit::max(MAX_CHECK)))
             .fallback(proxy)
             .layer(DefaultBodyLimit::max(MAX_REQUEST))
             .with_state(self.clone())
