@@ -944,6 +944,7 @@ pub(crate) async fn decide(
         Err(e) => return Err(internal(&e)),
     };
     let action = policy::describe(call, &secrets);
+    let detail = policy::describe_whole(call, &secrets);
     let log = |p: &policy::Policy, outcome: &str| {
         if let Err(e) = policy::log(&gw.db, &ns, p, &source, &action, outcome) {
             tracing::error!(error = %e, "could not record a policy decision");
@@ -997,6 +998,7 @@ pub(crate) async fn decide(
             reason: h.reason.clone(),
             source: source.clone(),
             action: action.clone(),
+            detail: detail.clone(),
         };
         match gw.approvals.ask(req, gw.approval_wait()).await {
             Answer::Approved { remember } => {
@@ -1039,6 +1041,7 @@ pub(crate) async fn decide(
                 reason: d.reason.clone(),
                 source: source.clone(),
                 action: action.clone(),
+                detail: detail.clone(),
             };
             match gw.approvals.ask(req, gw.approval_wait()).await {
                 Answer::Approved { remember } => {

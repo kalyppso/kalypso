@@ -101,7 +101,7 @@ export function Inbox() {
                   {/* What you approve is shown whole, from the request itself. */}
                   {ask ? (
                     <>
-                      <code className="approval-action">{ask.action}</code>
+                      <code className="approval-action">{ask.detail}</code>
                       <span className="dim small">{ask.policy}: {ask.reason}. {ask.rule}</span>
                     </>
                   ) : n.body && <span className="dim small inbox-body">{n.body}</span>}

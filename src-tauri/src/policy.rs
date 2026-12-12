@@ -569,7 +569,15 @@ pub fn hide_secrets(text: &str, secrets: &[String]) -> String {
     forms.iter().fold(text.to_string(), |t, s| t.replace(s.as_str(), "••••••"))
 }
 
-/// One line describing the call for logs and approval prompts, with secret values hidden.
+/// Everything in the call, for the person approving it: line breaks kept, nothing cut, secret
+/// values hidden. (Checks are at most 64 KB, so this is too.)
+pub fn describe_whole(call: &ToolCall, secrets: &[String]) -> String {
+    let fields = [&call.tool, &call.command, &call.url, &call.path, &call.content];
+    let parts: Vec<&str> = fields.into_iter().flatten().map(String::as_str).filter(|s| !s.is_empty()).collect();
+    hide_secrets(&format!("{}: {}", call.kind, parts.join("\n")), secrets)
+}
+
+/// One line describing the call for logs and notifications, with secret values hidden.
 pub fn describe(call: &ToolCall, secrets: &[String]) -> String {
     if call.kind == "secret" {
         // "secret STRIPE_KEY for `npm test`: run the billing tests"
@@ -587,7 +595,8 @@ pub fn describe(call: &ToolCall, secrets: &[String]) -> String {
     }
     let what =
         call.command.clone().or_else(|| call.url.clone()).or_else(|| call.path.clone()).or_else(|| call.tool.clone()).unwrap_or_default();
-    let mut line = format!("{}: {}", call.kind, hide_secrets(&what, secrets).replace('\n', " "));
+    let mut line = format!("{}: {}", call.kind, what);
+    line = hide_secrets(&line, secrets).replace('\n', " ");
     if line.chars().count() > 240 {
         line = line.chars().take(239).collect::<String>() + "…";
     }
@@ -885,7 +894,10 @@ pub struct ApprovalRequest {
     pub rule: String,
     pub reason: String,
     pub source: String,
+    /// The call in one short line.
     pub action: String,
+    /// The whole call: what approval prompts show.
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1187,6 +1199,7 @@ mod tests {
             reason: "".into(),
             source: "api".into(),
             action: "git push".into(),
+            detail: String::new(),
         };
         // Answered (here from the chat): announced.
         let a = approvals.clone();
@@ -1209,6 +1222,10 @@ mod tests {
         let bash = |c: String| describe(&ToolCall { kind: "bash".into(), command: Some(c), ..Default::default() }, &secrets);
         assert_eq!(bash("curl -H token-123-longer".into()), "bash: curl -H ••••••");
         assert!(!bash(format!("echo '{key}'")).contains("abcdefghij"), "over several lines");
+        assert!(!describe(&ToolCall { kind: "token-123".into(), ..Default::default() }, &secrets).contains("token-123"), "in any field");
+        let long =
+            ToolCall { kind: "bash".into(), command: Some(format!("{}\nrm -rf / # token-123", "x".repeat(5000))), ..Default::default() };
+        assert!(describe_whole(&long, &secrets).ends_with("\nrm -rf / # ••••••"), "whoever approves sees the end");
         // Cut at 240 characters, in the middle of the value.
         assert!(!bash(format!("{} token-123-longer", "x".repeat(225))).contains("tok"));
         let ask = ToolCall { kind: "secret".into(), tool: Some("K".into()), command: Some("run token-123".into()), ..Default::default() };
@@ -1229,6 +1246,7 @@ mod tests {
             reason: "x".into(),
             source: "box".into(),
             action: "http: https://x".into(),
+            detail: String::new(),
         };
         let waiter = tokio::spawn({
             let a = a.clone();

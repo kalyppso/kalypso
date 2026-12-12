@@ -372,6 +372,7 @@ async fn ask_as(gw: &Gateway, me: &AgentRecord, policy_id: &str, what: &str, why
         rule: POLICY_RULE.into(),
         reason: why.into(),
         source: me.name.clone(),
+        detail: what.into(),
         action: what.into(),
     };
     // Each change is asked for on its own: "don't ask again" doesn't carry over.

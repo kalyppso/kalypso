@@ -57,7 +57,7 @@ export function ApprovalPrompt() {
         <span className="spacer" />
         {queue.length > 1 && <span className="badge">{queue.length - 1} more</span>}
       </div>
-      <code className="approval-action">{req.action}</code>
+      <code className="approval-action">{req.detail}</code>
       <div className="dim small">{req.reason}. {req.rule}</div>
       <label className="row small dim" style={{ gap: 6, cursor: "pointer" }}>
         <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} style={{ accentColor: "var(--accent)" }} />
