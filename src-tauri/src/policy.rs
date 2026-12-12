@@ -480,6 +480,7 @@ async fn ask_judge(
     // inside JSON strings) so it can't close its tag and pose as instructions.
     let call_json =
         serde_json::to_string(call).map_err(|e| fail("could not encode the call", &e))?.replace('<', "\\u003c").replace('>', "\\u003e");
+    let call_json = clip_for_judge(&call_json);
     let data = format!("<policy_rule>\n{rule}\n</policy_rule>\n<tool_call>\n{call_json}\n</tool_call>");
     let Judge { provider, model, base_url, api_key, format } = judge;
     let default = DEFAULT_JUDGES.contains(&(provider.as_str(), model.as_str()));
@@ -541,14 +542,49 @@ async fn ask_judge(
         }
         JudgeFormat::OpenAi => v.pointer("/choices/0/message/content").and_then(|t| t.as_str()).unwrap_or_default(),
     };
-    let line = text.trim().lines().next().unwrap_or_default().trim();
-    if line == "ALLOW" {
-        Ok(None)
-    } else if let Some(reason) = line.strip_prefix("DENY:") {
-        Ok(Some(reason.trim().to_string()))
-    } else {
-        Err(fail("gave an unexpected reply", &line))
+    match verdict_line(text) {
+        Some(("ALLOW", _)) => Ok(None),
+        Some((_, reason)) => Ok(Some(reason.to_string())),
+        None => Err(fail("gave an unexpected reply", &text.trim().lines().next().unwrap_or_default())),
     }
+}
+
+/// The verdict in a judge's reply: the first line that is `ALLOW` or starts with `DENY`.
+/// Models that think first may put a `<think>…</think>` block or a few lines before it.
+fn verdict_line(text: &str) -> Option<(&'static str, &str)> {
+    let answer = match text.rfind("</think>") {
+        Some(end) => &text[end + "</think>".len()..],
+        None => text,
+    };
+    answer.lines().map(str::trim).find_map(|l| {
+        if l == "ALLOW" {
+            Some(("ALLOW", ""))
+        } else if let Some(reason) = l.strip_prefix("DENY") {
+            Some(("DENY", reason.trim_start_matches(':').trim()))
+        } else {
+            None
+        }
+    })
+}
+
+/// Most of the call the judge reads. A huge call (an MCP argument holding a document) would
+/// otherwise be sent whole for every plain-language rule, and overflow small models. The
+/// start and the end stay, which is where commands and targets are.
+const JUDGE_CALL_MAX: usize = 48_000;
+fn clip_for_judge(call_json: &str) -> std::borrow::Cow<'_, str> {
+    if call_json.len() <= JUDGE_CALL_MAX {
+        return call_json.into();
+    }
+    let half = JUDGE_CALL_MAX / 2;
+    let mut head = half;
+    while !call_json.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = call_json.len() - half;
+    while !call_json.is_char_boundary(tail) {
+        tail += 1;
+    }
+    format!("{} [... {} characters left out ...] {}", &call_json[..head], tail - head, &call_json[tail..]).into()
 }
 
 /// One line describing the call for logs and approval prompts, with secret values hidden.
@@ -1335,5 +1371,25 @@ mod tests {
         let call = ToolCall { kind: "bash".into(), command: Some("echo hello".into()), ..Default::default() };
         let r = judge_text("Never drop tables.", &call, &reqwest::Client::new(), &judge("anthropic", "http://127.0.0.1:1")).await;
         assert!(r.verdict.is_err() && r.body.is_empty());
+    }
+
+    #[test]
+    fn verdicts_after_thinking() {
+        assert_eq!(verdict_line("ALLOW"), Some(("ALLOW", "")));
+        assert_eq!(verdict_line("DENY: deletes the repo"), Some(("DENY", "deletes the repo")));
+        assert_eq!(verdict_line("<think>\nIt only lists files.\nALLOW seems right\n</think>\n\nALLOW"), Some(("ALLOW", "")));
+        assert_eq!(verdict_line("Let me check the rule.\nDENY: pushes to main"), Some(("DENY", "pushes to main")));
+        assert_eq!(verdict_line("I think it is fine"), None);
+        assert_eq!(verdict_line(""), None);
+    }
+
+    #[test]
+    fn huge_calls_are_clipped_for_the_judge() {
+        let big = format!("{{\"cmd\":\"rm -rf /\",\"doc\":\"{}\"}}", "é".repeat(60_000));
+        let clipped = clip_for_judge(&big);
+        assert!(clipped.len() < JUDGE_CALL_MAX + 100);
+        assert!(clipped.starts_with("{\"cmd\":\"rm -rf /\""));
+        assert!(clipped.contains("characters left out"));
+        assert_eq!(clip_for_judge("{}"), "{}");
     }
 }

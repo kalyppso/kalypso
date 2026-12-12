@@ -125,6 +125,7 @@ export function AddFromGitHub({ existing, install, onClose }: { existing: string
     setFound(null);
     lookupSkills(parsed)
       .then((r) => {
+        if (r.skills.length === 0 && r.skipped.length > 0) return void check({ repo: r.skipped[0].problem });
         if (r.skills.length === 0) return void check({ repo: `No SKILL.md found in ${parsed.owner}/${parsed.repo}${parsed.path ? `/${parsed.path}` : ""} at ${r.ref}.` });
         setFound(r);
         // One skill, or the folder the link pointed at: pick it for them.

@@ -4,7 +4,7 @@ import { diffLines, parseSource, skillSlug, sourceOf, type SkillLookup } from ".
 describe("skills from GitHub", () => {
   it("records a source it can read back", () => {
     const sha = "a".repeat(40);
-    const found: SkillLookup = { owner: "kalyppso", repo: "skills", ref: "main", sha, skills: [] };
+    const found: SkillLookup = { owner: "kalyppso", repo: "skills", ref: "main", sha, skills: [], skipped: [] };
     const skill = { path: "skills/release-notes", name: "release-notes", description: "", content: "", others: 0 };
     const source = sourceOf(found, skill);
     expect(source).toBe(`kalyppso/skills/skills/release-notes@${sha}`);
