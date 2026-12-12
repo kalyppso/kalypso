@@ -339,6 +339,17 @@ impl Supervisor {
                 self.status(&agent, "stopped", &reason);
                 break;
             }
+            // A command agent's own exit code 64 means whatever its author meant by it.
+            if code == Some(runtime::NO_RUNNER) && agent.runtime != "command" {
+                let sb = sandbox::get(&self.db, &agent.ns, &live.sandbox_id).ok();
+                let (name, image) = sb.map(|s| (s.name, s.image)).unwrap_or_default();
+                let why = format!(
+                    "its sandbox {name} runs {image}, which has no agent runner for it. Use a sandbox made from {}, or an image built FROM it",
+                    runtime::RUNNER_IMAGE
+                );
+                self.status(&agent, "failed", &why);
+                break;
+            }
             let restart = match agent.restart.as_str() {
                 "always" => true,
                 "on-failure" => outcome == "crashed",
@@ -621,6 +632,31 @@ mod tests {
         async fn done(self) {
             sandbox::remove(&self.db, &self.rt, &self.ns, &self.sb).await.unwrap();
         }
+    }
+
+    /// #195: an image without the runner fails once, with the reason, instead of crash-looping.
+    #[tokio::test]
+    async fn an_image_without_the_runner_is_not_retried() {
+        let Some(e) = env().await else { return };
+        let new = NewAgent {
+            name: "lost".into(),
+            role: None,
+            runtime: "openai-compat".into(),
+            model: Some("ollama/llama3.1".into()),
+            sandbox_id: Some(e.sb.clone()),
+            command: None,
+            max_turns: None,
+            restart: Some("always".into()),
+            max_restarts: Some(3),
+            repo: None,
+            repo_account: None,
+            effort: None,
+        };
+        let a = agent::create(&e.db, &e.ns, new).unwrap();
+        e.sup.start(&e.ns, &a.id).await.unwrap();
+        e.until(&a.id, "failed", "alpine:3.20, which has no agent runner").await;
+        assert_eq!(agent::runs(&e.db, &e.ns, &a.id, 10).unwrap().len(), 1);
+        e.done().await;
     }
 
     /// The acceptance criterion: a killed agent is noticed and handled per its policy.

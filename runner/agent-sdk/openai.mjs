@@ -17,7 +17,7 @@ import http from "node:http";
 import path from "node:path";
 import readline from "node:readline";
 import { spawn, spawnSync } from "node:child_process";
-import { fromOpenAI, openSession, projectInstructions, toOpenAI } from "./session.mjs";
+import { fromOpenAI, openSession, projectInstructions, toOpenAI, unreachable } from "./session.mjs";
 import { mcpServers } from "./claude-common.mjs";
 import { connectMcp, watchMcp } from "./mcp.mjs";
 import { SUMMARY_PROMPT, afterSummary, clearToolResults, estimate, kTokens, tailStart, thresholds, windowFor } from "./context.mjs";
@@ -110,6 +110,8 @@ const RELAY = process.env.KALYPSO_GATEWAY_URL;
 const viaSocket = fs.existsSync(SOCK);
 if (!viaSocket && !RELAY) fail("This sandbox has no way to reach the KALYPSO gateway (no socket, no KALYPSO_GATEWAY_URL).");
 const target = viaSocket ? { socketPath: SOCK } : (() => { const u = new URL(RELAY); return { host: u.hostname, port: Number(u.port || 80) }; })();
+const offline = await unreachable(target);
+if (offline) fail(offline);
 
 /** POST JSON to the gateway; resolves to { status, body } (body parsed when it's JSON). */
 function post(urlPath, payload, timeoutMs = 600_000) {

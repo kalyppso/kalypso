@@ -52,7 +52,7 @@ pub struct CoreInfo {
 
 #[tauri::command]
 pub fn core_info(s: State<'_, AppState>) -> CoreInfo {
-    CoreInfo { version: env!("CARGO_PKG_VERSION"), runtime: s.rt.kind(), key_source: s.vault.source }
+    CoreInfo { version: env!("CARGO_PKG_VERSION"), runtime: s.rt.state(), key_source: s.vault.source }
 }
 
 // ---------- First-run setup (#94) ----------
@@ -457,6 +457,18 @@ pub fn secret_grant_revoke(s: State<'_, AppState>, ns: String, id: String) -> Re
 }
 
 /// Calls waiting for the user's decision.
+#[tauri::command]
+pub fn policy_judge(s: State<'_, AppState>, ns: String) -> Result<crate::policy::JudgeStatus> {
+    ensure_ns(&s, &ns)?;
+    crate::policy::judge_status(&s.db, &s.vault, &ns)
+}
+
+#[tauri::command]
+pub fn policy_judge_set(s: State<'_, AppState>, ns: String, model: String) -> Result<crate::policy::JudgeStatus> {
+    ensure_ns(&s, &ns)?;
+    crate::policy::set_judge(&s.db, &s.vault, &ns, &model)
+}
+
 #[tauri::command]
 pub fn policy_pending(s: State<'_, AppState>, ns: String) -> Result<Vec<ApprovalRequest>> {
     ensure_ns(&s, &ns)?;
