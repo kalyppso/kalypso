@@ -146,13 +146,15 @@ export function App() {
     return () => void off.then((unlisten) => unlisten());
   }, [state.ns, state.session, dispatch]);
 
-  // An engine started after KALYPSO connects by itself: refresh what depends on it, and say so.
+  // The engine connects, stops and starts by itself: refresh what depends on it, and say so.
   useEffect(() => {
     if (!isLive() || !state.session) return;
     const off = onEngine((kind) => {
       api.coreInfo().then(setCore).catch(() => {});
       syncNamespace(state.ns, dispatch).catch(() => {});
-      toast(`${kind === "podman" ? "Podman" : kind === "docker" ? "Docker" : kind} connected. You can create sandboxes now.`);
+      if (kind === "starting") toast("Starting Podman…");
+      else if (kind === "none") toast("No container engine is running, so sandboxes are stopped. KALYPSO reconnects when it's back.", "warn");
+      else toast(`${kind === "podman" ? "Podman" : kind === "docker" ? "Docker" : kind} connected. You can create sandboxes now.`);
     });
     return () => void off.then((unlisten) => unlisten());
   }, [state.ns, state.session, dispatch]);
@@ -236,8 +238,8 @@ export function App() {
           <footer className="statusbar">
             {core ? (
               <span title={`KALYPSO core ${core.version}`}>
-                <span className={`dot ${core.runtime === "none" ? "warn" : "ok"}`} />
-                {core.runtime === "none" ? "No container runtime" : `${core.runtime[0].toUpperCase()}${core.runtime.slice(1)} connected`}, keys in {core.key_source === "keychain" ? "OS keychain" : core.key_source === "file" ? "key file" : "memory"}
+                <span className={`dot ${core.runtime === "none" || core.runtime === "starting" ? "warn" : "ok"}`} />
+                {core.runtime === "none" ? "No container runtime" : core.runtime === "starting" ? "Starting Podman…" : `${core.runtime[0].toUpperCase()}${core.runtime.slice(1)} connected`}, keys in {core.key_source === "keychain" ? "OS keychain" : core.key_source === "file" ? "key file" : "memory"}
               </span>
             ) : (
               <span><span className="dot" /> Sample data</span>
