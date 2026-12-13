@@ -10,6 +10,7 @@
 //! any other OpenAI-compatible provider needs `<PROVIDER>_BASE_URL` set.
 
 pub mod pricing;
+pub mod router;
 pub mod usage;
 
 use std::net::SocketAddr;

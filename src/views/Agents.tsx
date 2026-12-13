@@ -385,7 +385,7 @@ function LiveAgentDetail({ agent: a, onBack }: { agent: Agent; onBack: () => voi
             items={[
               ["Model", <span className="mono" title={a.model}>{a.model || a.runtime}</span>],
               ["Runtime", a.runtime === "claude-sdk" ? "Claude Agent SDK" : a.runtime === "claude-code" ? "Claude Code" : a.runtime === "openai-compat" ? "Any model (OpenAI-compatible)" : a.runtime ?? ""],
-              ...(runner ? [["Effort", a.effort ? a.effort : "Model default"] as [string, ReactNode]] : []),
+              ...(runner ? [["Effort", a.effort === "auto" ? `Auto${a.effortNow ? `, ${a.effortNow} for this task` : ""}` : a.effort || "Model default"] as [string, ReactNode]] : []),
               ["Sandbox", sb ? sb.name : <span className="faint">None assigned</span>],
               ["If it stops", a.restart === "never" ? "Leave it stopped" : a.restart === "always" ? `Restart, up to ${a.maxRestarts}x` : `Restart after crashes, up to ${a.maxRestarts}x`],
               [runner ? "Turns per task" : "Turns per run", a.maxTurns ? a.maxTurns : "No limit"],
@@ -562,13 +562,14 @@ const RUNTIMES = [
 /** Reasoning effort: how hard the model thinks. Reasoning is billed as output, the most expensive kind. */
 const EFFORTS = [
   { id: "", label: "Model default" },
+  { id: "auto", label: "Auto: each Board task rated, new conversation per task" },
   { id: "low", label: "Low: lookups, summaries, small edits" },
   { id: "medium", label: "Medium: routine coding" },
   { id: "high", label: "High: hard problems" },
   { id: "xhigh", label: "Extra high" },
   { id: "max", label: "Max: costs the most" },
 ];
-const EFFORT_HINT = "Reasoning is billed as output, the priciest tokens. Lower effort costs less; it is fixed for a run so the prompt cache holds.";
+const EFFORT_HINT = "Reasoning is billed as output, the priciest tokens. Lower effort costs less; it is fixed for a run so the prompt cache holds. Auto rates each Board task with the cheap model and picks low, medium or high for it.";
 
 /** The image with KALYPSO's agent runner, which Claude Agent SDK agents need. */
 export const RUNNER_IMAGE = "ghcr.io/kalyppso/agent-runner:latest";

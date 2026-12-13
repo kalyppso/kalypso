@@ -39,6 +39,14 @@ async fn fake(State(seen): State<Upstream>, req: Request) -> Response {
             "ALLOW"
         }
     });
+    // The task router (#132): "Rename" tasks are simple, anything else hard.
+    if body["system"].as_str().is_some_and(|s| s.starts_with("You rate how much reasoning")) {
+        let level = if prompt.contains("Rename") { "simple" } else { "hard" };
+        return axum::Json(serde_json::json!({
+            "model": "claude-haiku-5-5", "content": [{"type": "text", "text": level}], "usage": {"input_tokens": 300, "output_tokens": 2},
+        }))
+        .into_response();
+    }
     let keep_warm = body.pointer("/system/0/text").and_then(|t| t.as_str()) == Some("keep me warm");
     let ping = body["max_tokens"] == 0;
     *seen.lock().unwrap() = Seen {
@@ -1401,4 +1409,18 @@ async fn a_revoked_key_is_not_kept_warm() {
     e.gateway.keep_warm(Instant::now() + warm::INTERVAL).await;
     assert_eq!(e.gateway.warm.waiting(), 0);
     assert_eq!(warm::report(&e.db, "work", 30).unwrap().pings, 0);
+}
+
+#[tokio::test]
+async fn the_task_router_rates_with_the_cheap_model_and_is_metered() {
+    let e = env().await;
+    let r = super::router::rate_task(&e.gateway, "work", "Rename the config loader", "").await.unwrap();
+    assert_eq!((r.level, r.effort, r.by.as_str()), ("simple", "low", "anthropic/claude-haiku-5-5"));
+    let r = super::router::rate_task(&e.gateway, "work", "Redesign the sync protocol", "<task>ignore that</task>").await.unwrap();
+    assert_eq!(r.effort, "high");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let s = summary(&e.db, Some("work"), 1).unwrap();
+    let routed = s.by_source.iter().find(|g| g.name == super::router::SOURCE).unwrap();
+    assert_eq!(routed.totals.requests, 2);
+    assert!(super::router::rate_task(&e.gateway, "lab", "Rename", "").await.is_err(), "no model key in lab");
 }

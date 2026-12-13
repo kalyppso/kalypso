@@ -53,4 +53,9 @@ steers: number,
  * A command run in the agent's sandbox when it says it's done; the task counts as done only
  * when it exits 0. "" for none.
  */
-verify: string, };
+verify: string, 
+/**
+ * How it was rated for an agent whose effort is "auto" (#132), e.g. "simple, low effort
+ * (anthropic/claude-haiku-5-5)"; "" when it wasn't.
+ */
+rating: string, };

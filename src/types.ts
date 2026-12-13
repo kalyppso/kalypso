@@ -61,6 +61,8 @@ export interface Agent {
   maxTurns?: number;
   /** Reasoning effort (desktop app): low to max, or empty for the model's default. */
   effort?: string;
+  /** With effort "auto", the effort picked for its current task. */
+  effortNow?: string;
   /** A linked GitHub repository, "owner/name" (#100), the account used for it, and the agent's branch. */
   repo?: string | null;
   repoAccount?: string | null;
@@ -261,6 +263,8 @@ export interface Task {
   verify?: string;
   /** Attempts before it stays failed. */
   maxAttempts?: number;
+  /** How it was rated for an agent on Auto effort (#132). */
+  rating?: string;
 }
 
 export interface Repo {
