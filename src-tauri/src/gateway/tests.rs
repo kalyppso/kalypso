@@ -1402,3 +1402,109 @@ async fn a_revoked_key_is_not_kept_warm() {
     assert_eq!(e.gateway.warm.waiting(), 0);
     assert_eq!(warm::report(&e.db, "work", 30).unwrap().pings, 0);
 }
+
+// ---------- Commands on the namespace's servers (#72) ----------
+
+async fn server_exec(url: &str, key: &str, server: &str, command: &str) -> (u16, serde_json::Value) {
+    let body = serde_json::json!({ "server": server, "command": command });
+    let res = reqwest::Client::new().post(format!("{url}/_kalypso/servers/exec")).bearer_auth(key).json(&body).send().await.unwrap();
+    (res.status().as_u16(), res.json().await.unwrap_or_default())
+}
+
+/// `KALYPSO_TEST_SSH=host:port:user:keyfile` also runs the commands for real.
+#[tokio::test]
+async fn server_commands_are_policy_checked_and_prod_waits_for_the_user() {
+    let e = env().await;
+    crate::policy::seed_defaults(&e.db, "work").unwrap();
+    crate::policy::create(
+        &e.db,
+        "work",
+        crate::policy::NewPolicy {
+            name: "No wiping".into(),
+            rule: "Never delete everything.".into(),
+            category: "custom".into(),
+            enforcement: "block".into(),
+            applies_to: None,
+            spec: crate::policy::Spec::Command { patterns: vec![r"rm\s+-rf\s+/".into()] },
+            everywhere: None,
+        },
+    )
+    .unwrap();
+    let real = std::env::var("KALYPSO_TEST_SSH").ok();
+    let input = |name: &str, tags: Vec<String>| match real.as_deref().map(|t| t.splitn(4, ':').collect::<Vec<_>>()) {
+        Some(p) => crate::servers::ServerInput {
+            name: name.into(),
+            host: p[0].into(),
+            port: Some(p[1].parse().unwrap()),
+            user: p[2].into(),
+            auth: "key".into(),
+            secret: Some(std::fs::read_to_string(p[3]).unwrap()),
+            tags,
+            ..Default::default()
+        },
+        None => crate::servers::ServerInput {
+            name: name.into(),
+            host: "192.0.2.1".into(),
+            user: "kx".into(),
+            auth: "password".into(),
+            secret: Some("unused".into()),
+            tags,
+            ..Default::default()
+        },
+    };
+    crate::servers::save(&e.db, &e.vault, "work", input("web-1", vec![])).unwrap();
+    crate::servers::save(&e.db, &e.vault, "work", input("db-1", vec!["prod".into()])).unwrap();
+    crate::servers::save(&e.db, &e.vault, "lab", input("lab-1", vec![])).unwrap();
+
+    let gw = Gateway::new(e.db.clone(), e.vault.clone(), Pricing::builtin());
+    let mut asks = gw.approvals.subscribe();
+    let app = gw.sandbox_router();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    e.db.with(|c| Ok(c.execute("INSERT INTO sandboxes (id, ns, name, runtime, image, cpu, mem_mb, network) VALUES ('sb-1','work','box','docker','img',1,512,'isolated')", [])?)).unwrap();
+    let key = mint_for_sandbox(&e.db, "work", "sb-1", "box").unwrap();
+
+    // Only sandboxes, only their namespace's servers, and policies first.
+    let laptop = mint(&e.db, "work", None, "laptop").unwrap().token;
+    assert_eq!(server_exec(&url, &laptop, "web-1", "true").await.0, 403);
+    assert_eq!(server_exec(&url, &key, "lab-1", "true").await.0, 404, "another namespace's server");
+    let (status, body) = server_exec(&url, &key, "web-1", "rm -rf / --no-preserve-root").await;
+    assert_eq!(status, 403);
+    assert!(body["error"].as_str().unwrap().contains("No wiping"), "{body}");
+
+    // A prod server waits for the user, and a no is a no.
+    let pending = tokio::spawn({
+        let (url, key) = (url.clone(), key.clone());
+        async move { server_exec(&url, &key, "db-1", "uptime").await }
+    });
+    let req = asks.recv().await.unwrap();
+    assert_eq!(req.policy, "Commands on db-1");
+    assert!(req.detail.contains("uptime"), "{}", req.detail);
+    assert!(!pending.is_finished(), "held while the user decides");
+    gw.approvals.decide("work", &req.id, false, false).unwrap();
+    let (status, body) = pending.await.unwrap();
+    assert_eq!(status, 403);
+    assert!(body["error"].as_str().unwrap().contains("Denied by the user"), "{body}");
+    let audit: Vec<String> = e.db.audit_list(Some("work"), Some("server."), 50).unwrap().into_iter().map(|a| a.action).collect();
+    assert!(audit.contains(&"server.exec_denied".to_string()), "{audit:?}");
+
+    let Some(_) = real else { return };
+    // Approved: it runs there, and a secret it prints comes back hidden. (A command holding the
+    // value itself is blocked by the default secrets policy before anyone is asked.)
+    e.vault.set(&e.db, "work", "DB_PASSWORD", "hunter2-very-secret", "namespace").unwrap();
+    let pending = tokio::spawn({
+        let (url, key) = (url.clone(), key.clone());
+        async move { server_exec(&url, &key, "db-1", "printf 'hunter2-very-%s\\n' secret; exit 3").await }
+    });
+    let req = asks.recv().await.unwrap();
+    gw.approvals.decide("work", &req.id, true, false).unwrap();
+    let (status, body) = pending.await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["exit"], 3);
+    assert!(!body["output"].as_str().unwrap().contains("hunter2"), "{body}");
+    // Not prod: no question.
+    let (status, body) = server_exec(&url, &key, "web-1", "uname -s").await;
+    assert_eq!((status, body["output"].as_str().unwrap().trim()), (200, "Linux"));
+    assert!(asks.try_recv().is_err());
+}
