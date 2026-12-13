@@ -439,6 +439,22 @@ mod tests {
         assert_eq!(req["messages"][0]["content"], out);
     }
 
+    /// Claude Code loads MCP tools on demand (#131 §3): `defer_loading` on the definitions and
+    /// `tool_reference` blocks in tool search results must reach the provider exactly as sent.
+    #[test]
+    fn tool_search_passes_through_untouched() {
+        let mut req = json!({
+            "tools": [{"name":"mcp__jira__create_issue","description":"x","input_schema":{"type":"object"},"defer_loading":true}],
+            "messages": [
+                {"role":"assistant","content":[{"type":"server_tool_use","id":"s1","name":"tool_search_tool_bm25","input":{"query":"jira"}}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"tool_reference","tool_name":"mcp__jira__create_issue"}]}]}
+            ]
+        });
+        let before = req.clone();
+        clean_request(&mut req, &CleanupSettings::default());
+        assert_eq!(req, before);
+    }
+
     #[test]
     fn only_tool_results_in_both_request_formats() {
         let noisy = "\u{1b}[31mFAIL\u{1b}[0m";
