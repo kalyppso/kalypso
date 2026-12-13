@@ -64,6 +64,8 @@ import type { Memory } from "./bindings/Memory";
 import type { GatewayKey } from "./bindings/GatewayKey";
 import type { MintedKey } from "./bindings/MintedKey";
 import type { UsageEvent } from "./bindings/UsageEvent";
+import type { UsageRun } from "./bindings/UsageRun";
+import type { UsageRequest } from "./bindings/UsageRequest";
 import type { UsageSummary } from "./bindings/UsageSummary";
 import type { Namespace as NsRecord } from "./bindings/Namespace";
 import type { PortForward } from "./bindings/PortForward";
@@ -238,6 +240,8 @@ export const api = {
   agentRuns: (ns: string, id: string, limit = 50) => invoke<AgentRun[]>("agent_runs", { ns, id, limit }),
   agentEvents: (ns: string, runId: string, after = 0) => invoke<AgentEvent[]>("agent_events", { ns, runId, after }),
   usageSummary: (ns: string | null, days: number) => invoke<UsageSummary>("usage_summary", { ns, days }),
+  usageRuns: (ns: string, days: number) => invoke<UsageRun[]>("usage_runs", { ns, days }),
+  usageRunRequests: (ns: string, keyId: string, source: string) => invoke<UsageRequest[]>("usage_run_requests", { ns, keyId, source }),
   metricsQuery: (ns: string, keys: string[], minutes: number, points: number) => invoke<MetricsRange>("metrics_query", { ns, keys, minutes, points }),
   cleanupReport: (ns: string, days: number) => invoke<CleanupReport>("cleanup_report", { ns, days }),
   cleanupSet: (ns: string, off: string[]) => invoke<void>("cleanup_set", { ns, off }),

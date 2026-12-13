@@ -115,6 +115,8 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
         ipc::gateway_key_create,
         ipc::gateway_key_revoke,
         ipc::usage_summary,
+        ipc::usage_runs,
+        ipc::usage_run_requests,
         ipc::pricing_models,
         ipc::budget_overview,
         ipc::budget_set,

@@ -343,6 +343,78 @@ pub fn summary(db: &Db, ns: Option<&str>, days: u32) -> Result<UsageSummary> {
     })
 }
 
+/// One run: the requests made with one gateway key by one source (an agent, a tool), #131.
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export)]
+pub struct UsageRun {
+    pub key_id: String,
+    pub source: String,
+    pub started: String,
+    pub ended: String,
+    /// The models it used, most used first.
+    pub models: Vec<String>,
+    pub totals: UsageTotals,
+}
+
+/// One model request, for a run's breakdown.
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export)]
+pub struct UsageRequest {
+    pub ts: String,
+    pub model: String,
+    pub status: u16,
+    pub totals: UsageTotals,
+    #[ts(type = "number")]
+    pub latency_ms: i64,
+}
+
+/// The namespace's runs in the last `days` days, the latest first.
+pub fn runs(db: &Db, ns: &str, days: u32, limit: u32) -> Result<Vec<UsageRun>> {
+    let since = format!("-{} days", days.clamp(1, 366) - 1);
+    db.with(|c| {
+        let mut st = c.prepare(&format!(
+            "SELECT key_id, source, min(ts), max(ts), group_concat(model, char(31)), {TOTALS} FROM usage_events
+             WHERE ns = ?1 AND ts >= date('now', ?2) GROUP BY key_id, source ORDER BY max(ts) DESC, max(id) DESC LIMIT ?3"
+        ))?;
+        let rows = st.query_map((ns, &since, limit.min(500)), |r| {
+            let all: String = r.get(4)?;
+            // Most used first; ties by name, so the same runs always read the same.
+            let mut counts: Vec<(String, usize)> = Vec::new();
+            for m in all.split('\u{1f}') {
+                match counts.iter_mut().find(|(n, _)| n == m) {
+                    Some((_, k)) => *k += 1,
+                    None => counts.push((m.to_string(), 1)),
+                }
+            }
+            counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            Ok(UsageRun {
+                key_id: r.get(0)?,
+                source: r.get(1)?,
+                started: r.get(2)?,
+                ended: r.get(3)?,
+                models: counts.into_iter().map(|(m, _)| m).collect(),
+                totals: totals(r, 5)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    })
+}
+
+/// A run's requests in order, at most the last 500.
+pub fn run_requests(db: &Db, ns: &str, key_id: &str, source: &str) -> Result<Vec<UsageRequest>> {
+    let one = "1, status >= 400, input_tokens, output_tokens, cache_write, cache_read, cost_micros, reasoning_tokens";
+    db.with(|c| {
+        let mut st = c.prepare(&format!(
+            "SELECT * FROM (SELECT id, ts, model, status, latency_ms, {one} FROM usage_events
+             WHERE ns = ?1 AND key_id = ?2 AND source = ?3 ORDER BY id DESC LIMIT 500) ORDER BY id"
+        ))?;
+        let rows = st.query_map((ns, key_id, source), |r| {
+            Ok(UsageRequest { ts: r.get(1)?, model: r.get(2)?, status: r.get(3)?, latency_ms: r.get(4)?, totals: totals(r, 5)? })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    })
+}
+
 // ---------- Server ----------
 
 pub struct Gateway {

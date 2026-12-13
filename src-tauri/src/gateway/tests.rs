@@ -1402,3 +1402,31 @@ async fn a_revoked_key_is_not_kept_warm() {
     assert_eq!(e.gateway.warm.waiting(), 0);
     assert_eq!(warm::report(&e.db, "work", 30).unwrap().pings, 0);
 }
+
+#[test]
+fn runs_group_a_keys_requests_with_their_tokens_and_cost() {
+    let db = Db::open_in_memory().unwrap();
+    db.with(|c| {
+        c.execute_batch(
+            "INSERT INTO namespaces (id, name) VALUES ('work','work'), ('lab','lab');
+             INSERT INTO usage_events (ts, ns, key_id, source, provider, model, status, stream, input_tokens, output_tokens, cache_write, cache_read, cost_micros, priced, latency_ms, reasoning_tokens) VALUES
+               (datetime('now','-3 minutes'), 'work', 'k1', 'scout', 'anthropic', 'claude-sonnet-5-5', 200, 1, 100, 50, 4000, 0, 20000, 1, 900, 10),
+               (datetime('now','-2 minutes'), 'work', 'k1', 'scout', 'anthropic', 'claude-sonnet-5-5', 200, 1, 20, 80, 100, 4000, 3000, 1, 700, 30),
+               (datetime('now','-2 minutes'), 'work', 'k1', 'scout', 'anthropic', 'claude-haiku-5-5', 429, 0, 0, 0, 0, 0, 0, 1, 50, 0),
+               (datetime('now','-1 minutes'), 'work', 'k2', 'builder', 'openai', 'gpt-5.6', 200, 1, 10, 10, 0, 0, 500, 1, 300, 0),
+               (datetime('now','-1 minutes'), 'lab', 'k3', 'other', 'openai', 'gpt-5.6', 200, 1, 10, 10, 0, 0, 500, 1, 300, 0);",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let runs = runs(&db, "work", 30, 100).unwrap();
+    assert_eq!(runs.iter().map(|r| r.source.as_str()).collect::<Vec<_>>(), ["builder", "scout"], "latest first, this namespace only");
+    let scout = &runs[1];
+    assert_eq!(scout.models, ["claude-sonnet-5-5", "claude-haiku-5-5"]);
+    let t = &scout.totals;
+    assert_eq!((t.requests, t.errors, t.cache_read, t.cache_write, t.reasoning_tokens, t.cost_micros), (3, 1, 4000, 4100, 40, 23000));
+    let reqs = run_requests(&db, "work", "k1", "scout").unwrap();
+    assert_eq!(reqs.iter().map(|r| r.totals.cost_micros).collect::<Vec<_>>(), [20000, 3000, 0], "in order");
+    assert_eq!((reqs[2].status, reqs[2].totals.errors), (429, 1));
+    assert!(run_requests(&db, "lab", "k1", "scout").unwrap().is_empty());
+}
