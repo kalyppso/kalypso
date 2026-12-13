@@ -16,6 +16,9 @@ use crate::error::{KalypsoError, Result};
 use crate::store::Db;
 use crate::vault::{new_id, Vault};
 
+/// Prefix of the provider kind of a server's engine (#72): `server:<id>`.
+pub const SERVER_KIND: &str = "server:";
+
 pub const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(300);
 /// Checks kept per server.
 const HISTORY: usize = 50;

@@ -109,8 +109,9 @@ function NewSandbox({ onClose }: { onClose: () => void }) {
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [provider, setProvider] = useState<string>("");
   useEffect(() => {
-    if (isLive()) api.sandboxProviders().then(setProviders).catch(() => {});
-  }, []);
+    if (isLive()) api.sandboxProviders(state.ns).then(setProviders).catch(() => {});
+    setProvider("");
+  }, [state.ns]);
   const engine = useEngine();
   const create = () => {
     if (engineDown(engine)) { toast(engine === "starting" ? "Podman is still starting. Try again in a moment." : "No container engine is connected yet. Start Podman or Docker; KALYPSO connects on its own.", "err"); return; }
@@ -151,7 +152,7 @@ function NewSandbox({ onClose }: { onClose: () => void }) {
         {providers.length > 1 && (
           <label className="field">Provider
             <select className="select" value={provider} onChange={(e) => setProvider(e.target.value)}>
-              {providers.map((p, i) => <option key={p.kind} value={i === 0 ? "" : p.kind}>{p.label} ({p.isolation}{p.remote ? ", hosted" : ""})</option>)}
+              {providers.map((p, i) => <option key={p.kind} value={i === 0 ? "" : p.kind}>{p.kind.startsWith("server:") ? `Server: ${p.label}` : `${p.label} (${p.isolation}${p.remote ? ", hosted" : ""})`}</option>)}
             </select>
           </label>
         )}
