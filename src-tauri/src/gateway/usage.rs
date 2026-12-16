@@ -23,6 +23,36 @@ pub enum Format {
     OpenAi,
 }
 
+/// Where a request's input goes, in bytes of JSON: system prompt, tool definitions, the rest of
+/// the conversation, and tool results (#131 §7). Providers only report a total, so the token
+/// breakdown splits that total by these shares. Covers Messages, Chat Completions and Responses.
+pub fn parts(json: &Value) -> [u64; 4] {
+    let size = |v: &Value| v.to_string().len() as u64;
+    let mut p = [0u64; 4];
+    for k in ["system", "instructions"] {
+        p[0] += json.get(k).map_or(0, size);
+    }
+    p[1] = json.get("tools").map_or(0, size);
+    let turns = json.get("messages").or_else(|| json.get("input")).and_then(Value::as_array);
+    for m in turns.into_iter().flatten() {
+        let role = m.get("role").and_then(Value::as_str);
+        let kind = m.get("type").and_then(Value::as_str);
+        if matches!(role, Some("system" | "developer")) {
+            p[0] += size(m);
+        } else if role == Some("tool") || kind == Some("function_call_output") {
+            p[3] += size(m);
+        } else if let Some(blocks) = m.get("content").and_then(Value::as_array) {
+            for b in blocks {
+                let i = if b.get("type").and_then(Value::as_str) == Some("tool_result") { 3 } else { 2 };
+                p[i] += size(b);
+            }
+        } else {
+            p[2] += size(m);
+        }
+    }
+    p
+}
+
 /// Plain JSON bodies larger than this are passed through but not parsed.
 const MAX_JSON: usize = 16 << 20;
 /// Longest single SSE line we keep; usage events are far smaller.
@@ -187,6 +217,21 @@ fn openai(u: &Value) -> Usage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_splits_into_system_tools_history_and_tool_results() {
+        let a = serde_json::json!({"system":"sys","tools":[{"name":"t"}],"messages":[
+            {"role":"user","content":"hi"},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"x","content":"out"},{"type":"text","text":"go"}]}]});
+        let p = parts(&a);
+        assert!(p.iter().all(|&n| n > 0), "{p:?}");
+        let o = serde_json::json!({"messages":[{"role":"system","content":"s"},{"role":"user","content":"hi"},{"role":"tool","tool_call_id":"c","content":"out"}]});
+        let p = parts(&o);
+        assert_eq!((p[1], p[0] > 0, p[2] > 0, p[3] > 0), (0, true, true, true));
+        let r = serde_json::json!({"instructions":"s","input":[{"type":"function_call_output","call_id":"c","output":"o"}]});
+        let p = parts(&r);
+        assert_eq!((p[0] > 0, p[2], p[3] > 0), (true, 0, true));
+    }
 
     #[test]
     fn every_provider_reports_reads_writes_and_reasoning_the_same_way() {

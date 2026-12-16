@@ -217,12 +217,13 @@ pub struct UsageEvent {
     pub latency_ms: u64,
 }
 
-fn record(db: &Db, key_id: &str, stream: bool, ev: &UsageEvent) -> Result<()> {
+fn record(db: &Db, key_id: &str, stream: bool, parts: [u64; 4], ev: &UsageEvent) -> Result<()> {
     db.with(|c| {
         c.execute(
             "INSERT INTO usage_events (ns, key_id, source, provider, model, status, stream, input_tokens, output_tokens,
-               cache_write, cache_read, cost_micros, priced, latency_ms, reasoning_tokens)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+               cache_write, cache_read, cost_micros, priced, latency_ms, reasoning_tokens,
+               system_bytes, tools_bytes, history_bytes, results_bytes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             rusqlite::params![
                 ev.ns,
                 key_id,
@@ -239,6 +240,10 @@ fn record(db: &Db, key_id: &str, stream: bool, ev: &UsageEvent) -> Result<()> {
                 ev.cost_micros.is_some(),
                 ev.latency_ms as i64,
                 ev.reasoning_tokens as i64,
+                parts[0] as i64,
+                parts[1] as i64,
+                parts[2] as i64,
+                parts[3] as i64,
             ],
         )?;
         Ok(())
@@ -343,6 +348,32 @@ pub fn summary(db: &Db, ns: Option<&str>, days: u32) -> Result<UsageSummary> {
     })
 }
 
+/// Input tokens by part (#131 §7): the provider's input total (new, cached and written) split by
+/// the request's shares of system prompt, tool definitions, conversation and tool results.
+#[derive(Debug, Clone, Default, Serialize, TS)]
+#[ts(export)]
+pub struct InputParts {
+    #[ts(type = "number")]
+    pub system: i64,
+    #[ts(type = "number")]
+    pub tools: i64,
+    #[ts(type = "number")]
+    pub history: i64,
+    #[ts(type = "number")]
+    pub tool_results: i64,
+}
+
+/// Summed per request, so each request is split by its own shares. Requests from before the
+/// split was recorded count as nothing.
+const PARTS: &str = "coalesce(sum((input_tokens + cache_read + cache_write) * system_bytes / nullif(system_bytes + tools_bytes + history_bytes + results_bytes, 0)), 0),
+    coalesce(sum((input_tokens + cache_read + cache_write) * tools_bytes / nullif(system_bytes + tools_bytes + history_bytes + results_bytes, 0)), 0),
+    coalesce(sum((input_tokens + cache_read + cache_write) * history_bytes / nullif(system_bytes + tools_bytes + history_bytes + results_bytes, 0)), 0),
+    coalesce(sum((input_tokens + cache_read + cache_write) * results_bytes / nullif(system_bytes + tools_bytes + history_bytes + results_bytes, 0)), 0)";
+
+fn input_parts(r: &rusqlite::Row, at: usize) -> rusqlite::Result<InputParts> {
+    Ok(InputParts { system: r.get(at)?, tools: r.get(at + 1)?, history: r.get(at + 2)?, tool_results: r.get(at + 3)? })
+}
+
 /// One run: the requests made with one gateway key by one source (an agent, a tool), #131.
 #[derive(Debug, Clone, Serialize, TS)]
 #[ts(export)]
@@ -354,6 +385,7 @@ pub struct UsageRun {
     /// The models it used, most used first.
     pub models: Vec<String>,
     pub totals: UsageTotals,
+    pub parts: InputParts,
 }
 
 /// One model request, for a run's breakdown.
@@ -364,6 +396,7 @@ pub struct UsageRequest {
     pub model: String,
     pub status: u16,
     pub totals: UsageTotals,
+    pub parts: InputParts,
     #[ts(type = "number")]
     pub latency_ms: i64,
 }
@@ -373,7 +406,7 @@ pub fn runs(db: &Db, ns: &str, days: u32, limit: u32) -> Result<Vec<UsageRun>> {
     let since = format!("-{} days", days.clamp(1, 366) - 1);
     db.with(|c| {
         let mut st = c.prepare(&format!(
-            "SELECT key_id, source, min(ts), max(ts), group_concat(model, char(31)), {TOTALS} FROM usage_events
+            "SELECT key_id, source, min(ts), max(ts), group_concat(model, char(31)), {TOTALS}, {PARTS} FROM usage_events
              WHERE ns = ?1 AND ts >= date('now', ?2) GROUP BY key_id, source ORDER BY max(ts) DESC, max(id) DESC LIMIT ?3"
         ))?;
         let rows = st.query_map((ns, &since, limit.min(500)), |r| {
@@ -394,6 +427,7 @@ pub fn runs(db: &Db, ns: &str, days: u32, limit: u32) -> Result<Vec<UsageRun>> {
                 ended: r.get(3)?,
                 models: counts.into_iter().map(|(m, _)| m).collect(),
                 totals: totals(r, 5)?,
+                parts: input_parts(r, 13)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -405,11 +439,18 @@ pub fn run_requests(db: &Db, ns: &str, key_id: &str, source: &str) -> Result<Vec
     let one = "1, status >= 400, input_tokens, output_tokens, cache_write, cache_read, cost_micros, reasoning_tokens";
     db.with(|c| {
         let mut st = c.prepare(&format!(
-            "SELECT * FROM (SELECT id, ts, model, status, latency_ms, {one} FROM usage_events
-             WHERE ns = ?1 AND key_id = ?2 AND source = ?3 ORDER BY id DESC LIMIT 500) ORDER BY id"
+            "SELECT * FROM (SELECT id, ts, model, status, latency_ms, {one}, {PARTS} FROM usage_events
+             WHERE ns = ?1 AND key_id = ?2 AND source = ?3 GROUP BY id ORDER BY id DESC LIMIT 500) ORDER BY id"
         ))?;
         let rows = st.query_map((ns, key_id, source), |r| {
-            Ok(UsageRequest { ts: r.get(1)?, model: r.get(2)?, status: r.get(3)?, latency_ms: r.get(4)?, totals: totals(r, 5)? })
+            Ok(UsageRequest {
+                ts: r.get(1)?,
+                model: r.get(2)?,
+                status: r.get(3)?,
+                latency_ms: r.get(4)?,
+                totals: totals(r, 5)?,
+                parts: input_parts(r, 13)?,
+            })
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     })
@@ -643,6 +684,7 @@ impl Gateway {
             model: e.model.clone(),
             stream: false,
             started: Instant::now(),
+            parts: [0; 4],
         };
         let res = self.http.post(&e.url).headers(headers).body(e.body.clone()).timeout(std::time::Duration::from_secs(60)).send().await;
         let Ok(res) = res else {
@@ -889,6 +931,8 @@ struct Call {
     model: String,
     stream: bool,
     started: Instant,
+    /// The request's input by part, for the token breakdown ([`usage::parts`]).
+    parts: [u64; 4],
 }
 
 impl Call {
@@ -910,7 +954,7 @@ impl Call {
             cost_micros: cost,
             latency_ms: self.started.elapsed().as_millis() as u64,
         };
-        if let Err(e) = record(&self.gw.db, &self.key_id, self.stream, &ev) {
+        if let Err(e) = record(&self.gw.db, &self.key_id, self.stream, self.parts, &ev) {
             tracing::error!(error = %e, "could not record model usage");
         }
         let _ = self.gw.events.send(ev);
@@ -1084,6 +1128,7 @@ async fn judge(
                 model: judge.model.clone(),
                 stream: false,
                 started: Instant::now(),
+                parts: [0; 4],
             };
             let judged = policy::judge_text(rule, call, &gw.http, judge).await;
             let mut meter = Meter::new(if judge.provider == "anthropic" { Format::Anthropic } else { Format::OpenAi }, false);
@@ -1388,6 +1433,7 @@ async fn proxy(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
     let mut model = String::from("unknown");
     let mut stream = false;
     let mut warm_req: Option<(Vec<u8>, Option<Vec<u8>>)> = None;
+    let mut input_parts = [0; 4];
     if let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(&bytes) {
         if let Some(m) = json.get("model").and_then(|m| m.as_str()) {
             model = m.to_string();
@@ -1421,6 +1467,7 @@ async fn proxy(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
         if changed {
             bytes = serde_json::to_vec(&json).unwrap_or_default().into();
         }
+        input_parts = usage::parts(&json);
         // Claude conversations: the cache keep-alive needs to know which one this is (#131).
         if format == Format::Anthropic && parts.method == axum::http::Method::POST && rest == "v1/messages" {
             warm_req = Some((warm::conversation(&json), warm::ping_body(&json)));
@@ -1462,7 +1509,7 @@ async fn proxy(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
         let returned = gw.warm.back(&key_id, &conv, started);
         WarmCandidate { conv, ping, url: url.clone(), headers: kept, returned }
     });
-    let call = Call { gw: gw.clone(), key_id, ns, source, provider: provider.to_string(), model, stream, started };
+    let call = Call { gw: gw.clone(), key_id, ns, source, provider: provider.to_string(), model, stream, started, parts: input_parts };
     if let Some(msg) = decision.block {
         let _ = gw.blocks.send(BudgetBlocked {
             ns: call.ns.clone(),
