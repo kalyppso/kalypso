@@ -68,6 +68,13 @@ export function askNewChat() {
   window.dispatchEvent(new Event("kalypso:new-chat"));
 }
 
+/** Put a message in the Ask box, ready to send: from the setup and the tour (#158). */
+let draftAsked: string | null = null;
+export function askDraft(text: string) {
+  draftAsked = text;
+  window.dispatchEvent(new Event("kalypso:ask-draft"));
+}
+
 /**
  * The namespace's chats. In the desktop app they are stored by the core (#88); the first time,
  * the ones this browser kept are moved over. The preview keeps them in the browser's storage.
@@ -330,6 +337,12 @@ function MasterThread({ master, events, runs, loading, past, toLatest, send: sam
   // Every change to the draft is a beat for the orb.
   const [beat, setBeat] = useState(0);
   const type = (v: string) => { setDraft(v); setBeat((n) => n + 1); };
+  useEffect(() => {
+    const on = () => { if (draftAsked !== null) { type(draftAsked); draftAsked = null; } };
+    on();
+    window.addEventListener("kalypso:ask-draft", on);
+    return () => window.removeEventListener("kalypso:ask-draft", on);
+  }, []);
   const [pending, setPending] = useState<{ text: string; status: string } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const sync = () => syncNamespace(state.ns, dispatch);

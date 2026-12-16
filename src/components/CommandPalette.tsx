@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Bot, Boxes, MessageSquarePlus, Cable, Code2, CornerDownLeft, KanbanSquare, Keyboard, KeyRound, Layers, PanelLeft, Palette, Rows3, ShieldCheck, Sparkles } from "lucide-react";
+import { Bot, Boxes, MessageSquarePlus, Cable, Code2, CornerDownLeft, KanbanSquare, Keyboard, KeyRound, Layers, PanelLeft, Palette, Play, Rows3, ShieldCheck, Sparkles, UserRound } from "lucide-react";
 import type { ViewId } from "../types";
 import { useStore } from "../store";
 import { themePatch, themes } from "../themes";
@@ -7,6 +7,9 @@ import { NAV } from "./Sidebar";
 import { Settings as SettingsIcon } from "lucide-react";
 import { TOOLS } from "../views/Terminal";
 import { askNewChat } from "../views/Chat";
+import { openOnboarding } from "../views/Onboarding";
+import { replayWelcome } from "./VoiceWelcome";
+import { isLive } from "../backend";
 
 interface Command {
   id: string;
@@ -75,7 +78,13 @@ export function CommandPalette() {
     const help = [{
       id: "shortcuts", group: "Help", label: "Keyboard shortcuts", icon: <Keyboard size={16} />,
       run: () => { close(); window.dispatchEvent(new Event("kalypso:shortcuts")); },
-    }];
+    }, {
+      id: "tour", group: "Help", label: "Play the tour", icon: <Play size={16} />,
+      run: () => { close(); replayWelcome(); },
+    }, ...(isLive() ? [{
+      id: "profile", group: "Help", label: "Edit your profile", icon: <UserRound size={16} />,
+      run: () => { close(); openOnboarding(); },
+    }] : [])];
     const misc = [
       { id: "code", group: "Preferences", label: state.showCode ? "Hide code" : "Show code", icon: <Code2 size={16} />, run: () => { dispatch({ type: "showCode", value: !state.showCode }); close(); } },
       { id: "ambient", group: "Preferences", label: state.ambient ? "Turn off ambient background" : "Turn on ambient background", icon: <Sparkles size={16} />, run: () => { dispatch({ type: "ambient", value: !state.ambient }); close(); } },
