@@ -3,17 +3,26 @@
 //! agents behind that key are paused, with the reason in their transcript and a notification.
 //!
 //! Waiting on purpose doesn't count: `kx agent wait`, `plan-wait`, `task-wait` and `sleep`.
+//!
+//! Loops the fixed rule misses (#132): every [`WINDOW`] calls, the namespace's cheap model reads
+//! them and says whether the agent is getting anywhere (`router::progress`).
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 
 /// Identical calls in a row that count as stuck.
 pub const LIMIT: u32 = 6;
+/// Calls the cheap model reads at a time to judge progress.
+pub const WINDOW: usize = 30;
+/// The most of one call it reads.
+const STEP_CHARS: usize = 200;
 
 #[derive(Default)]
 pub struct LoopGuard {
     /// Per gateway key: the last call's fingerprint and how many times in a row it came.
     last: Mutex<HashMap<String, (String, u32)>>,
+    /// Per gateway key: the calls since the last progress check, in short.
+    recent: Mutex<HashMap<String, Vec<String>>>,
 }
 
 /// Commands that wait on purpose and may repeat.
@@ -48,6 +57,26 @@ impl LoopGuard {
         }
         None
     }
+}
+
+impl LoopGuard {
+    /// Note a call for the progress check. Returns the last [`WINDOW`] calls, in short, when
+    /// it's time to check them (and starts collecting again).
+    pub fn window(&self, key: &str, call: &serde_json::Value) -> Option<Vec<String>> {
+        if waits(call) {
+            return None;
+        }
+        let step: String = call.to_string().chars().take(STEP_CHARS).collect();
+        let mut recent = self.recent.lock().unwrap();
+        let steps = recent.entry(key.to_string()).or_default();
+        steps.push(step);
+        (steps.len() >= WINDOW).then(|| std::mem::take(steps))
+    }
+}
+
+/// What the agent and the user are told when the cheap model sees no progress.
+pub fn no_progress(by: &str) -> String {
+    format!("stuck: {by} read its last {WINDOW} steps and saw no progress. Paused so it doesn't keep spending; look at its last steps, then resume or give it new instructions")
 }
 
 /// What the agent and the user are told.
@@ -88,6 +117,19 @@ mod tests {
         let a = json!({"kind": "bash", "command": "ls"});
         let b: serde_json::Value = serde_json::from_str(r#"{"command":"ls","kind":"bash"}"#).unwrap();
         assert_eq!(a.to_string(), b.to_string());
+    }
+
+    #[test]
+    fn every_window_of_calls_goes_to_the_progress_check() {
+        let g = LoopGuard::default();
+        for i in 0..WINDOW - 1 {
+            assert_eq!(g.window("k", &json!({"kind": "bash", "command": format!("cat f{i}")})), None);
+        }
+        assert_eq!(g.window("k", &json!({"kind": "bash", "command": "sleep 5"})), None, "waiting isn't a step");
+        let steps = g.window("k", &json!({"kind": "file_read", "path": "x".repeat(500)})).unwrap();
+        assert_eq!(steps.len(), WINDOW);
+        assert!(steps[0].contains("cat f0") && steps[WINDOW - 1].chars().count() == STEP_CHARS);
+        assert_eq!(g.window("k", &json!({"kind": "bash", "command": "ls"})), None, "starts again");
     }
 
     #[test]
