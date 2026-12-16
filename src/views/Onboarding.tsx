@@ -273,11 +273,14 @@ function Review({ profile, onApplied, onEmpty }: { profile: Profile; onApplied: 
     });
     if (on("caps")) await step("Spending caps", async () => {
       if (profile.monthly) await api.budgetSet(ns, micros(profile.monthly), 0.8);
-      if (profile.daily) await api.budgetRuleCreate(ns, { target: "namespace", period: "day", cap: micros(profile.daily), action: "pause" });
+      const daily = { target: "namespace", period: "day", cap: micros(profile.daily), action: "pause" };
+      // Applying again must not stack a second copy of the same cap.
+      const same = (await api.budgetOverview(ns)).rules.some(({ rule: r }) => r.target === daily.target && r.period === daily.period && r.cap === daily.cap && r.action === daily.action);
+      if (profile.daily && !same) await api.budgetRuleCreate(ns, daily);
     });
     if (on("playbook")) await step("Playbook", async () => {
       const have = (await api.promptList(ns)).find((x) => x.name === PLAYBOOK_NAME);
-      await api.promptSave(ns, { id: have?.id, name: PLAYBOOK_NAME, kind: "instruction", description: "From your setup answers.", content: playbookFor(profile), agents: crewIds });
+      await api.promptSave(ns, { id: have?.id, name: PLAYBOOK_NAME, kind: "instruction", description: "From your setup answers.", content: playbookFor(profile), agents: [...new Set([...(have?.agents ?? []), ...crewIds])] });
     });
     const memory = memoryFor(profile);
     if (on("memory") && memory) await step("Memory note", () => api.memoryAdd(ns, memory, "About the user"));
