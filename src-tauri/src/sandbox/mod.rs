@@ -112,7 +112,8 @@ impl Runtime {
     /// Look for engines that aren't connected: started after KALYPSO, or back after going away.
     /// True when one just connected.
     pub async fn reconnect(&self) -> bool {
-        let found = Self::detect_providers(&self.infos()).await;
+        let have: Vec<ProviderInfo> = self.local().iter().map(|p| p.info()).collect();
+        let found = Self::detect_providers(&have).await;
         let mut list = self.providers.write().unwrap();
         let mut joined = false;
         for p in found {
@@ -159,6 +160,11 @@ impl Runtime {
     }
 
     /// Engines on this machine, the default first.
+    /// How many engines on this machine are connected.
+    pub fn local_count(&self) -> usize {
+        self.local().len()
+    }
+
     fn local(&self) -> Vec<Arc<dyn SandboxProvider>> {
         self.all().into_iter().filter(|p| !p.info().remote).collect()
     }

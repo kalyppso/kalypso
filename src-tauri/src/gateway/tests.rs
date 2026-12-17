@@ -1636,6 +1636,8 @@ async fn server_commands_are_policy_checked_and_prod_waits_for_the_user() {
     let (status, body) = server_exec(&url, &key, "web-1", "uname -s").await;
     assert_eq!((status, body["output"].as_str().unwrap().trim()), (200, "Linux"));
     assert!(asks.try_recv().is_err());
+}
+
 #[test]
 fn runs_group_a_keys_requests_with_their_tokens_and_cost() {
     let db = Db::open_in_memory().unwrap();
@@ -1669,6 +1671,8 @@ fn runs_group_a_keys_requests_with_their_tokens_and_cost() {
     let p = &scout.parts;
     assert_eq!((p.system, p.tools, p.history, p.tool_results), (616, 1848, 3696, 2060));
     assert!(run_requests(&db, "lab", "k1", "scout").unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn the_task_router_rates_with_the_cheap_model_and_is_metered() {
     let e = env().await;

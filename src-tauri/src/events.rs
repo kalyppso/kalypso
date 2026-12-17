@@ -138,14 +138,14 @@ fn spawn_engine_watcher<H: Host>(app: H) {
         loop {
             let state = app.state();
             let rt = &state.rt;
-            let before = rt.infos().len();
+            let before = rt.local_count();
             if rt.available() {
                 rt.disconnect_dead().await;
             }
             let joined = rt.reconnect().await;
             let up = rt.available();
             // One engine came or went while another stays (Docker next to Microsandbox, #48).
-            if was != Some(up) || joined || rt.infos().len() != before {
+            if was != Some(up) || joined || rt.local_count() != before {
                 if let Some(e) = events.take() {
                     e.abort();
                 }
@@ -194,7 +194,7 @@ fn spawn_engine_watcher<H: Host>(app: H) {
                 }
                 was = Some(up);
             }
-            if !rt.infos().iter().any(|i| i.isolation == "container") && may_start_podman {
+            if !rt.infos("").iter().any(|i| i.isolation == "container" && !i.remote) && may_start_podman {
                 may_start_podman = false;
                 if wants(&app, "startPodman") && crate::sandbox::oci::podman_machine_stopped().await {
                     tracing::info!("starting the Podman machine");

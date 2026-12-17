@@ -76,6 +76,7 @@ async fn ask_cheap(
         model: judge.model.clone(),
         stream: false,
         started: Instant::now(),
+        parts: [0; 4],
     };
     let (mut status, mut body) = (502, Vec::new());
     let reply = crate::policy::ask_model(system, data, source, &gw.http, &judge, &mut status, &mut body).await;
