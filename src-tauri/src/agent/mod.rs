@@ -553,12 +553,13 @@ pub async fn continue_from(
 async fn clear_session_cache(db: &Db, rt: &crate::sandbox::Runtime, a: &AgentRecord) -> Result<()> {
     let (ns, id) = (a.ns.as_str(), a.id.as_str());
     if let Some(sb) = &a.sandbox_id {
-        if crate::sandbox::get(db, ns, sb)?.status == "running" {
+        let rec = crate::sandbox::get(db, ns, sb)?;
+        if rec.status == "running" {
             let dir = format!("/work/.kalypso/agents/{id}");
             let files = [format!("{dir}/session"), format!("{dir}/openai-messages.json")];
             let mut cmd = vec!["rm", "-f"];
             cmd.extend(files.iter().map(String::as_str));
-            crate::sandbox::exec(rt, ns, sb, &cmd, false).await?;
+            rt.provider(&rec.runtime)?.exec(ns, sb, &cmd, false).await?;
         }
     }
     Ok(())

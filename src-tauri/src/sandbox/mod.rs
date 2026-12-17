@@ -2,6 +2,8 @@
 //! Engine work goes through a [`SandboxProvider`]; see `provider.rs`.
 
 pub mod host_bridge;
+#[cfg(unix)]
+pub mod microsandbox;
 pub mod oci;
 pub mod provider;
 
@@ -79,37 +81,52 @@ const NO_ENGINE: &str =
     "no Docker or Podman is running. Start one (Podman Desktop, Docker Desktop, or the Podman socket); KALYPSO connects to it on its own.";
 
 impl Runtime {
-    async fn detect_providers() -> Vec<Arc<dyn SandboxProvider>> {
+    /// The providers on this machine, except those already in `have`. Docker/Podman first: the default.
+    async fn detect_providers(have: &[ProviderInfo]) -> Vec<Arc<dyn SandboxProvider>> {
         let mut providers: Vec<Arc<dyn SandboxProvider>> = Vec::new();
-        if let Some(p) = oci::OciProvider::detect().await {
-            providers.push(Arc::new(p));
+        if !have.iter().any(|i| i.isolation == "container") {
+            if let Some(p) = oci::OciProvider::detect().await {
+                providers.push(Arc::new(p));
+            }
+        }
+        #[cfg(unix)]
+        if !have.iter().any(|i| i.kind == microsandbox::KIND) {
+            if let Some(p) = microsandbox::MicrosandboxProvider::detect().await {
+                providers.push(Arc::new(p));
+            }
         }
         providers
     }
 
     pub async fn detect() -> Self {
-        let providers = Self::detect_providers().await;
+        let providers = Self::detect_providers(&[]).await;
         if providers.is_empty() {
             tracing::warn!("no sandbox provider found yet; KALYPSO keeps looking");
         }
         Self::with(providers)
     }
 
-    /// Look for an engine again, if none is connected. True when one just connected.
+    /// Look for engines that aren't connected: started after KALYPSO, or back after going away.
+    /// True when one just connected.
     pub async fn reconnect(&self) -> bool {
-        if self.available() {
-            return false;
-        }
-        let found = Self::detect_providers().await;
-        if found.is_empty() {
-            return false;
-        }
+        let found = Self::detect_providers(&self.infos()).await;
         let mut list = self.providers.write().unwrap();
-        if !list.is_empty() {
-            return false;
+        let mut joined = false;
+        for p in found {
+            let info = p.info();
+            // Connected meanwhile by another caller.
+            if list.iter().any(|q| q.handles(&info.kind)) {
+                continue;
+            }
+            // Docker or Podman stays the default.
+            if info.isolation == "container" {
+                list.insert(0, p);
+            } else {
+                list.push(p);
+            }
+            joined = true;
         }
-        *list = found;
-        true
+        joined
     }
 
     /// Forget the providers that no longer answer, so [`Runtime::reconnect`] looks again.

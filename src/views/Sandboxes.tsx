@@ -108,9 +108,16 @@ function NewSandbox({ onClose }: { onClose: () => void }) {
   // Only shown when there is a choice; with one engine the form stays as it was.
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [provider, setProvider] = useState<string>("");
+  // Microsandbox has no namespace network: offer only what the chosen provider supports.
+  const pick = (kind: string, list = providers) => {
+    const modes = (kind ? list.find((p) => p.kind === kind) : list[0])?.network_modes;
+    setProvider(kind);
+    if (modes) setForm((f) => (modes.includes(f.network) ? f : { ...f, network: "isolated" }));
+  };
   useEffect(() => {
-    if (isLive()) api.sandboxProviders().then(setProviders).catch(() => {});
+    if (isLive()) api.sandboxProviders().then((list) => { setProviders(list); pick("", list); }).catch(() => {});
   }, []);
+  const modes = (provider ? providers.find((p) => p.kind === provider) : providers[0])?.network_modes;
   const engine = useEngine();
   const create = () => {
     if (engineDown(engine)) { toast(engine === "starting" ? "Podman is still starting. Try again in a moment." : "No container engine is connected yet. Start Podman or Docker; KALYPSO connects on its own.", "err"); return; }
@@ -150,8 +157,8 @@ function NewSandbox({ onClose }: { onClose: () => void }) {
       <div className="field-row">
         {providers.length > 1 && (
           <label className="field">Provider
-            <select className="select" value={provider} onChange={(e) => setProvider(e.target.value)}>
-              {providers.map((p, i) => <option key={p.kind} value={i === 0 ? "" : p.kind}>{p.label} ({p.isolation}{p.remote ? ", hosted" : ""})</option>)}
+            <select className="select" value={provider} onChange={(e) => pick(e.target.value)}>
+              {providers.map((p, i) => <option key={p.kind} value={i === 0 ? "" : p.kind}>{p.label} ({p.isolation === "microvm" ? "Strong isolation (microVM)" : p.isolation}{p.remote ? ", hosted" : ""})</option>)}
             </select>
           </label>
         )}
@@ -165,7 +172,9 @@ function NewSandbox({ onClose }: { onClose: () => void }) {
         )}
         <label className="field">Network
           <select className="select" value={form.network} onChange={(e) => set("network", e.target.value as Sandbox["network"])}>
-            <option value="isolated">Isolated (no network)</option><option value="namespace">Namespace only</option><option value="internet">Internet via egress proxy</option>
+            <option value="isolated">Isolated (no network)</option>
+            {(!modes || modes.includes("namespace")) && <option value="namespace">Namespace only</option>}
+            {(!modes || modes.includes("internet")) && <option value="internet">Internet via egress proxy</option>}
           </select>
         </label>
       </div>
