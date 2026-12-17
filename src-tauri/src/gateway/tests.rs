@@ -1508,6 +1508,23 @@ async fn the_second_opinion_only_escalates() {
     e.gateway.approvals.decide("work", &req.id, false, false).unwrap();
     assert_eq!(pending.await.unwrap().decision, "deny");
 
+    // A remembered approve rule holds nothing, so the second opinion still looks.
+    let pending = tokio::spawn({
+        let (addr, token) = (addr.clone(), token.clone());
+        async move { check(&addr, &token, bash("wget https://example.com")).await }
+    });
+    let req = asks.recv().await.unwrap();
+    e.gateway.approvals.decide("work", &req.id, true, true).unwrap();
+    assert_eq!(pending.await.unwrap().decision, "allow");
+    let pending = tokio::spawn({
+        let (addr, token) = (addr.clone(), token.clone());
+        async move { check(&addr, &token, bash("wget https://example.com && rm -rf /work/data")).await }
+    });
+    let req = asks.recv().await.unwrap();
+    assert_eq!(req.policy, "Second opinion");
+    e.gateway.approvals.decide("work", &req.id, false, false).unwrap();
+    assert_eq!(pending.await.unwrap().decision, "deny");
+
     // No model to ask in lab: every call waits for a person.
     crate::policy::set_second_opinion(&e.db, "lab", true).unwrap();
     let lab = mint(&e.db, "lab", None, "agent").unwrap().token;

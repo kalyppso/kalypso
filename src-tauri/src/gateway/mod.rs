@@ -1144,8 +1144,13 @@ pub(crate) async fn decide(
     }
 
     // The cheap model's second opinion (#132), only on calls nothing else blocks or holds (a
-    // secret request always asks): it can add an approval, never lift one.
-    let gated = default_ask.is_some() || hits.iter().any(|h| h.policy.enforcement == "block" || h.policy.enforcement == "approve");
+    // secret request always asks): it can add an approval, never lift one. An approve rule this
+    // key already has a grant for holds nothing, so it doesn't skip the second opinion.
+    let gated = default_ask.is_some()
+        || hits.iter().any(|h| {
+            h.policy.enforcement == "block"
+                || (h.policy.enforcement == "approve" && !policy::granted(&gw.db, &key_id, &h.policy.id).unwrap_or(false))
+        });
     if !gated && policy::second_opinion(&gw.db, &ns).unwrap_or(true) {
         if let Some(reason) = router::second_opinion(gw, &ns, &key_id, &action, &detail).await {
             let policy = policy::Policy {
