@@ -283,7 +283,12 @@ impl Kx {
     }
 
     async fn ask_as(&self, policy_id: &str, what: &str, why: &str) -> std::result::Result<(), Response> {
-        ask_as(&self.gw, &self.me, policy_id, what, why).await
+        ask_as(&self.gw, &self.me, policy_id, what, what, why).await
+    }
+
+    /// Ask, showing `detail` (the full text being approved) under the one-line `what`.
+    async fn ask_detail(&self, what: &str, detail: &str, why: &str) -> std::result::Result<(), Response> {
+        ask_as(&self.gw, &self.me, POLICY_ID, what, detail, why).await
     }
 
     fn agents(&self) -> std::result::Result<Vec<AgentRecord>, Response> {
@@ -350,10 +355,10 @@ impl Kx {
 /// Wait for the user's yes to `what`, asked by `me` (the master agent) in Ask and the app-wide
 /// prompt. A no, or no answer in time, is a 403 with the reason; both are logged and audited.
 pub(super) async fn ask(gw: &Gateway, me: &AgentRecord, what: &str, why: &str) -> std::result::Result<(), Response> {
-    ask_as(gw, me, POLICY_ID, what, why).await
+    ask_as(gw, me, POLICY_ID, what, what, why).await
 }
 
-async fn ask_as(gw: &Gateway, me: &AgentRecord, policy_id: &str, what: &str, why: &str) -> std::result::Result<(), Response> {
+async fn ask_as(gw: &Gateway, me: &AgentRecord, policy_id: &str, what: &str, detail: &str, why: &str) -> std::result::Result<(), Response> {
     let ns = me.ns.clone();
     let synthetic = Policy {
         id: policy_id.into(),
@@ -384,7 +389,7 @@ async fn ask_as(gw: &Gateway, me: &AgentRecord, policy_id: &str, what: &str, why
         rule: POLICY_RULE.into(),
         reason: why.into(),
         source: me.name.clone(),
-        detail: what.into(),
+        detail: detail.into(),
         action: what.into(),
     };
     // Each change is asked for on its own: "don't ask again" doesn't carry over.
@@ -1264,7 +1269,8 @@ async fn playbook_run(cx: &Kx, req: PlaybookRunReq) -> Out {
             p.phases.iter().map(|ph| ph.id.as_str()).collect::<Vec<_>>().join(" > "),
             if gates.is_empty() { String::new() } else { format!("; gates {}", gates.join("; ")) }
         );
-        cx.ask(&what, "a repository's playbook runs only after you approve that version").await?;
+        // The whole text, instructions and rules included: that is what the user approves.
+        cx.ask_detail(&what, &p.content, "a repository's playbook runs only after you approve that version").await?;
         crate::playbook::approve(db, cx.ns(), &p.source, &p.content).map_err(error)?
     };
     let run = crate::playbook::start(db, &rt, cx.ns(), &p, &req.request, req.repo.as_deref().unwrap_or_default(), "kalypso")
