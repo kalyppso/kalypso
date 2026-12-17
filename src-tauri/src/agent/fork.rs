@@ -132,16 +132,25 @@ async fn prepare(
         network: psb.network.clone(),
         provider: Some(psb.runtime.clone()),
     };
-    let sb = sandbox::create(db, rt, ns, spec).await?;
+    let sb = match sandbox::create(db, rt, ns, spec.clone()).await {
+        // A sandbox keeps its name after its agent is deleted: forking under that name again
+        // (or a name sharing its first 35 characters) needs another one.
+        Err(KalypsoError::Conflict(_)) => {
+            let name = format!("{}-{}", spec.name.chars().take(33).collect::<String>(), &child.id[child.id.len().saturating_sub(6)..]);
+            sandbox::create(db, rt, ns, NewSandbox { name, ..spec }).await
+        }
+        r => r,
+    }?;
     *made = Some(sb.id.clone());
     let base = if copy {
+        // The fork's sandbox first, so a failure here leaves the parent's as it was.
+        sandbox::start(db, rt, ns, &sb.id).await?;
         let was = psb.status.clone();
         if was != "running" {
             sandbox::start(db, rt, ns, &psb.id).await?;
         }
-        sandbox::start(db, rt, ns, &sb.id).await?;
         let copied = sandbox::copy_work(db, rt, ns, &psb.id, &sb.id, &[]).await;
-        if was == "stopped" {
+        if was != "running" {
             let _ = sandbox::stop(db, rt, ns, &psb.id).await;
         }
         copied?;
