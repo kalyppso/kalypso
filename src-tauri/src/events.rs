@@ -138,8 +138,14 @@ fn spawn_engine_watcher<H: Host>(app: H) {
         loop {
             let state = app.state();
             let rt = &state.rt;
-            let up = if rt.available() { !rt.disconnect_dead().await } else { rt.reconnect().await || rt.available() };
-            if was != Some(up) {
+            let before = rt.infos().len();
+            if rt.available() {
+                rt.disconnect_dead().await;
+            }
+            let joined = rt.reconnect().await;
+            let up = rt.available();
+            // One engine came or went while another stays (Docker next to Microsandbox, #48).
+            if was != Some(up) || joined || rt.infos().len() != before {
                 if let Some(e) = events.take() {
                     e.abort();
                 }
@@ -163,7 +169,7 @@ fn spawn_engine_watcher<H: Host>(app: H) {
                     Err(e) => tracing::warn!(error = %e, "could not update sandbox statuses"),
                 }
                 // Sandboxes that kept running may hold secrets changed or revoked meanwhile.
-                if up && was == Some(false) {
+                if up && (was == Some(false) || joined) {
                     for n in crate::ns::list(&state.db).unwrap_or_default() {
                         crate::sandbox::redeliver_running(&state.db, &state.vault, rt, &n.id).await;
                     }
@@ -188,7 +194,7 @@ fn spawn_engine_watcher<H: Host>(app: H) {
                 }
                 was = Some(up);
             }
-            if !up && may_start_podman {
+            if !rt.infos().iter().any(|i| i.isolation == "container") && may_start_podman {
                 may_start_podman = false;
                 if wants(&app, "startPodman") && crate::sandbox::oci::podman_machine_stopped().await {
                     tracing::info!("starting the Podman machine");

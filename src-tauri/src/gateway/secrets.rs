@@ -381,7 +381,7 @@ async fn serve(
     let argv: Vec<&str> = req.command.iter().map(String::as_str).collect();
     let env = vec![format!("{}={}", req.name, value.as_str()), format!("HOME=/tmp/.kx-{uid}")];
     // Let the grant's user work in the folder: group-writable, as the agent's own user.
-    let _ = crate::sandbox::exec(&rt, ns, sandbox_id, &["chmod", "-R", "g+rwX", &cwd], false).await;
+    let _ = provider.exec(ns, sandbox_id, &["chmod", "-R", "g+rwX", &cwd], false).await;
     send(serde_json::json!({ "t": "status", "text": format!("Approved: running with {} for up to {}s.", req.name, ttl) })).await;
     // Revoked while it was being set up: don't start it at all.
     if revoked.load(Ordering::SeqCst) {

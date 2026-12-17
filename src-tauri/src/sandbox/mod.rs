@@ -3,6 +3,8 @@
 
 pub mod archive;
 pub mod host_bridge;
+#[cfg(unix)]
+pub mod microsandbox;
 pub mod oci;
 pub mod provider;
 pub mod remote;
@@ -81,38 +83,50 @@ const NO_ENGINE: &str =
     "no Docker or Podman is running. Start one (Podman Desktop, Docker Desktop, or the Podman socket); KALYPSO connects to it on its own.";
 
 impl Runtime {
-    async fn detect_providers() -> Vec<Arc<dyn SandboxProvider>> {
+    /// The providers on this machine, except those already in `have`. Docker/Podman first: the default.
+    async fn detect_providers(have: &[ProviderInfo]) -> Vec<Arc<dyn SandboxProvider>> {
         let mut providers: Vec<Arc<dyn SandboxProvider>> = Vec::new();
-        if let Some(p) = oci::OciProvider::detect().await {
-            providers.push(Arc::new(p));
+        // A server's engine (#72) is no reason to skip the local one.
+        if !have.iter().any(|i| i.isolation == "container" && !i.remote) {
+            if let Some(p) = oci::OciProvider::detect().await {
+                providers.push(Arc::new(p));
+            }
+        }
+        #[cfg(unix)]
+        if !have.iter().any(|i| i.kind == microsandbox::KIND) {
+            if let Some(p) = microsandbox::MicrosandboxProvider::detect().await {
+                providers.push(Arc::new(p));
+            }
         }
         providers
     }
 
     pub async fn detect() -> Self {
-        let providers = Self::detect_providers().await;
+        let providers = Self::detect_providers(&[]).await;
         if providers.is_empty() {
             tracing::warn!("no sandbox provider found yet; KALYPSO keeps looking");
         }
         Self::with(providers)
     }
 
-    /// Look for an engine again, if none is connected. True when one just connected.
+    /// Look for engines that aren't connected: started after KALYPSO, or back after going away.
+    /// True when one just connected.
     pub async fn reconnect(&self) -> bool {
-        if self.available() {
-            return false;
-        }
-        let found = Self::detect_providers().await;
-        if found.is_empty() {
-            return false;
-        }
+        let found = Self::detect_providers(&self.infos()).await;
         let mut list = self.providers.write().unwrap();
-        if list.iter().any(|p| !p.info().remote) {
-            return false;
+        let mut joined = false;
+        for p in found {
+            let info = p.info();
+            // Connected meanwhile by another caller.
+            if list.iter().any(|q| q.handles(&info.kind)) {
+                continue;
+            }
+            // Docker or Podman stays the default; other local engines come before servers' engines.
+            let at = if info.isolation == "container" { 0 } else { list.iter().take_while(|q| !q.info().remote).count() };
+            list.insert(at, p);
+            joined = true;
         }
-        // Local engines first: the first is the default. Servers' engines stay.
-        list.splice(0..0, found);
-        true
+        joined
     }
 
     /// Add an engine on a server (#72), replacing one of the same kind.
@@ -331,6 +345,10 @@ pub fn validate(spec: &NewSandbox) -> Result<()> {
     }
     if spec.image.trim().is_empty() {
         return Err(KalypsoError::Invalid("image is required".into()));
+    }
+    // An image reference, never a flag or a host path: `msb create ./dir` boots that host folder as the root (#48).
+    if spec.image.starts_with(['-', '.', '/', '~']) {
+        return Err(KalypsoError::Invalid("image must be an image reference such as alpine:3.20".into()));
     }
     if !(0.25..=64.0).contains(&spec.cpu) || !(128..=262_144).contains(&spec.mem_mb) {
         return Err(KalypsoError::Invalid("cpu must be 0.25 to 64 and memory 128 MB to 256 GB".into()));
@@ -827,6 +845,9 @@ pub(crate) mod tests {
         assert_eq!(validate(&spec("bad name!")).unwrap_err().code(), "invalid");
         assert_eq!(validate(&NewSandbox { cpu: 0.0, ..spec("x") }).unwrap_err().code(), "invalid");
         assert_eq!(validate(&NewSandbox { network: "host".into(), ..spec("x") }).unwrap_err().code(), "invalid");
+        for image in ["/", "./rootfs", "--net-rule=allow@public", "~/x"] {
+            assert_eq!(validate(&NewSandbox { image: image.into(), ..spec("x") }).unwrap_err().code(), "invalid", "{image}");
+        }
     }
 
     #[tokio::test]
