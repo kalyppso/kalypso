@@ -130,6 +130,8 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
         ipc::secret_grant_revoke,
         ipc::policy_judge,
         ipc::policy_judge_set,
+        ipc::policy_second_opinion,
+        ipc::policy_second_opinion_set,
         ipc::policy_pending,
         ipc::policy_decide,
         ipc::sandbox_providers,

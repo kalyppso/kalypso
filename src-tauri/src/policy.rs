@@ -402,6 +402,21 @@ pub fn set_judge(db: &Db, vault: &Vault, ns: &str, model: &str) -> Result<JudgeS
     judge_status(db, vault, ns)
 }
 
+fn second_opinion_key(ns: &str) -> String {
+    format!("second_opinion.{ns}")
+}
+
+/// Whether the judge's model also looks at calls the rules let through (#132). Off by default:
+/// it sees every call.
+pub fn second_opinion(db: &Db, ns: &str) -> Result<bool> {
+    Ok(db.setting(&second_opinion_key(ns))?.and_then(|v| v.as_bool()).unwrap_or(false))
+}
+
+pub fn set_second_opinion(db: &Db, ns: &str, on: bool) -> Result<()> {
+    db.set_setting(&second_opinion_key(ns), &serde_json::Value::Bool(on))?;
+    db.audit(Some(ns), "user", "policy.second_opinion", if on { "on" } else { "off" })
+}
+
 pub fn judge_status(db: &Db, vault: &Vault, ns: &str) -> Result<JudgeStatus> {
     let model = judge_choice(db, ns)?;
     Ok(match find_judge(db, vault, ns) {

@@ -115,6 +115,20 @@ function JudgeSetting() {
   );
 }
 
+/** The judge's model also looks at calls the rules let through, and can only ask you first (#132). */
+function SecondOpinionSetting() {
+  const { state } = useStore();
+  const toast = useToast();
+  const [on, setOn] = useState<boolean | null>(null);
+  useEffect(() => { setOn(null); api.policySecondOpinion(state.ns).then(setOn).catch(() => {}); }, [state.ns]);
+  const set = (v: boolean) => api.policySecondOpinionSet(state.ns, v).then(() => setOn(v)).catch((e) => toast(errorMessage(e), "err"));
+  return (
+    <Setting title="Second opinion" desc={`The policy judge also reads every call your policies let through in ${state.ns}, and holds for your approval any that may touch secrets or destroy data. It can never allow a call a policy stops. If it can't answer, the call waits for you.`}>
+      <Toggle on={on ?? false} onChange={set} label="Second opinion" />
+    </Setting>
+  );
+}
+
 function Preferences() {
   const { state, dispatch } = useStore();
   const toast = useToast();
@@ -169,6 +183,7 @@ function Preferences() {
           <Toggle on={p.startPodman} onChange={(v) => set({ startPodman: v })} label="Start Podman" />
         </Setting>
         {live && <JudgeSetting />}
+        {live && <SecondOpinionSetting />}
         <Setting title="Refresh model prices" desc="Once a day, download LiteLLM's public price list from GitHub, so new models count toward budgets. Your pricing.toml still wins.">
           <Toggle on={p.refreshPrices} onChange={(v) => set({ refreshPrices: v })} label="Refresh model prices" />
         </Setting>
@@ -542,6 +557,7 @@ const KINDS = [
   { id: "budget.", label: "Budgets" },
   { id: "gateway.", label: "Gateway keys" },
   { id: "terminal.", label: "Terminals" },
+  { id: "decision", label: "Decisions" },
 ];
 
 // Security-relevant actions recorded by the core (src-tauri/src/store). Newest first.

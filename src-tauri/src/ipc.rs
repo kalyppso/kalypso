@@ -493,6 +493,19 @@ pub fn policy_judge_set(s: Core<'_>, ns: String, model: String) -> Result<crate:
     Ok(crate::gateway::judge_status_now(&s.gateway, &ns, st))
 }
 
+/// Whether the judge's model also looks at calls the rules let through (#132).
+#[tauri::command]
+pub fn policy_second_opinion(s: Core<'_>, ns: String) -> Result<bool> {
+    ensure_ns(&s, &ns)?;
+    crate::policy::second_opinion(&s.db, &ns)
+}
+
+#[tauri::command]
+pub fn policy_second_opinion_set(s: Core<'_>, ns: String, on: bool) -> Result<()> {
+    ensure_ns(&s, &ns)?;
+    crate::policy::set_second_opinion(&s.db, &ns, on)
+}
+
 #[tauri::command]
 pub fn policy_pending(s: Core<'_>, ns: String) -> Result<Vec<ApprovalRequest>> {
     ensure_ns(&s, &ns)?;
