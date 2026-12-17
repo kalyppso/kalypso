@@ -1317,6 +1317,8 @@ mod parity {
         ("policy_pending", "kalypso can't see or answer approvals"),
         ("policy_decide", "kalypso can't answer its own approvals"),
         ("sandbox_providers", "container engines on the user's machine"),
+        ("usage_runs", "the Spend page's run detail; insight.spend has the totals"),
+        ("usage_run_requests", "the Spend page's run detail; insight.spend has the totals"),
         ("sandbox_pause", "pausing is the user's brake"),
         ("agent_pause", "pausing is the user's brake"),
         ("agent_resume", "pausing is the user's brake"),

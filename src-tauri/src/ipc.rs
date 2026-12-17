@@ -386,6 +386,20 @@ pub fn usage_summary(s: Core<'_>, ns: Option<String>, days: Option<u32>) -> Resu
     gateway::summary(&s.db, ns.as_deref(), days.unwrap_or(30))
 }
 
+/// The namespace's recent runs with what each cost (#131).
+#[tauri::command]
+pub fn usage_runs(s: Core<'_>, ns: String, days: Option<u32>) -> Result<Vec<gateway::UsageRun>> {
+    ensure_ns(&s, &ns)?;
+    gateway::runs(&s.db, &ns, days.unwrap_or(30), 100)
+}
+
+/// One run's model requests, each with its tokens and cost.
+#[tauri::command]
+pub fn usage_run_requests(s: Core<'_>, ns: String, key_id: String, source: String) -> Result<Vec<gateway::UsageRequest>> {
+    ensure_ns(&s, &ns)?;
+    gateway::run_requests(&s.db, &ns, &key_id, &source)
+}
+
 /// Models with a price in pricing.toml, for picking a downgrade target.
 #[tauri::command]
 pub fn pricing_models(s: Core<'_>) -> Vec<String> {
