@@ -1113,6 +1113,78 @@ pub fn skill_assign(s: Core<'_>, ns: String, id: String, agent_id: String, on: b
     crate::skills::assign(&s.db, &ns, &id, &agent_id, on)
 }
 
+// Playbooks (#135).
+
+#[tauri::command]
+pub fn playbook_list(s: Core<'_>, ns: String) -> Result<Vec<crate::playbook::PlaybookInfo>> {
+    ensure_ns(&s, &ns)?;
+    crate::playbook::list(&s.db, &ns)
+}
+
+#[tauri::command]
+pub fn playbook_save(s: Core<'_>, ns: String, content: String) -> Result<crate::playbook::PlaybookInfo> {
+    ensure_ns(&s, &ns)?;
+    crate::playbook::save(&s.db, &ns, &content)
+}
+
+#[tauri::command]
+pub fn playbook_delete(s: Core<'_>, ns: String, name: String) -> Result<()> {
+    ensure_ns(&s, &ns)?;
+    crate::playbook::delete(&s.db, &ns, &name)
+}
+
+/// The playbooks in a repository's `.kalypso/playbooks/`, each saying whether this version is approved.
+#[tauri::command]
+pub async fn playbook_repo(s: Core<'_>, ns: String, repo: String) -> Result<Vec<crate::playbook::PlaybookInfo>> {
+    ensure_ns(&s, &ns)?;
+    crate::playbook::from_repo(&s.db, &s.vault, &s.github, &ns, &repo).await
+}
+
+/// Approve the exact text the user was shown.
+#[tauri::command]
+pub fn playbook_approve(s: Core<'_>, ns: String, source: String, content: String) -> Result<crate::playbook::PlaybookInfo> {
+    ensure_ns(&s, &ns)?;
+    crate::playbook::approve(&s.db, &ns, &source, &content)
+}
+
+#[tauri::command]
+pub async fn playbook_start(
+    s: Core<'_>,
+    ns: String,
+    source: String,
+    name: String,
+    request: String,
+    repo: Option<String>,
+) -> Result<crate::playbook::PlaybookRun> {
+    ensure_ns(&s, &ns)?;
+    let p = crate::playbook::resolve(&s.db, &s.vault, &s.github, &ns, &source, &name).await?;
+    let run = crate::playbook::start(&s.db, &s.rt, &ns, &p, &request, repo.as_deref().unwrap_or_default(), "user").await?;
+    crate::playbook::wake(&s.db, &s.board, &ns).await;
+    s.board.changed(&ns);
+    Ok(run)
+}
+
+#[tauri::command]
+pub fn playbook_runs(s: Core<'_>, ns: String) -> Result<Vec<crate::playbook::PlaybookRun>> {
+    ensure_ns(&s, &ns)?;
+    crate::playbook::runs(&s.db, &ns)
+}
+
+#[tauri::command]
+pub async fn playbook_stop(s: Core<'_>, ns: String, id: String) -> Result<crate::playbook::PlaybookRun> {
+    ensure_ns(&s, &ns)?;
+    crate::playbook::stop(&s.db, &s.board, &ns, &id, "you").await
+}
+
+/// A Claude Code subagent file as a new agent, on the model the user picks.
+#[tauri::command]
+pub async fn playbook_import_role(s: Core<'_>, ns: String, content: String, model: String) -> Result<crate::agent::AgentRecord> {
+    ensure_ns(&s, &ns)?;
+    let a = crate::playbook::import_role(&s.db, &s.rt, &ns, &content, &model).await?;
+    s.agents.announce(&ns, &a.id);
+    Ok(a)
+}
+
 /// Give one agent a prompt (persona or instruction), or take it away.
 #[tauri::command]
 pub fn prompt_assign(s: Core<'_>, ns: String, id: String, agent_id: String, on: bool) -> Result<()> {

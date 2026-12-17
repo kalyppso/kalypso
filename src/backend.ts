@@ -24,6 +24,8 @@ import type { SecretGrant } from "./bindings/SecretGrant";
 import type { AgentEvent } from "./bindings/AgentEvent";
 import type { AgentPatch } from "./bindings/AgentPatch";
 import type { AgentRecord } from "./bindings/AgentRecord";
+import type { PlaybookInfo } from "./bindings/PlaybookInfo";
+import type { PlaybookRun } from "./bindings/PlaybookRun";
 import type { AgentRun } from "./bindings/AgentRun";
 import type { AgentUpdate } from "./bindings/AgentUpdate";
 import type { AgentDelta } from "./bindings/AgentDelta";
@@ -202,6 +204,15 @@ export const api = {
   skillDelete: (ns: string, id: string) => invoke<void>("skill_delete", { ns, id }),
   skillAssign: (ns: string, id: string, agentId: string, on: boolean) => invoke<Skill>("skill_assign", { ns, id, agentId, on }),
   promptAssign: (ns: string, id: string, agentId: string, on: boolean) => invoke<void>("prompt_assign", { ns, id, agentId, on }),
+  playbookList: (ns: string) => invoke<PlaybookInfo[]>("playbook_list", { ns }),
+  playbookSave: (ns: string, content: string) => invoke<PlaybookInfo>("playbook_save", { ns, content }),
+  playbookDelete: (ns: string, name: string) => invoke<void>("playbook_delete", { ns, name }),
+  playbookRepo: (ns: string, repo: string) => invoke<PlaybookInfo[]>("playbook_repo", { ns, repo }),
+  playbookApprove: (ns: string, source: string, content: string) => invoke<PlaybookInfo>("playbook_approve", { ns, source, content }),
+  playbookStart: (ns: string, source: string, name: string, request: string, repo?: string) => invoke<PlaybookRun>("playbook_start", { ns, source, name, request, repo }),
+  playbookRuns: (ns: string) => invoke<PlaybookRun[]>("playbook_runs", { ns }),
+  playbookStop: (ns: string, id: string) => invoke<PlaybookRun>("playbook_stop", { ns, id }),
+  playbookImportRole: (ns: string, content: string, model: string) => invoke<AgentRecord>("playbook_import_role", { ns, content, model }),
   taskList: (ns: string) => invoke<TaskRecord[]>("task_list", { ns }),
   planList: (ns: string, since: string, until: string) => invoke<Plan[]>("plan_list", { ns, since, until }),
   taskActivity: (ns: string, id: string) => invoke<AgentEvent[]>("task_activity", { ns, id }),

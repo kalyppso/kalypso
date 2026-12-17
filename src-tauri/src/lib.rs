@@ -22,6 +22,7 @@ pub mod metrics;
 pub mod ns;
 pub mod ns_guard;
 pub mod ops;
+pub mod playbook;
 pub mod policy;
 pub mod prompts;
 pub mod providers;
@@ -200,6 +201,15 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
         ipc::skill_save,
         ipc::skill_delete,
         ipc::skill_assign,
+        ipc::playbook_list,
+        ipc::playbook_save,
+        ipc::playbook_delete,
+        ipc::playbook_repo,
+        ipc::playbook_approve,
+        ipc::playbook_start,
+        ipc::playbook_runs,
+        ipc::playbook_stop,
+        ipc::playbook_import_role,
         ipc::prompt_assign,
         ipc::mcp_save,
         ipc::mcp_delete,
@@ -305,6 +315,8 @@ pub async fn boot(dir: &std::path::Path) -> std::result::Result<AppState, Box<dy
     // The Board (#20) hands queued tasks to agents and moves them along as they answer.
     let board = task::Board::new(db.clone(), agents.clone());
     board.spawn();
+    // Playbook runs (#135) follow the Board, and pick up where they were after a restart.
+    playbook::spawn(db.clone(), board.clone());
     // The master agent manages the others through the gateway.
     gw.set_agents(agents.clone());
     gw.set_board(board.clone());
