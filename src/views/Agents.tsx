@@ -856,6 +856,7 @@ function ForkAgent({ agent: a, onClose, onForked }: { agent: Agent; onClose: () 
   useEffect(() => { if (runner) api.agentSessionTurns(state.ns, a.id).then(setTurns).catch(() => setTurns([])); }, [state.ns, a.id]);
 
   const fork = async () => {
+    if (saving) return;
     const n = name.trim();
     const ok = check({
       name: !n ? "Give the fork a name."
@@ -993,7 +994,7 @@ function ForkChanges({ agent: a, parent, onClose }: { agent: Agent; parent: Agen
           ))}
         </ul>
       )}
-      <ModalActions onCancel={onClose} onConfirm={() => picked.length && !applying && void apply()} confirm={applying ? "Applying…" : `Apply ${picked.length || ""} to ${parent.name}`.replace("  ", " ")} />
+      <ModalActions onCancel={onClose} onConfirm={() => applying ? undefined : picked.length ? void apply() : toast("Pick the files to apply first.", "warn")} confirm={applying ? "Applying…" : `Apply ${picked.length || ""} to ${parent.name}`.replace("  ", " ")} />
     </Modal>
   );
 }
