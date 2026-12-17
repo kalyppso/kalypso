@@ -147,12 +147,13 @@ fn header<'a>(seen: &'a Seen, name: &str) -> Option<&'a str> {
 #[tokio::test]
 async fn swaps_the_virtual_key_and_meters_json() {
     let mut e = env().await;
-    let token = mint(&e.db, "work", None, "laptop").unwrap().token;
+    let minted = mint(&e.db, "work", None, "laptop").unwrap();
+    let token = minted.token;
     let res = reqwest::Client::new()
         .post(format!("{}/anthropic/v1/messages?beta=true", e.gw))
         .header("x-api-key", &token)
         .header("anthropic-version", "2023-06-01")
-        .json(&serde_json::json!({"model": "claude-opus-5-5", "max_tokens": 16, "messages": []}))
+        .json(&serde_json::json!({"model": "claude-opus-5-5", "max_tokens": 16, "system": "be brief", "messages": []}))
         .send()
         .await
         .unwrap();
@@ -177,6 +178,10 @@ async fn swaps_the_virtual_key_and_meters_json() {
     assert_eq!(s.by_day.len(), 1);
     assert_eq!((s.by_day_source[0].source.as_str(), s.by_day_source[0].cost_micros), ("laptop", 6_000_000));
     assert_eq!(summary(&e.db, Some("lab"), 30).unwrap().totals.requests, 0);
+    // The only input was the system prompt, so all of it is counted there.
+    let req = &run_requests(&e.db, "work", &minted.key.id, "laptop").unwrap()[0];
+    let t = &req.totals;
+    assert_eq!((req.parts.system, req.parts.history), (t.input_tokens + t.cache_read + t.cache_write, 0));
     let _ = &e.vault;
 }
 
@@ -1542,7 +1547,9 @@ fn runs_group_a_keys_requests_with_their_tokens_and_cost() {
                (datetime('now','-2 minutes'), 'work', 'k1', 'scout', 'anthropic', 'claude-sonnet-5-5', 200, 1, 20, 80, 100, 4000, 3000, 1, 700, 30),
                (datetime('now','-2 minutes'), 'work', 'k1', 'scout', 'anthropic', 'claude-haiku-5-5', 429, 0, 0, 0, 0, 0, 0, 1, 50, 0),
                (datetime('now','-1 minutes'), 'work', 'k2', 'builder', 'openai', 'gpt-5.6', 200, 1, 10, 10, 0, 0, 500, 1, 300, 0),
-               (datetime('now','-1 minutes'), 'lab', 'k3', 'other', 'openai', 'gpt-5.6', 200, 1, 10, 10, 0, 0, 500, 1, 300, 0);",
+               (datetime('now','-1 minutes'), 'lab', 'k3', 'other', 'openai', 'gpt-5.6', 200, 1, 10, 10, 0, 0, 500, 1, 300, 0);
+             UPDATE usage_events SET system_bytes = 100, tools_bytes = 300, history_bytes = 600 WHERE id = 1;
+             UPDATE usage_events SET system_bytes = 100, tools_bytes = 300, history_bytes = 600, results_bytes = 1000 WHERE id = 2;",
         )?;
         Ok(())
     })
@@ -1556,6 +1563,11 @@ fn runs_group_a_keys_requests_with_their_tokens_and_cost() {
     let reqs = run_requests(&db, "work", "k1", "scout").unwrap();
     assert_eq!(reqs.iter().map(|r| r.totals.cost_micros).collect::<Vec<_>>(), [20000, 3000, 0], "in order");
     assert_eq!((reqs[2].status, reqs[2].totals.errors), (429, 1));
+    // Each request's input (4100, then 4120 tokens) split by its own shares, then summed.
+    let p = &reqs[1].parts;
+    assert_eq!((p.system, p.tools, p.history, p.tool_results), (206, 618, 1236, 2060));
+    let p = &scout.parts;
+    assert_eq!((p.system, p.tools, p.history, p.tool_results), (616, 1848, 3696, 2060));
     assert!(run_requests(&db, "lab", "k1", "scout").unwrap().is_empty());
 #[tokio::test]
 async fn the_task_router_rates_with_the_cheap_model_and_is_metered() {

@@ -59,6 +59,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0037_cache_warmth.sql"),
     include_str!("migrations/0038_chat_answers.sql"),
     include_str!("migrations/0039_task_tiering.sql"),
+    include_str!("migrations/0046_input_parts.sql"),
 ];
 
 #[derive(Debug, Clone, Serialize, TS)]

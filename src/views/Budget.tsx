@@ -8,6 +8,7 @@ import type { WarmReport } from "../bindings/WarmReport";
 import type { UsageRun } from "../bindings/UsageRun";
 import type { UsageRequest } from "../bindings/UsageRequest";
 import type { UsageTotals } from "../bindings/UsageTotals";
+import type { InputParts } from "../bindings/InputParts";
 import { Card } from "@astryxdesign/core/Card";
 import { HStack, VStack, StackItem } from "@astryxdesign/core/Layout";
 import { Heading, Text } from "@astryxdesign/core/Text";
@@ -532,12 +533,19 @@ const tokens = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 
 const when = (ts: string) => new Date(ts.replace(" ", "T") + "Z").toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 const share = (part: number, whole: number) => (whole ? Math.round((part / whole) * 100) : 0);
 
-/** Input as new, read from cache and written to cache; output with its thinking share. */
-function TokenCells({ t }: { t: UsageTotals }) {
+/** Input as new, read from cache and written to cache, and by part; output with its thinking share. */
+function TokenCells({ t, parts }: { t: UsageTotals; parts: InputParts }) {
   const input = t.input_tokens + t.cache_read + t.cache_write;
+  const split = ([["system", parts.system], ["tools", parts.tools], ["history", parts.history], ["tool results", parts.tool_results]] as const)
+    .filter(([, n]) => n > 0).map(([k, n]) => `${k} ${tokens(n)}`).join(" · ");
+  // Writing nearly the whole input on every request means something early in it keeps changing.
+  const rewritten = t.requests >= 3 && t.cache_write > 0 && t.cache_write >= input * 0.8;
   return (
     <>
-      <td className="mono">{tokens(input)}<div className="faint small">{share(t.cache_read, input)}% cached{t.cache_write ? ` · ${tokens(t.cache_write)} written` : ""}</div></td>
+      <td className="mono">{tokens(input)}<div className="faint small">{share(t.cache_read, input)}% cached{t.cache_write ? ` · ${tokens(t.cache_write)} written` : ""}</div>
+        {split && <div className="faint small">{split}</div>}
+        {rewritten && <div className="small" style={{ color: "var(--warn)" }}>Cache rewritten on almost every request</div>}
+      </td>
       <td className="mono">{tokens(t.output_tokens)}{t.reasoning_tokens > 0 && <div className="faint small">{share(t.reasoning_tokens, t.output_tokens)}% thinking</div>}</td>
     </>
   );
@@ -575,7 +583,7 @@ function RecentRuns({ ns }: { ns: string }) {
                 <td><div style={{ fontWeight: 500 }}>{r.source}</div><div className="faint small">{r.models.join(", ")}</div></td>
                 <td className="faint">{when(r.ended)}</td>
                 <td className="mono">{t.requests}{t.errors > 0 && <div className="faint small">{t.errors} failed</div>}</td>
-                <TokenCells t={t} />
+                <TokenCells t={t} parts={r.parts} />
                 <td className="mono">{usd(dollars(t.cost_micros))}{t.requests > 1 && <div className="faint small">{usd(dollars(t.cost_micros / t.requests))} each</div>}</td>
               </tr>,
               open === id && requests.map((q, i) => (
@@ -583,7 +591,7 @@ function RecentRuns({ ns }: { ns: string }) {
                   <td className="small" style={{ paddingLeft: 28 }}>{q.model}{q.status >= 400 && ` · failed (${q.status})`}</td>
                   <td className="small">{when(q.ts)}</td>
                   <td className="small mono">{(q.latency_ms / 1000).toFixed(1)}s</td>
-                  <TokenCells t={q.totals} />
+                  <TokenCells t={q.totals} parts={q.parts} />
                   <td className="small mono">{usd(dollars(q.totals.cost_micros))}</td>
                 </tr>
               )),
