@@ -463,7 +463,10 @@ fn parse_sums(out: &str) -> std::collections::BTreeMap<String, String> {
     out.lines()
         .filter_map(|l| {
             let (hash, path) = l.split_once("  ./")?;
-            (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then(|| (path.to_string(), hash.to_string()))
+            // The names come from inside the sandbox; one that climbs out of /work (a newline in a
+            // name can forge a line where sha256sum doesn't escape it) is never a /work file.
+            let inside = !path.starts_with('/') && !path.split('/').any(|c| c == "..");
+            (inside && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then(|| (path.to_string(), hash.to_string()))
         })
         .collect()
 }
@@ -583,7 +586,7 @@ pub(crate) mod tests {
     #[test]
     fn sums_parse_into_paths() {
         let h = "a".repeat(64);
-        let out = format!("{h}  ./src/main.rs\n\\{h}  ./odd\\nname\n{h}  ./two  spaces\nsha256sum: x: Permission denied\n");
+        let out = format!("{h}  ./src/main.rs\n\\{h}  ./odd\\nname\n{h}  ./two  spaces\n{h}  ./../etc/passwd\n{h}  ./a/../../b\nsha256sum: x: Permission denied\n");
         let m = parse_sums(&out);
         assert_eq!(m.keys().map(String::as_str).collect::<Vec<_>>(), ["src/main.rs", "two  spaces"]);
     }
