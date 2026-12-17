@@ -1314,6 +1314,8 @@ mod parity {
         ("policy_events", "the rule log, on the Rules page"),
         ("policy_judge", "which model judges the rules, in Settings"),
         ("policy_judge_set", "kalypso can't pick who judges it"),
+        ("policy_second_opinion", "whether calls get a second opinion, in Settings"),
+        ("policy_second_opinion_set", "kalypso can't turn off a check on itself"),
         ("policy_pending", "kalypso can't see or answer approvals"),
         ("policy_decide", "kalypso can't answer its own approvals"),
         ("sandbox_providers", "container engines on the user's machine"),

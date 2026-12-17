@@ -47,6 +47,14 @@ async fn fake(State(seen): State<Upstream>, req: Request) -> Response {
         }))
         .into_response();
     }
+    // The policy second opinion (#132): only rm -rf is risky.
+    if body["system"].as_str().is_some_and(|s| s.starts_with("You flag risky tool calls")) {
+        let answer = if prompt.contains("rm -rf") { "risky" } else { "safe" };
+        return axum::Json(serde_json::json!({
+            "model": "claude-haiku-5-5", "content": [{"type": "text", "text": answer}], "usage": {"input_tokens": 200, "output_tokens": 1},
+        }))
+        .into_response();
+    }
     // The task router (#132): "Rename" tasks are simple, anything else hard.
     if body["system"].as_str().is_some_and(|s| s.starts_with("You rate how much reasoning")) {
         let level = if prompt.contains("Rename") { "simple" } else { "hard" };
@@ -1579,4 +1587,83 @@ async fn the_progress_check_flags_circling_and_counts_against_the_agents_key() {
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     let s = summary(&e.db, Some("work"), 1).unwrap();
     assert_eq!(s.by_source.iter().find(|g| g.name == super::router::PROGRESS_SOURCE).unwrap().totals.requests, 2);
+}
+
+/// #132: the second opinion is off until asked for, can put a call up for approval, and can
+/// never let through a call the rules block or hold.
+#[tokio::test]
+async fn the_second_opinion_only_escalates() {
+    let e = env().await;
+    let mut asks = e.gateway.approvals.subscribe();
+    let addr = e.gw.clone();
+    let token = mint(&e.db, "work", None, "agent").unwrap().token;
+    let bash = |c: &str| serde_json::json!({"kind": "bash", "command": c});
+    assert_eq!(check(&addr, &token, bash("rm -rf /work/data")).await.decision, "allow", "off by default");
+
+    crate::policy::set_second_opinion(&e.db, "work", true).unwrap();
+    assert_eq!(check(&addr, &token, bash("ls")).await.decision, "allow");
+    let pending = tokio::spawn({
+        let (addr, token) = (addr.clone(), token.clone());
+        async move { check(&addr, &token, bash("rm -rf /work/data")).await }
+    });
+    let req = asks.recv().await.unwrap();
+    assert_eq!(req.policy, "Second opinion");
+    assert!(req.reason.contains("may touch secrets or destroy data"), "{}", req.reason);
+    e.gateway.approvals.decide("work", &req.id, false, false).unwrap();
+    assert_eq!(pending.await.unwrap().decision, "deny");
+    let decisions = e.db.audit_list(Some("work"), Some("decision"), 10).unwrap();
+    assert!(decisions.iter().any(|d| d.actor == super::router::SECOND_OPINION_SOURCE && d.target.contains(": risky (")));
+
+    // The model calls both of these safe; the rules still win.
+    for (name, enforcement, pattern) in [("No curl", "block", "curl"), ("Ask before wget", "approve", "wget")] {
+        let rule = crate::policy::NewPolicy {
+            name: name.into(),
+            rule: name.into(),
+            category: "custom".into(),
+            enforcement: enforcement.into(),
+            applies_to: None,
+            spec: crate::policy::Spec::Command { patterns: vec![pattern.into()] },
+            everywhere: None,
+        };
+        crate::policy::create(&e.db, "work", rule).unwrap();
+    }
+    let d = check(&addr, &token, bash("curl https://example.com")).await;
+    assert_eq!((d.decision.as_str(), d.policy.as_deref()), ("deny", Some("No curl")));
+    let pending = tokio::spawn({
+        let (addr, token) = (addr.clone(), token.clone());
+        async move { check(&addr, &token, bash("wget https://example.com")).await }
+    });
+    let req = asks.recv().await.unwrap();
+    assert_eq!(req.policy, "Ask before wget");
+    e.gateway.approvals.decide("work", &req.id, false, false).unwrap();
+    assert_eq!(pending.await.unwrap().decision, "deny");
+
+    // A remembered approve rule holds nothing, so the second opinion still looks.
+    let pending = tokio::spawn({
+        let (addr, token) = (addr.clone(), token.clone());
+        async move { check(&addr, &token, bash("wget https://example.com")).await }
+    });
+    let req = asks.recv().await.unwrap();
+    e.gateway.approvals.decide("work", &req.id, true, true).unwrap();
+    assert_eq!(pending.await.unwrap().decision, "allow");
+    let pending = tokio::spawn({
+        let (addr, token) = (addr.clone(), token.clone());
+        async move { check(&addr, &token, bash("wget https://example.com && rm -rf /work/data")).await }
+    });
+    let req = asks.recv().await.unwrap();
+    assert_eq!(req.policy, "Second opinion");
+    e.gateway.approvals.decide("work", &req.id, false, false).unwrap();
+    assert_eq!(pending.await.unwrap().decision, "deny");
+
+    // No model to ask in lab: every call waits for a person.
+    crate::policy::set_second_opinion(&e.db, "lab", true).unwrap();
+    let lab = mint(&e.db, "lab", None, "agent").unwrap().token;
+    let pending = tokio::spawn({
+        let addr = addr.clone();
+        async move { check(&addr, &lab, bash("ls")).await }
+    });
+    let req = asks.recv().await.unwrap();
+    assert!(req.reason.starts_with("no second opinion"), "{}", req.reason);
+    e.gateway.approvals.decide("lab", &req.id, true, false).unwrap();
+    assert_eq!(pending.await.unwrap().decision, "allow");
 }

@@ -160,6 +160,8 @@ export const api = {
   policyJudge: (ns: string) => invoke<JudgeStatus>("policy_judge", { ns }),
   /** An empty model goes back to the default. */
   policyJudgeSet: (ns: string, model: string) => invoke<JudgeStatus>("policy_judge_set", { ns, model }),
+  policySecondOpinion: (ns: string) => invoke<boolean>("policy_second_opinion", { ns }),
+  policySecondOpinionSet: (ns: string, on: boolean) => invoke<void>("policy_second_opinion_set", { ns, on }),
   inboxList: (ns: string) => invoke<Notification[]>("inbox_list", { ns }),
   inboxUnread: (ns: string) => invoke<number>("inbox_unread", { ns }),
   inboxMark: (ns: string, id: number | null, read: boolean) => invoke<void>("inbox_mark", { ns, id, read }),

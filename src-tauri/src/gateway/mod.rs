@@ -1220,6 +1220,31 @@ pub(crate) async fn decide(
         hits.sort_by_key(|h| policy::rank(&h.policy.enforcement));
     }
 
+    // The cheap model's second opinion (#132), only on calls nothing else blocks or holds (a
+    // secret request always asks): it can add an approval, never lift one. An approve rule this
+    // key already has a grant for holds nothing, so it doesn't skip the second opinion.
+    let gated = default_ask.is_some()
+        || hits.iter().any(|h| {
+            h.policy.enforcement == "block"
+                || (h.policy.enforcement == "approve" && !policy::granted(&gw.db, &key_id, &h.policy.id).unwrap_or(false))
+        });
+    if !gated && policy::second_opinion(&gw.db, &ns).unwrap_or(true) {
+        if let Some(reason) = router::second_opinion(gw, &ns, &key_id, &action, &detail).await {
+            let policy = policy::Policy {
+                id: "second-opinion".into(),
+                ns: ns.clone(),
+                name: "Second opinion".into(),
+                rule: "Calls the cheap model thinks may touch secrets or destroy data wait for your approval.".into(),
+                category: "custom".into(),
+                enforcement: "approve".into(),
+                applies_to: None,
+                enabled: true,
+                spec: policy::Spec::Text,
+            };
+            hits.push(policy::Hit { policy, reason });
+        }
+    }
+
     if let Some(h) = hits.iter().find(|h| h.policy.enforcement == "block") {
         log(&h.policy, "blocked");
         return Err(deny(&h.policy, format!("Blocked by policy \"{}\": {}. {}", h.policy.name, h.reason, h.policy.rule)));
