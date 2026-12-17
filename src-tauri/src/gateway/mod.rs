@@ -42,6 +42,7 @@ pub mod kx;
 pub mod links;
 pub mod loops;
 pub mod secrets;
+pub mod servers;
 pub mod sessions;
 pub mod tasks;
 pub mod warm;
@@ -682,6 +683,8 @@ impl Gateway {
         Router::new()
             .route("/_kalypso/secrets/run", post(secrets::run))
             .route("/_kalypso/git/credential", post(git::credential))
+            .route("/_kalypso/servers", get(servers::list))
+            .route("/_kalypso/servers/exec", post(servers::exec))
             .route("/_kalypso/github/{*path}", axum::routing::any(git::api))
             .route("/_kalypso/agents", get(agents::list).post(agents::create))
             .route("/_kalypso/agents/{name}", get(agents::show).delete(agents::remove))
@@ -1064,6 +1067,8 @@ pub(crate) struct DefaultAsk {
     pub name: String,
     pub rule: String,
     pub reason: String,
+    /// One of the policy categories, shown with the approval.
+    pub category: &'static str,
 }
 
 /// Run `call` past the namespace's policies, asking the user where needed.
@@ -1180,13 +1185,15 @@ pub(crate) async fn decide(
     }
     // Nothing decided it: secret requests still need a yes.
     if let Some(d) = default_ask {
-        if hits.is_empty() && !policy::granted(&gw.db, &key_id, &d.policy_id).unwrap_or(false) {
+        // Unless a policy already asked: a warning alone isn't a yes.
+        let asked = hits.iter().any(|h| h.policy.enforcement == "approve");
+        if !asked && !policy::granted(&gw.db, &key_id, &d.policy_id).unwrap_or(false) {
             let synthetic = policy::Policy {
                 id: d.policy_id.clone(),
                 ns: ns.clone(),
                 name: d.name.clone(),
                 rule: d.rule.clone(),
-                category: "secrets".into(),
+                category: d.category.into(),
                 enforcement: "approve".into(),
                 applies_to: None,
                 enabled: true,

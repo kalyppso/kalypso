@@ -332,6 +332,7 @@ async fn serve(
         name: "Secret request".into(),
         rule: "Commands that need an on-request secret run only after you approve them.".into(),
         reason: format!("{} wants {}", source, req.name),
+        category: "secrets",
     };
     if let Err(denied) = super::decide(gw, key_id, ns, source, &call, Some(ask)).await {
         let _ = gw.db.audit(Some(ns), source, "secret.deny", target);
