@@ -190,8 +190,13 @@ pub fn local(db: &Db) -> Option<Arc<Model>> {
 /// Download the model files, each checked against its pinned SHA-256 before it is kept.
 async fn fetch(dir: &Path) -> Result<()> {
     tokio::fs::create_dir_all(dir).await?;
-    let http = reqwest::Client::new();
     let net = |e: reqwest::Error| KalypsoError::Invalid(format!("embedding model download: {e}"));
+    // A stalled connection must fail, or FETCHING stays set and no download is tried again until restart.
+    let http = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(net)?;
     for (name, sha) in FILES {
         let path = dir.join(name);
         if path.is_file() {
