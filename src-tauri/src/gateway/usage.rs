@@ -33,6 +33,10 @@ pub fn parts(json: &Value) -> [u64; 4] {
         p[0] += json.get(k).map_or(0, size);
     }
     p[1] = json.get("tools").map_or(0, size);
+    // Responses also takes `input` as a plain string: that is the conversation.
+    if let Some(s) = json.get("input").filter(|v| v.is_string()) {
+        p[2] += size(s);
+    }
     let turns = json.get("messages").or_else(|| json.get("input")).and_then(Value::as_array);
     for m in turns.into_iter().flatten() {
         let role = m.get("role").and_then(Value::as_str);
@@ -231,6 +235,8 @@ mod tests {
         let r = serde_json::json!({"instructions":"s","input":[{"type":"function_call_output","call_id":"c","output":"o"}]});
         let p = parts(&r);
         assert_eq!((p[0] > 0, p[2], p[3] > 0), (true, 0, true));
+        let p = parts(&serde_json::json!({"instructions":"s","input":"hello"}));
+        assert!(p[0] > 0 && p[2] > 0, "{p:?}");
     }
 
     #[test]
