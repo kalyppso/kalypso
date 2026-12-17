@@ -8,7 +8,7 @@
 //!   where local ones get theirs, so model keys stay here and calls are metered and budgeted.
 //! - **Namespaces:** a server belongs to one namespace, and its engine serves only that one.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -79,7 +79,7 @@ pub async fn attach(db: &Db, vault: &Vault, rt: &Runtime, srv: &Server) -> Resul
 #[cfg(unix)]
 fn engine_client(session: &Arc<crate::ssh::Session>, remote: String, id: &str) -> Result<bollard::Docker> {
     // A random folder only this user can open: whoever opens the socket drives the server's engine.
-    static DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
+    static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     let dir = match DIR.get() {
         Some(d) => d,
         None => {
