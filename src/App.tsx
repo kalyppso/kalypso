@@ -40,6 +40,7 @@ import { Inbox } from "./views/Inbox";
 import { SettingsView } from "./views/Settings";
 import { UpdateNotice } from "./components/UpdateNotice";
 import { Setup } from "./views/Setup";
+import { Onboarding } from "./views/Onboarding";
 
 const views: Record<ViewId, () => JSX.Element> = {
   chat: Chat,
@@ -274,6 +275,7 @@ export function App() {
       <ApprovalPrompt />
       <UpdateNotice />
       <Setup />
+      <Onboarding />
     </>
     </AstryxLook>
   );
