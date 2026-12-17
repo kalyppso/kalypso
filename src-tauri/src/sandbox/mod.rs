@@ -1,6 +1,7 @@
 //! Sandboxes: KALYPSO's records and rules, independent of the engine.
 //! Engine work goes through a [`SandboxProvider`]; see `provider.rs`.
 
+pub mod archive;
 pub mod host_bridge;
 pub mod oci;
 pub mod provider;

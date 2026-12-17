@@ -820,13 +820,27 @@ impl SandboxProvider for OciProvider {
             return Err(KalypsoError::Runtime("exec unexpectedly detached".into()));
         };
         // Bytes go straight from one tar to the other; the writer's messages are drained alongside.
+        // Picked files come from a sandbox whose agent controls its tar: they are held and
+        // checked before the other side unpacks them (see `super::archive`).
+        let checked = !paths.is_empty();
         let forward = async {
             let mut err = String::new();
+            let mut held = Vec::new();
             while let Some(chunk) = r_out.next().await {
                 match chunk.map_err(rt_err)? {
+                    LogOutput::StdOut { message } if checked => {
+                        if held.len() + message.len() > super::archive::MAX_BYTES {
+                            return Err(KalypsoError::Invalid("the picked files are over 512 MB; copy them another way".into()));
+                        }
+                        held.extend_from_slice(&message);
+                    }
                     LogOutput::StdOut { message } => w_in.write_all(&message).await?,
                     other => err.push_str(&other.to_string()),
                 }
+            }
+            if checked {
+                super::archive::check(&held, paths)?;
+                w_in.write_all(&held).await?;
             }
             w_in.shutdown().await?;
             Ok::<_, KalypsoError>(err)
