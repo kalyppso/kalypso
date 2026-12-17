@@ -45,9 +45,14 @@ branch: string | null,
 master: boolean, 
 /**
  * How hard the model thinks: "low", "medium", "high", "xhigh" or "max"; empty for the
- * model's own default. Fixed for a run, because changing it mid-conversation breaks the cache.
+ * model's own default, or "auto": each Board task in a new conversation, at the effort its
+ * rating picks (#132). Fixed for a run, because changing it mid-conversation breaks the cache.
  */
 effort: string, 
+/**
+ * With effort "auto", the effort picked for the current task; empty for the model's default.
+ */
+effort_now: string, 
 /**
  * Agent-scoped secrets granted to it (secret ids), delivered to its sandbox.
  */
@@ -55,4 +60,8 @@ secrets: Array<string>,
 /**
  * "user" (made in the app) or "kalypso" (made by the master agent), like `Task::created_by`.
  */
-created_by: string, };
+created_by: string, 
+/**
+ * The agent it was forked from (#102), while that one exists.
+ */
+forked_from: string | null, };

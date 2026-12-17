@@ -289,7 +289,7 @@ pub fn new_id(prefix: &str) -> String {
     format!("{prefix}-{}", to_hex(&b))
 }
 
-fn to_hex(bytes: &[u8]) -> String {
+pub(crate) fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 

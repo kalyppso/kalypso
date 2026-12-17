@@ -6,6 +6,7 @@
 //! pauses them when the gateway refuses their sandbox for budget. Every start is a
 //! run with its own transcript.
 
+pub mod fork;
 pub mod master;
 pub mod runtime;
 pub mod session;
@@ -52,12 +53,17 @@ pub struct AgentRecord {
     /// The namespace's master agent: the one you talk to, which manages the others (see `master`).
     pub master: bool,
     /// How hard the model thinks: "low", "medium", "high", "xhigh" or "max"; empty for the
-    /// model's own default. Fixed for a run, because changing it mid-conversation breaks the cache.
+    /// model's own default, or "auto": each Board task in a new conversation, at the effort its
+    /// rating picks (#132). Fixed for a run, because changing it mid-conversation breaks the cache.
     pub effort: String,
+    /// With effort "auto", the effort picked for the current task; empty for the model's default.
+    pub effort_now: String,
     /// Agent-scoped secrets granted to it (secret ids), delivered to its sandbox.
     pub secrets: Vec<String>,
     /// "user" (made in the app) or "kalypso" (made by the master agent), like `Task::created_by`.
     pub created_by: String,
+    /// The agent it was forked from (#102), while that one exists.
+    pub forked_from: Option<String>,
     /// Its first task (`command`, on the model runtimes) has been delivered in this conversation.
     #[serde(skip)]
     #[ts(skip)]
@@ -169,7 +175,7 @@ pub struct AgentEvent {
 const RUNTIMES: &[&str] = &["command", "claude-sdk", "claude-code", "openai-compat"];
 const RESTARTS: &[&str] = &["never", "on-failure", "always"];
 const COLS: &str =
-    "id, ns, name, role, runtime, model, sandbox_id, command, max_turns, restart, max_restarts, status, status_reason, created_at, repo, repo_account, branch, master, effort,\n     (SELECT group_concat(secret_id) FROM agent_secrets WHERE agent_id = agents.id), created_by, task_sent";
+    "id, ns, name, role, runtime, model, sandbox_id, command, max_turns, restart, max_restarts, status, status_reason, created_at, repo, repo_account, branch, master, effort,\n     (SELECT group_concat(secret_id) FROM agent_secrets WHERE agent_id = agents.id), created_by, task_sent, effort_now,\n     (SELECT parent_id FROM agent_forks WHERE agent_id = agents.id)";
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<AgentRecord> {
     Ok(AgentRecord {
@@ -195,6 +201,8 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<AgentRecord> {
         secrets: r.get::<_, Option<String>>(19)?.map(|s| s.split(',').map(str::to_string).collect()).unwrap_or_default(),
         created_by: r.get(20)?,
         task_sent: r.get(21)?,
+        effort_now: r.get(22)?,
+        forked_from: r.get(23)?,
     })
 }
 
@@ -281,13 +289,29 @@ pub fn runtime_for_model(model: &str) -> &'static str {
 
 /// Reasoning effort levels; which ones a model accepts is up to the provider (#138).
 pub const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+/// The effort that is picked per Board task by rating it (#132).
+pub const AUTO_EFFORT: &str = "auto";
+
+impl AgentRecord {
+    /// The effort its runner uses: the one picked for the current task when it is "auto".
+    pub fn effort_in_use(&self) -> &str {
+        if self.effort == AUTO_EFFORT {
+            &self.effort_now
+        } else {
+            &self.effort
+        }
+    }
+}
 
 fn check_effort(runtime: &str, effort: &str) -> Result<()> {
     if effort.is_empty() {
         return Ok(());
     }
-    if !EFFORTS.contains(&effort) {
-        return Err(KalypsoError::Invalid(format!("effort must be one of {}, or empty for the model's default", EFFORTS.join(", "))));
+    if !EFFORTS.contains(&effort) && effort != AUTO_EFFORT {
+        return Err(KalypsoError::Invalid(format!(
+            "effort must be one of {}, {AUTO_EFFORT}, or empty for the model's default",
+            EFFORTS.join(", ")
+        )));
     }
     if runtime == "command" {
         return Err(KalypsoError::Invalid("a command agent has no model to set the effort of".into()));
@@ -553,12 +577,13 @@ pub async fn continue_from(
 async fn clear_session_cache(db: &Db, rt: &crate::sandbox::Runtime, a: &AgentRecord) -> Result<()> {
     let (ns, id) = (a.ns.as_str(), a.id.as_str());
     if let Some(sb) = &a.sandbox_id {
-        if crate::sandbox::get(db, ns, sb)?.status == "running" {
+        let rec = crate::sandbox::get(db, ns, sb)?;
+        if rec.status == "running" {
             let dir = format!("/work/.kalypso/agents/{id}");
             let files = [format!("{dir}/session"), format!("{dir}/openai-messages.json")];
             let mut cmd = vec!["rm", "-f"];
             cmd.extend(files.iter().map(String::as_str));
-            crate::sandbox::exec(rt, ns, sb, &cmd, false).await?;
+            rt.provider(&rec.runtime)?.exec(ns, sb, &cmd, false).await?;
         }
     }
     Ok(())
@@ -569,6 +594,14 @@ pub fn delete(db: &Db, ns: &str, id: &str) -> Result<()> {
     let a = get(db, ns, id)?;
     db.with(|c| Ok(c.execute("DELETE FROM agents WHERE id = ?1", [id])?))?;
     db.audit(Some(ns), "user", "agent.delete", &a.name)
+}
+
+/// Record the effort picked for an "auto" agent's current task (#132).
+pub(crate) fn set_effort_now(db: &Db, id: &str, effort: &str) -> Result<()> {
+    db.with(|c| {
+        c.execute("UPDATE agents SET effort_now = ?2 WHERE id = ?1", (id, effort))?;
+        Ok(())
+    })
 }
 
 /// Record whether the agent's first task has been delivered in its current conversation.

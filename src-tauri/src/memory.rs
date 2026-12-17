@@ -5,8 +5,9 @@
 //! - **Small at start:** a run isn't given every memory. It gets an index: a one-line abstract
 //!   and an id per memory, the most relevant to its task first, capped in size. The agent recalls
 //!   the full text when it needs it (`kx memory recall QUERY|ID`).
-//! - **Recall:** SQLite's full-text index (FTS5, BM25 ranking), which finds exact names, paths and
-//!   error codes. Semantic search with a local embedding model is the next step (#129).
+//! - **Recall:** hybrid. SQLite's full-text index (FTS5, BM25 ranking) finds exact names, paths
+//!   and error codes; the local embedding model ([`crate::embed`]) finds memories by meaning with
+//!   no shared words. The two rankings are merged by reciprocal rank fusion.
 //! - **Clean writes:** saving something close to a memory the agent can already see updates that
 //!   memory instead of adding a near-copy (the Mem0 pattern), so the store stays short.
 
@@ -24,6 +25,12 @@ const SAME: f64 = 0.7;
 /// The index a run starts with: at most this many entries and characters.
 const INDEX_ENTRIES: usize = 30;
 const INDEX_CHARS: usize = 3_000;
+/// How close in meaning (cosine) a memory must be to count as a semantic match. Measured on
+/// potion-base-8M: related question and memory pairs score about 0.3 to 0.4, unrelated ones
+/// under 0.25 (see `real_model_recalls_by_meaning`).
+const MEANING_MIN: f32 = 0.28;
+/// Reciprocal rank fusion's constant: the usual 60, so neither ranking's top dominates.
+const RRF_K: f64 = 60.0;
 
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
 #[ts(export)]
@@ -167,7 +174,63 @@ pub fn recall(db: &Db, ns: &str, viewer: Viewer, query: &str, limit: usize) -> R
     Ok(found)
 }
 
+/// Hybrid search: keywords (BM25) and, once the local model is there, meaning; merged by
+/// reciprocal rank fusion, so a memory either one finds is in.
 fn search(db: &Db, ns: &str, viewer: Viewer, text: &str, limit: usize) -> Result<Vec<Memory>> {
+    let limit = limit.clamp(1, 50);
+    let words = keyword(db, ns, viewer, text, limit)?;
+    let Some(model) = crate::embed::local(db) else { return Ok(words) };
+    Ok(fuse([words, semantic(db, &model, ns, viewer, text, limit)?], limit))
+}
+
+fn fuse(rankings: [Vec<Memory>; 2], limit: usize) -> Vec<Memory> {
+    let mut scored: Vec<(f64, Memory)> = Vec::new();
+    for ranking in rankings {
+        for (rank, m) in ranking.into_iter().enumerate() {
+            let s = 1.0 / (RRF_K + rank as f64 + 1.0);
+            match scored.iter_mut().find(|(_, x)| x.id == m.id) {
+                Some(e) => e.0 += s,
+                None => scored.push((s, m)),
+            }
+        }
+    }
+    // Stable: on a tie the keyword match stays first.
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    scored.into_iter().take(limit).map(|(_, m)| m).collect()
+}
+
+/// Memories close in meaning to `text`, closest first. Vectors missing or made by another model
+/// are made first, so only vectors from the current model are compared.
+fn semantic(db: &Db, model: &crate::embed::Model, ns: &str, viewer: Viewer, text: &str, limit: usize) -> Result<Vec<Memory>> {
+    let Some(q) = model.embed(text) else { return Ok(vec![]) };
+    let (sees, me) = viewer.sees();
+    db.with(|c| {
+        let stale: Vec<(String, String, String)> = c
+            .prepare("SELECT id, text, abstract FROM memories WHERE ns = ?1 AND embedding_model IS NOT ?2")?
+            .query_map((ns, crate::embed::MODEL), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (id, text, summary) in stale {
+            // No known word: an empty vector, which matches nothing and isn't retried.
+            let v = model.embed(&format!("{summary}\n{text}")).map(|v| crate::embed::to_blob(&v)).unwrap_or_default();
+            c.execute("UPDATE memories SET embedding = ?1, embedding_model = ?2 WHERE id = ?3", (v, crate::embed::MODEL, &id))?;
+        }
+        let sql = format!("SELECT {COLS}, m.embedding FROM memories m WHERE m.ns = ?1 AND ({sees}) AND m.embedding_model = ?2")
+            .replace("?9", "?3");
+        let mut st = c.prepare(&sql)?;
+        let mut hits = Vec::new();
+        for r in st.query_map(rusqlite::params![ns, crate::embed::MODEL, me], |r| Ok((row(r)?, r.get::<_, Vec<u8>>(9)?)))? {
+            let (m, v) = r?;
+            let s = crate::embed::cosine(&q, &v);
+            if s >= MEANING_MIN {
+                hits.push((s, m));
+            }
+        }
+        hits.sort_by(|a, b| b.0.total_cmp(&a.0));
+        Ok(hits.into_iter().take(limit).map(|(_, m)| m).collect())
+    })
+}
+
+fn keyword(db: &Db, ns: &str, viewer: Viewer, text: &str, limit: usize) -> Result<Vec<Memory>> {
     let Some(q) = fts_query(text) else { return Ok(vec![]) };
     let (sees, me) = viewer.sees();
     db.with(|c| {
@@ -177,7 +240,7 @@ fn search(db: &Db, ns: &str, viewer: Viewer, text: &str, limit: usize) -> Result
         )
         .replace("?9", "?4");
         let mut st = c.prepare(&sql)?;
-        let rows = st.query_map(rusqlite::params![q, ns, limit.clamp(1, 50) as i64, me], row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let rows = st.query_map(rusqlite::params![q, ns, limit as i64, me], row)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     })
 }
@@ -211,7 +274,7 @@ pub fn remember(db: &Db, ns: &str, agent: Option<(&str, &str)>, text: &str, abou
     if let Some((_, m)) = close {
         db.with(|c| {
             c.execute(
-                "UPDATE memories SET text = ?1, abstract = ?2, updated_at = CURRENT_TIMESTAMP, source = ?3 WHERE id = ?4",
+                "UPDATE memories SET text = ?1, abstract = ?2, updated_at = CURRENT_TIMESTAMP, source = ?3, embedding_model = NULL WHERE id = ?4",
                 (text, &summary, source, &m.id),
             )?;
             Ok(())
@@ -238,7 +301,7 @@ pub fn edit(db: &Db, ns: &str, viewer: Viewer, id: &str, text: &str, about: Opti
     let summary = about.map(|a| a.trim()).filter(|a| !a.is_empty()).map(abstract_of).unwrap_or_else(|| abstract_of(text));
     db.with(|c| {
         c.execute(
-            "UPDATE memories SET text = ?1, abstract = ?2, updated_at = CURRENT_TIMESTAMP WHERE id = ?3 AND ns = ?4",
+            "UPDATE memories SET text = ?1, abstract = ?2, updated_at = CURRENT_TIMESTAMP, embedding_model = NULL WHERE id = ?3 AND ns = ?4",
             (text, &summary, id, ns),
         )?;
         Ok(())
@@ -448,6 +511,74 @@ mod tests {
         assert_eq!(deploy[0].summary, "Deploy day", "porter stemming finds deploy from deploys");
         assert_eq!(recall(&db, "work", Viewer::Agent("a2"), &deploy[0].id, 5).unwrap()[0].id, deploy[0].id);
         assert!(recall(&db, "work", Viewer::Agent("a2"), "  ", 5).unwrap().is_empty());
+    }
+
+    /// A store on disk with the tiny test model where the real one would be downloaded.
+    fn db_with_model() -> (tempfile::TempDir, Db) {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open(&tmp.path().join("kalypso.db")).unwrap();
+        db.with(|c| {
+            Ok(c.execute_batch(
+                "INSERT INTO namespaces (id, name) VALUES ('work','work');
+                 INSERT INTO agents (id, ns, name, runtime) VALUES ('a1','work','scout','command'), ('a2','work','coder','command');",
+            )?)
+        })
+        .unwrap();
+        crate::embed::tests::write_tiny_model(&crate::embed::dir_for(&db).unwrap());
+        (tmp, db)
+    }
+
+    #[test]
+    fn recall_finds_by_meaning_and_by_exact_name() {
+        let (_tmp, db) = db_with_model();
+        let rel = remember(&db, "work", Some(("a1", "scout")), "Releases go through the tag workflow.", None, false).unwrap().memory;
+        remember(&db, "work", None, "Postgres is the database.", None, false).unwrap();
+        remember(&db, "work", None, "The billing tests need STRIPE_TEST_KEY from the vault.", None, false).unwrap();
+        remember(&db, "work", Some(("a1", "scout")), "I ship on Fridays.", None, true).unwrap();
+        let hits = recall(&db, "work", Viewer::Agent("a2"), "how do we deploy", 5).unwrap();
+        assert_eq!(hits.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["Releases go through the tag workflow."], "no shared word");
+        assert!(recall(&db, "work", Viewer::Agent("a2"), "STRIPE_TEST_KEY", 5).unwrap()[0].text.contains("STRIPE_TEST_KEY"));
+        assert_eq!(recall(&db, "work", Viewer::Agent("a1"), "deploy", 5).unwrap().len(), 2, "its own private memory too");
+        // An edit drops the old vector: the memory is found by its new meaning only.
+        edit(&db, "work", Viewer::User, &rel.id, "Lunch is at noon.", None, "user").unwrap();
+        assert!(recall(&db, "work", Viewer::Agent("a2"), "deploy", 5).unwrap().is_empty());
+        // Vectors from another model are never compared: they are made again first.
+        db.with(|c| Ok(c.execute("UPDATE memories SET embedding = x'00', embedding_model = 'other'", [])?)).unwrap();
+        assert_eq!(recall(&db, "work", Viewer::User, "postgres database", 5).unwrap()[0].text, "Postgres is the database.");
+        let stale: i64 = db
+            .with(
+                |c| Ok(c.query_row("SELECT COUNT(*) FROM memories WHERE embedding_model IS NOT ?1", [crate::embed::MODEL], |r| r.get(0))?),
+            )
+            .unwrap();
+        assert_eq!(stale, 0);
+    }
+
+    /// With the real model: `KALYPSO_EMBED_DIR=<dir with model.safetensors and tokenizer.json>
+    /// cargo test --lib memory::tests::real_model -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs the downloaded model"]
+    fn real_model_recalls_by_meaning() {
+        let dir = std::path::PathBuf::from(std::env::var("KALYPSO_EMBED_DIR").expect("KALYPSO_EMBED_DIR"));
+        let m = crate::embed::Model::load(&dir).unwrap();
+        let mems = [
+            "Releases go through the tag workflow in .github/workflows/release.yml.",
+            "The billing tests need STRIPE_TEST_KEY from the vault.",
+            "Ana prefers short pull request descriptions.",
+            "The API runs on port 8080 in development.",
+            "Postgres is the main database; migrations live in db/migrations.",
+            "Use pnpm, never npm, in this repository.",
+        ];
+        let top = |q: &str| {
+            let qv = m.embed(q).unwrap();
+            mems.iter()
+                .map(|t| (crate::embed::cosine(&qv, &crate::embed::to_blob(&m.embed(t).unwrap())), *t))
+                .max_by(|a, b| a.0.total_cmp(&b.0))
+                .unwrap()
+        };
+        let (score, best) = top("how do we deploy");
+        assert!(best == mems[0] && score >= MEANING_MIN, "{score} {best}");
+        assert!(top("which package manager").0 >= MEANING_MIN);
+        assert!(top("what is for lunch").0 < MEANING_MIN);
     }
 
     #[test]

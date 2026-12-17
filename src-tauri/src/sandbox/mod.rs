@@ -1,9 +1,13 @@
 //! Sandboxes: KALYPSO's records and rules, independent of the engine.
 //! Engine work goes through a [`SandboxProvider`]; see `provider.rs`.
 
+pub mod archive;
 pub mod host_bridge;
+#[cfg(unix)]
+pub mod microsandbox;
 pub mod oci;
 pub mod provider;
+pub mod remote;
 
 use std::sync::Arc;
 
@@ -79,41 +83,94 @@ const NO_ENGINE: &str =
     "no Docker or Podman is running. Start one (Podman Desktop, Docker Desktop, or the Podman socket); KALYPSO connects to it on its own.";
 
 impl Runtime {
-    async fn detect_providers() -> Vec<Arc<dyn SandboxProvider>> {
+    /// The providers on this machine, except those already in `have`. Docker/Podman first: the default.
+    async fn detect_providers(have: &[ProviderInfo]) -> Vec<Arc<dyn SandboxProvider>> {
         let mut providers: Vec<Arc<dyn SandboxProvider>> = Vec::new();
-        if let Some(p) = oci::OciProvider::detect().await {
-            providers.push(Arc::new(p));
+        // A server's engine (#72) is no reason to skip the local one.
+        if !have.iter().any(|i| i.isolation == "container" && !i.remote) {
+            if let Some(p) = oci::OciProvider::detect().await {
+                providers.push(Arc::new(p));
+            }
+        }
+        #[cfg(unix)]
+        if !have.iter().any(|i| i.kind == microsandbox::KIND) {
+            if let Some(p) = microsandbox::MicrosandboxProvider::detect().await {
+                providers.push(Arc::new(p));
+            }
         }
         providers
     }
 
     pub async fn detect() -> Self {
-        let providers = Self::detect_providers().await;
+        let providers = Self::detect_providers(&[]).await;
         if providers.is_empty() {
             tracing::warn!("no sandbox provider found yet; KALYPSO keeps looking");
         }
         Self::with(providers)
     }
 
-    /// Look for an engine again, if none is connected. True when one just connected.
+    /// Look for engines that aren't connected: started after KALYPSO, or back after going away.
+    /// True when one just connected.
     pub async fn reconnect(&self) -> bool {
-        if self.available() {
-            return false;
-        }
-        let found = Self::detect_providers().await;
-        if found.is_empty() {
-            return false;
-        }
+        let have: Vec<ProviderInfo> = self.local().iter().map(|p| p.info()).collect();
+        let found = Self::detect_providers(&have).await;
         let mut list = self.providers.write().unwrap();
-        if !list.is_empty() {
-            return false;
+        let mut joined = false;
+        for p in found {
+            let info = p.info();
+            // Connected meanwhile by another caller.
+            if list.iter().any(|q| q.handles(&info.kind)) {
+                continue;
+            }
+            // Docker or Podman stays the default; other local engines come before servers' engines.
+            let at = if info.isolation == "container" { 0 } else { list.iter().take_while(|q| !q.info().remote).count() };
+            list.insert(at, p);
+            joined = true;
         }
-        *list = found;
-        true
+        joined
+    }
+
+    /// Add an engine on a server (#72), replacing one of the same kind.
+    pub fn add_remote(&self, p: Arc<dyn SandboxProvider>) {
+        let kind = p.info().kind;
+        let mut list = self.providers.write().unwrap();
+        list.retain(|q| q.info().kind != kind);
+        list.push(p);
+    }
+
+    /// Whether the engine on a server (`server:<id>`) is connected.
+    pub fn has_remote(&self, kind: &str) -> bool {
+        self.all().iter().any(|p| p.info().remote && p.handles(kind))
+    }
+
+    /// Drop the engine on a server, when it was removed or its session ended.
+    pub fn remove_remote(&self, kind: &str) {
+        self.providers.write().unwrap().retain(|p| !(p.info().remote && p.handles(kind)));
+    }
+
+    /// The provider holding sandbox `id`, for callers without its record: one of `ns`'s servers
+    /// if it has the container, else the default. Costs nothing when `ns` has no server connected.
+    async fn holder(&self, ns: &str, id: &str) -> Result<Arc<dyn SandboxProvider>> {
+        for p in self.all().into_iter().filter(|p| p.info().remote && p.serves(ns)) {
+            if p.status(ns, id).await.is_ok() {
+                return Ok(p);
+            }
+        }
+        self.default_provider()
+    }
+
+    /// Engines on this machine, the default first.
+    /// How many engines on this machine are connected.
+    pub fn local_count(&self) -> usize {
+        self.local().len()
+    }
+
+    fn local(&self) -> Vec<Arc<dyn SandboxProvider>> {
+        self.all().into_iter().filter(|p| !p.info().remote).collect()
     }
 
     /// Forget the providers that no longer answer, so [`Runtime::reconnect`] looks again.
-    /// True when that leaves none. One slow answer isn't an engine that's gone: ask twice.
+    /// True when that leaves no local one. One slow answer isn't an engine that's gone: ask twice.
     pub async fn disconnect_dead(&self) -> bool {
         let mut dead = Vec::new();
         for p in self.all() {
@@ -126,7 +183,7 @@ impl Runtime {
         }
         let mut list = self.providers.write().unwrap();
         list.retain(|p| !dead.iter().any(|d| Arc::ptr_eq(p, d)));
-        list.is_empty()
+        !list.iter().any(|p| !p.info().remote)
     }
 
     pub fn none() -> Self {
@@ -143,7 +200,7 @@ impl Runtime {
 
     /// Kind of the default provider ("docker", "podman", …), or "none".
     pub fn kind(&self) -> String {
-        self.all().first().map(|p| p.info().kind).unwrap_or_else(|| "none".into())
+        self.local().first().map(|p| p.info().kind).unwrap_or_else(|| "none".into())
     }
 
     pub fn starting(&self) -> bool {
@@ -162,27 +219,32 @@ impl Runtime {
         self.kind()
     }
 
+    /// Whether an engine on this machine is connected.
     pub fn available(&self) -> bool {
-        !self.providers.read().unwrap().is_empty()
+        !self.local().is_empty()
     }
 
-    pub fn infos(&self) -> Vec<ProviderInfo> {
-        self.all().iter().map(|p| p.info()).collect()
+    /// The providers `ns` may use: this machine's, then its own servers'.
+    pub fn infos(&self, ns: &str) -> Vec<ProviderInfo> {
+        self.all().iter().filter(|p| p.serves(ns)).map(|p| p.info()).collect()
     }
 
     fn default_provider(&self) -> Result<Arc<dyn SandboxProvider>> {
-        self.all().first().cloned().ok_or_else(|| KalypsoError::Runtime(NO_ENGINE.into()))
+        self.local().first().cloned().ok_or_else(|| KalypsoError::Runtime(NO_ENGINE.into()))
     }
 
     /// The provider that owns sandboxes of this kind.
     pub fn provider(&self, kind: &str) -> Result<Arc<dyn SandboxProvider>> {
+        if let Some(p) = self.all().into_iter().find(|p| p.handles(kind)) {
+            return Ok(p);
+        }
+        if kind.starts_with(crate::servers::SERVER_KIND) {
+            return Err(KalypsoError::Runtime("KALYPSO isn't connected to that server's container engine right now".into()));
+        }
         if !self.available() {
             return Err(KalypsoError::Runtime(NO_ENGINE.into()));
         }
-        self.all()
-            .into_iter()
-            .find(|p| p.handles(kind))
-            .ok_or_else(|| KalypsoError::Runtime(format!("the {kind} provider isn't available on this machine")))
+        Err(KalypsoError::Runtime(format!("the {kind} provider isn't available on this machine")))
     }
 
     /// The Docker client, when a Docker/Podman provider is present. Engine-specific test checks only.
@@ -200,7 +262,13 @@ impl Runtime {
             return Err(self.default_provider().err().unwrap());
         }
         for p in self.all() {
-            p.prepare_namespace(ns).await?;
+            match p.prepare_namespace(ns).await {
+                // A server that doesn't answer is prepared when it's used.
+                Err(e) if p.info().remote => {
+                    tracing::warn!(ns, provider = %p.info().label, error = %e, "could not prepare namespace network")
+                }
+                r => r?,
+            }
         }
         Ok(())
     }
@@ -217,7 +285,8 @@ impl Runtime {
         if !self.available() {
             return Err(self.default_provider().err().unwrap());
         }
-        let streams = self.all().iter().map(|p| p.watch()).collect::<Result<Vec<_>>>()?;
+        // Servers' engines are watched on their own (`remote::watch`): they come and go.
+        let streams = self.local().iter().map(|p| p.watch()).collect::<Result<Vec<_>>>()?;
         Ok(stream::select_all(streams).boxed())
     }
 }
@@ -282,6 +351,10 @@ pub fn validate(spec: &NewSandbox) -> Result<()> {
     }
     if spec.image.trim().is_empty() {
         return Err(KalypsoError::Invalid("image is required".into()));
+    }
+    // An image reference, never a flag or a host path: `msb create ./dir` boots that host folder as the root (#48).
+    if spec.image.starts_with(['-', '.', '/', '~']) {
+        return Err(KalypsoError::Invalid("image must be an image reference such as alpine:3.20".into()));
     }
     if !(0.25..=64.0).contains(&spec.cpu) || !(128..=262_144).contains(&spec.mem_mb) {
         return Err(KalypsoError::Invalid("cpu must be 0.25 to 64 and memory 128 MB to 256 GB".into()));
@@ -435,10 +508,39 @@ pub async fn attach(db: &Db, rt: &Runtime, ns: &str, id: &str, name: &str, bytes
     Ok(path)
 }
 
-/// Run a command in a sandbox of the default provider and collect its output.
-/// Code that has the record uses its provider directly.
+/// Run a command in a sandbox and collect its output. Code that has the record uses its provider directly.
 pub async fn exec(rt: &Runtime, ns: &str, id: &str, cmd: &[&str], detach: bool) -> Result<(i64, String)> {
-    rt.default_provider()?.exec(ns, id, cmd, detach).await
+    rt.holder(ns, id).await?.exec(ns, id, cmd, detach).await
+}
+
+/// Copy files from one sandbox's `/work` into another's (see [`SandboxProvider::copy_work`]).
+pub async fn copy_work(db: &Db, rt: &Runtime, ns: &str, from: &str, to: &str, paths: &[String]) -> Result<()> {
+    let rec = get(db, ns, from)?;
+    get(db, ns, to)?;
+    provider_for(rt, &rec)?.copy_work(ns, from, to, paths).await
+}
+
+/// Every regular file in the sandbox's `/work` and its sha256, but KALYPSO's own `.kalypso` folder.
+pub async fn work_files(rt: &Runtime, ns: &str, id: &str) -> Result<std::collections::BTreeMap<String, String>> {
+    let script = "cd /work && find . -path ./.kalypso -prune -o -type f -print0 | xargs -0 -r sha256sum";
+    let (code, out) = exec(rt, ns, id, &["sh", "-c", script], false).await?;
+    if code != 0 {
+        return Err(KalypsoError::Runtime(format!("could not list /work: {}", out.trim())));
+    }
+    Ok(parse_sums(&out))
+}
+
+/// `sha256sum` lines ("<hash>  ./<path>") as path → hash. Names it had to escape are skipped.
+fn parse_sums(out: &str) -> std::collections::BTreeMap<String, String> {
+    out.lines()
+        .filter_map(|l| {
+            let (hash, path) = l.split_once("  ./")?;
+            // The names come from inside the sandbox; one that climbs out of /work (a newline in a
+            // name can forge a line where sha256sum doesn't escape it) is never a /work file.
+            let inside = !path.starts_with('/') && !path.split('/').any(|c| c == "..");
+            (inside && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then(|| (path.to_string(), hash.to_string()))
+        })
+        .collect()
 }
 
 pub const SECRETS_DIR: &str = "/run/kalypso/secrets";
@@ -480,7 +582,7 @@ pub async fn redeliver_running(db: &Db, vault: &Vault, rt: &Runtime, ns: &str) {
 
 /// The sandbox's address on its namespace network, if it is attached to one.
 pub async fn namespace_ip(rt: &Runtime, ns: &str, id: &str) -> Result<Option<String>> {
-    rt.default_provider()?.address(ns, id).await
+    rt.holder(ns, id).await?.address(ns, id).await
 }
 
 /// Sandboxes deleted here while their engine was away: (provider kind, namespace, id).
@@ -521,6 +623,8 @@ pub async fn reconcile(db: &Db, rt: &Runtime) -> Result<Vec<SandboxStatusEvent>>
     for ns in crate::ns::list(db)? {
         for sb in list(db, &ns.id)? {
             let status = match provider_for(rt, &sb) {
+                // An unreachable server isn't a stopped sandbox: ask it again once it's back.
+                Err(_) if sb.runtime.starts_with(crate::servers::SERVER_KIND) => continue,
                 Err(_) if ["running", "paused"].contains(&sb.status.as_str()) => "stopped",
                 Err(_) => continue,
                 Ok(p) => match p.status(&ns.id, &sb.id).await {
@@ -552,6 +656,14 @@ pub fn apply_event(db: &Db, ev: &SandboxStatusEvent) -> Result<bool> {
 pub(crate) mod tests {
     use super::*;
     use bollard::container::{InspectContainerOptions, StartContainerOptions};
+
+    #[test]
+    fn sums_parse_into_paths() {
+        let h = "a".repeat(64);
+        let out = format!("{h}  ./src/main.rs\n\\{h}  ./odd\\nname\n{h}  ./two  spaces\n{h}  ./../etc/passwd\n{h}  ./a/../../b\nsha256sum: x: Permission denied\n");
+        let m = parse_sums(&out);
+        assert_eq!(m.keys().map(String::as_str).collect::<Vec<_>>(), ["src/main.rs", "two  spaces"]);
+    }
 
     fn spec(name: &str) -> NewSandbox {
         NewSandbox {
@@ -697,7 +809,7 @@ pub(crate) mod tests {
         let fake = Arc::new(FakeProvider::default());
         let rt = Runtime::with(vec![fake.clone()]);
         assert_eq!(rt.kind(), "fake");
-        assert_eq!(rt.infos()[0].isolation, "microvm");
+        assert_eq!(rt.infos("t")[0].isolation, "microvm");
         let db = Db::open_in_memory().unwrap();
         db.with(|c| Ok(c.execute("INSERT INTO namespaces (id, name) VALUES ('lab','lab')", [])?)).unwrap();
 
@@ -739,6 +851,9 @@ pub(crate) mod tests {
         assert_eq!(validate(&spec("bad name!")).unwrap_err().code(), "invalid");
         assert_eq!(validate(&NewSandbox { cpu: 0.0, ..spec("x") }).unwrap_err().code(), "invalid");
         assert_eq!(validate(&NewSandbox { network: "host".into(), ..spec("x") }).unwrap_err().code(), "invalid");
+        for image in ["/", "./rootfs", "--net-rule=allow@public", "~/x"] {
+            assert_eq!(validate(&NewSandbox { image: image.into(), ..spec("x") }).unwrap_err().code(), "invalid", "{image}");
+        }
     }
 
     #[tokio::test]

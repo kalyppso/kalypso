@@ -10,7 +10,7 @@ import { SecretRequestForm, secretAsked } from "./SecretRequest";
  * Ask, the request shows here, with the exact action, the rule and who is asking. Answering it is
  * the same as answering the app-wide prompt, and either one clears the other.
  */
-export function ChatApprovals({ ns }: { ns: string }) {
+export function ChatApprovals({ ns, source }: { ns: string; /** Only requests from this caller (a sandbox's name). */ source?: string }) {
   const toast = useToast();
   const [queue, setQueue] = useState<ApprovalRequest[]>([]);
   const [remember, setRemember] = useState<Record<string, boolean>>({});
@@ -25,7 +25,8 @@ export function ChatApprovals({ ns }: { ns: string }) {
     return () => { void added.then((f) => f()); void settled.then((f) => f()); };
   }, [ns]);
 
-  if (!queue.length) return null;
+  const shown = source === undefined ? queue : queue.filter((r) => r.source === source);
+  if (!shown.length) return null;
   const answer = (r: ApprovalRequest, approve: boolean) =>
     api.policyDecide(r.ns, r.id, approve, approve && !!remember[r.id])
       .then(() => toast(approve ? `Approved for ${r.source}` : `Denied. ${r.source} will be told, and kalypso can adapt the plan.`, approve ? "ok" : "warn"))
@@ -34,7 +35,7 @@ export function ChatApprovals({ ns }: { ns: string }) {
 
   return (
     <div className="chat-approvals" aria-live="polite">
-      {queue.map((r) => secretAsked(r) ? (
+      {shown.map((r) => secretAsked(r) ? (
         <div key={r.id} className="chat-approval"><SecretRequestForm r={r} onDone={() => setQueue((q) => q.filter((x) => x.id !== r.id))} /></div>
       ) : (
         <div key={r.id} className="chat-approval" role="alertdialog" aria-labelledby={`ap-${r.id}`}>

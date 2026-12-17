@@ -386,6 +386,20 @@ pub fn usage_summary(s: Core<'_>, ns: Option<String>, days: Option<u32>) -> Resu
     gateway::summary(&s.db, ns.as_deref(), days.unwrap_or(30))
 }
 
+/// The namespace's recent runs with what each cost (#131).
+#[tauri::command]
+pub fn usage_runs(s: Core<'_>, ns: String, days: Option<u32>) -> Result<Vec<gateway::UsageRun>> {
+    ensure_ns(&s, &ns)?;
+    gateway::runs(&s.db, &ns, days.unwrap_or(30), 100)
+}
+
+/// One run's model requests, each with its tokens and cost.
+#[tauri::command]
+pub fn usage_run_requests(s: Core<'_>, ns: String, key_id: String, source: String) -> Result<Vec<gateway::UsageRequest>> {
+    ensure_ns(&s, &ns)?;
+    gateway::run_requests(&s.db, &ns, &key_id, &source)
+}
+
 /// Models with a price in pricing.toml, for picking a downgrade target.
 #[tauri::command]
 pub fn pricing_models(s: Core<'_>) -> Vec<String> {
@@ -493,6 +507,19 @@ pub fn policy_judge_set(s: Core<'_>, ns: String, model: String) -> Result<crate:
     Ok(crate::gateway::judge_status_now(&s.gateway, &ns, st))
 }
 
+/// Whether the judge's model also looks at calls the rules let through (#132).
+#[tauri::command]
+pub fn policy_second_opinion(s: Core<'_>, ns: String) -> Result<bool> {
+    ensure_ns(&s, &ns)?;
+    crate::policy::second_opinion(&s.db, &ns)
+}
+
+#[tauri::command]
+pub fn policy_second_opinion_set(s: Core<'_>, ns: String, on: bool) -> Result<()> {
+    ensure_ns(&s, &ns)?;
+    crate::policy::set_second_opinion(&s.db, &ns, on)
+}
+
 #[tauri::command]
 pub fn policy_pending(s: Core<'_>, ns: String) -> Result<Vec<ApprovalRequest>> {
     ensure_ns(&s, &ns)?;
@@ -511,8 +538,9 @@ pub fn policy_decide(s: Core<'_>, ns: String, id: String, approve: bool, remembe
 
 /// Sandbox providers available on this machine, default first.
 #[tauri::command]
-pub fn sandbox_providers(s: Core<'_>) -> Vec<ProviderInfo> {
-    s.rt.infos()
+pub fn sandbox_providers(s: Core<'_>, ns: String) -> Result<Vec<ProviderInfo>> {
+    ensure_ns(&s, &ns)?;
+    Ok(s.rt.infos(&ns))
 }
 
 #[tauri::command]
@@ -1113,6 +1141,78 @@ pub fn skill_assign(s: Core<'_>, ns: String, id: String, agent_id: String, on: b
     crate::skills::assign(&s.db, &ns, &id, &agent_id, on)
 }
 
+// Playbooks (#135).
+
+#[tauri::command]
+pub fn playbook_list(s: Core<'_>, ns: String) -> Result<Vec<crate::playbook::PlaybookInfo>> {
+    ensure_ns(&s, &ns)?;
+    crate::playbook::list(&s.db, &ns)
+}
+
+#[tauri::command]
+pub fn playbook_save(s: Core<'_>, ns: String, content: String) -> Result<crate::playbook::PlaybookInfo> {
+    ensure_ns(&s, &ns)?;
+    crate::playbook::save(&s.db, &ns, &content)
+}
+
+#[tauri::command]
+pub fn playbook_delete(s: Core<'_>, ns: String, name: String) -> Result<()> {
+    ensure_ns(&s, &ns)?;
+    crate::playbook::delete(&s.db, &ns, &name)
+}
+
+/// The playbooks in a repository's `.kalypso/playbooks/`, each saying whether this version is approved.
+#[tauri::command]
+pub async fn playbook_repo(s: Core<'_>, ns: String, repo: String) -> Result<Vec<crate::playbook::PlaybookInfo>> {
+    ensure_ns(&s, &ns)?;
+    crate::playbook::from_repo(&s.db, &s.vault, &s.github, &ns, &repo).await
+}
+
+/// Approve the exact text the user was shown.
+#[tauri::command]
+pub fn playbook_approve(s: Core<'_>, ns: String, source: String, content: String) -> Result<crate::playbook::PlaybookInfo> {
+    ensure_ns(&s, &ns)?;
+    crate::playbook::approve(&s.db, &ns, &source, &content)
+}
+
+#[tauri::command]
+pub async fn playbook_start(
+    s: Core<'_>,
+    ns: String,
+    source: String,
+    name: String,
+    request: String,
+    repo: Option<String>,
+) -> Result<crate::playbook::PlaybookRun> {
+    ensure_ns(&s, &ns)?;
+    let p = crate::playbook::resolve(&s.db, &s.vault, &s.github, &ns, &source, &name).await?;
+    let run = crate::playbook::start(&s.db, &s.rt, &ns, &p, &request, repo.as_deref().unwrap_or_default(), "user").await?;
+    crate::playbook::wake(&s.db, &s.board, &ns).await;
+    s.board.changed(&ns);
+    Ok(run)
+}
+
+#[tauri::command]
+pub fn playbook_runs(s: Core<'_>, ns: String) -> Result<Vec<crate::playbook::PlaybookRun>> {
+    ensure_ns(&s, &ns)?;
+    crate::playbook::runs(&s.db, &ns)
+}
+
+#[tauri::command]
+pub async fn playbook_stop(s: Core<'_>, ns: String, id: String) -> Result<crate::playbook::PlaybookRun> {
+    ensure_ns(&s, &ns)?;
+    crate::playbook::stop(&s.db, &s.board, &ns, &id, "you").await
+}
+
+/// A Claude Code subagent file as a new agent, on the model the user picks.
+#[tauri::command]
+pub async fn playbook_import_role(s: Core<'_>, ns: String, content: String, model: String) -> Result<crate::agent::AgentRecord> {
+    ensure_ns(&s, &ns)?;
+    let a = crate::playbook::import_role(&s.db, &s.rt, &ns, &content, &model).await?;
+    s.agents.announce(&ns, &a.id);
+    Ok(a)
+}
+
 /// Give one agent a prompt (persona or instruction), or take it away.
 #[tauri::command]
 pub fn prompt_assign(s: Core<'_>, ns: String, id: String, agent_id: String, on: bool) -> Result<()> {
@@ -1139,6 +1239,48 @@ pub fn agent_session(s: Core<'_>, ns: String, id: String) -> Result<Option<agent
 pub async fn agent_continue_from(s: Core<'_>, ns: String, id: String, from: String) -> Result<AgentRecord> {
     ensure_ns(&s, &ns)?;
     agent::continue_from(&s.db, &s.rt, &s.agents, &ns, &id, &from).await
+}
+
+/// Stop the turn an agent is working on; it stays running for the next message.
+#[tauri::command]
+pub async fn agent_interrupt(s: Core<'_>, ns: String, id: String) -> Result<()> {
+    ensure_ns(&s, &ns)?;
+    s.agents.interrupt(&ns, &id).await
+}
+
+/// The user messages in the agent's current conversation: the points it can be forked at.
+#[tauri::command]
+pub fn agent_session_turns(s: Core<'_>, ns: String, id: String) -> Result<Vec<agent::session::ForkPoint>> {
+    ensure_ns(&s, &ns)?;
+    agent::session::turns(&s.db, &ns, &id)
+}
+
+/// Fork an agent (#102): a copy with its settings and conversation, in a sandbox of its own.
+#[tauri::command]
+pub async fn agent_fork(s: Core<'_>, ns: String, id: String, fork: agent::fork::NewFork) -> Result<AgentRecord> {
+    ensure_ns(&s, &ns)?;
+    agent::fork::fork(&s.db, &s.rt, &ns, &id, fork).await
+}
+
+/// The files a fork changed in its /work since it was made.
+#[tauri::command]
+pub async fn agent_fork_changes(s: Core<'_>, ns: String, id: String) -> Result<Vec<agent::fork::ForkChange>> {
+    ensure_ns(&s, &ns)?;
+    agent::fork::changes(&s.db, &s.rt, &ns, &id).await
+}
+
+/// One of a fork's changed files, as a diff from its parent's version.
+#[tauri::command]
+pub async fn agent_fork_diff(s: Core<'_>, ns: String, id: String, path: String) -> Result<String> {
+    ensure_ns(&s, &ns)?;
+    agent::fork::diff(&s.db, &s.rt, &ns, &id, &path).await
+}
+
+/// Copy the changes the user picked from a fork into its parent's /work.
+#[tauri::command]
+pub async fn agent_fork_apply(s: Core<'_>, ns: String, id: String, paths: Vec<String>) -> Result<usize> {
+    ensure_ns(&s, &ns)?;
+    agent::fork::apply(&s.db, &s.rt, &ns, &id, &paths).await
 }
 
 // ---------- kalypso's changes (#146) ----------
@@ -1283,6 +1425,7 @@ pub fn server_delete(s: Core<'_>, ns: String, id: String) -> Result<()> {
     ensure_ns(&s, &ns)?;
     let srv = crate::servers::get(&s.db, &ns, &id)?;
     crate::servers::delete(&s.db, &s.vault, &ns, &id)?;
+    s.rt.remove_remote(&crate::sandbox::remote::kind_of(&srv));
     s.db.audit(Some(&ns), "user", "server.delete", &srv.name)
 }
 
@@ -1333,6 +1476,13 @@ pub(crate) async fn check_server(s: &AppState, srv: &crate::servers::Server) -> 
     let c = crate::ssh::check(&s.db, &s.vault, srv).await;
     let newly_changed = c.status == "host_key_changed" && srv.status != "host_key_changed";
     let changed = crate::servers::record(&s.db, srv, &c).unwrap_or(false);
+    // Run its sandboxes there (#72), or stop using a server that no longer proves who it is.
+    let kind = crate::sandbox::remote::kind_of(srv);
+    if c.status == "host_key_changed" {
+        s.rt.remove_remote(&kind);
+    } else if let Ok(fresh) = crate::servers::get(&s.db, &srv.ns, &srv.id) {
+        crate::sandbox::remote::follow(s.db.clone(), s.vault.clone(), s.rt.clone(), s.events.clone(), fresh);
+    }
     if newly_changed {
         tracing::warn!(ns = %srv.ns, server = %srv.name, "server host key changed; refused");
         let _ = s.db.audit(Some(&srv.ns), "core", "server.host_key_changed", &srv.name);

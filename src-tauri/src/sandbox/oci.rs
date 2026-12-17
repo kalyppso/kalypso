@@ -46,6 +46,21 @@ pub struct OciProvider {
     vm: bool,
     /// One relay change at a time per provider (creating it twice would conflict).
     relay_lock: tokio::sync::Mutex<()>,
+    /// Set when the engine is on an inventory server (#72).
+    remote: Option<Remote>,
+}
+
+/// An engine on a server, reached through a linked SSH session.
+pub struct Remote {
+    /// Stored on its sandboxes: `server:<id>`.
+    pub kind: String,
+    pub label: String,
+    /// The namespace the server belongs to; it runs no one else's sandboxes.
+    pub ns: String,
+    /// Folder on the server holding `gateway.sock`, forwarded to the local gateway.
+    pub gw_dir: String,
+    /// Keeps the tunnel open for as long as the provider lives.
+    pub session: std::sync::Arc<crate::ssh::Session>,
 }
 
 /// The gateway relay: one small container per namespace that forwards sandbox traffic to
@@ -64,10 +79,16 @@ impl OciProvider {
             if docker.ping().await.is_ok() {
                 let vm = runs_in_vm(&docker).await;
                 tracing::info!(kind, endpoint, vm, "container runtime connected");
-                return Some(Self { docker, kind, vm, relay_lock: tokio::sync::Mutex::new(()), users: Default::default() });
+                return Some(Self { docker, kind, vm, relay_lock: tokio::sync::Mutex::new(()), users: Default::default(), remote: None });
             }
         }
         None
+    }
+
+    /// The engine on a server, through `docker` (a client on its tunnelled socket).
+    pub fn on_server(docker: Docker, engine: &str, remote: Remote) -> Self {
+        let kind = if engine == "podman" { "podman" } else { "docker" };
+        Self { docker, kind, vm: false, relay_lock: tokio::sync::Mutex::new(()), users: Default::default(), remote: Some(remote) }
     }
 
     pub fn docker(&self) -> &Docker {
@@ -76,7 +97,9 @@ impl OciProvider {
 
     /// The host port sandboxes reach through the relay, when this engine needs one.
     fn relay(&self) -> Option<u16> {
-        if self.vm || crate::gateway::socket_dir().is_none() {
+        if self.remote.is_some() {
+            None
+        } else if self.vm || crate::gateway::socket_dir().is_none() {
             crate::gateway::sandbox_port()
         } else {
             None
@@ -406,6 +429,17 @@ impl OciProvider {
 #[async_trait]
 impl SandboxProvider for OciProvider {
     fn info(&self) -> ProviderInfo {
+        if let Some(r) = &self.remote {
+            // shortcut: no "internet" mode on servers until the egress proxy is forwarded too.
+            return ProviderInfo {
+                kind: r.kind.clone(),
+                label: r.label.clone(),
+                isolation: "container".into(),
+                network_modes: vec!["isolated".into(), "namespace".into()],
+                resource_limits: true,
+                remote: true,
+            };
+        }
         ProviderInfo {
             kind: self.kind.into(),
             label: if self.kind == "podman" { "Podman" } else { "Docker" }.into(),
@@ -418,15 +452,25 @@ impl SandboxProvider for OciProvider {
 
     // Sandboxes made through Docker keep working under Podman and vice versa.
     fn handles(&self, kind: &str) -> bool {
-        kind == "docker" || kind == "podman"
+        match &self.remote {
+            Some(r) => r.kind == kind,
+            None => kind == "docker" || kind == "podman",
+        }
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
 
+    fn serves(&self, ns: &str) -> bool {
+        self.remote.as_ref().is_none_or(|r| r.ns == ns)
+    }
+
     /// The namespace's internal network: sandboxes on it can reach each other but nothing else.
     async fn prepare_namespace(&self, ns: &str) -> Result<()> {
+        if !self.serves(ns) {
+            return Ok(());
+        }
         // A relay that kept running while KALYPSO was closed needs its way in again.
         self.bridge_host(&relay_name(ns)).await;
         let name = network_name(ns);
@@ -447,6 +491,9 @@ impl SandboxProvider for OciProvider {
     }
 
     async fn teardown_namespace(&self, ns: &str) -> Result<()> {
+        if !self.serves(ns) {
+            return Ok(());
+        }
         let opts = Some(RemoveContainerOptions { force: true, ..Default::default() });
         match self.docker.remove_container(&relay_name(ns), opts).await {
             Ok(()) | Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }) => {}
@@ -469,6 +516,9 @@ impl SandboxProvider for OciProvider {
     }
 
     async fn create(&self, ns: &str, id: &str, spec: &NewSandbox) -> Result<String> {
+        if !self.serves(ns) {
+            return Err(KalypsoError::Invalid("that server belongs to another namespace".into()));
+        }
         self.pull(&spec.image).await?;
         // VM engines: a private internal network per sandbox, shared only with the
         // namespace's relay, is how it reaches the gateway in every network mode.
@@ -517,9 +567,14 @@ impl SandboxProvider for OciProvider {
         let mut mounts = vec![Mount { target: Some("/work".into()), typ: Some(MountTypeEnum::VOLUME), ..Default::default() }];
         // The model gateway's socket: the only way out to a model, whatever the network mode.
         // A local engine sees the host's files; a VM-backed one (Docker Desktop) cannot pass sockets.
-        if let Some(dir) = crate::gateway::socket_dir().filter(|_| relay.is_none()) {
+        // On a server, the folder its SSH session forwards to the local gateway.
+        let gw_dir = match &self.remote {
+            Some(r) => Some(r.gw_dir.clone()),
+            None => crate::gateway::socket_dir().filter(|_| relay.is_none()).map(|d| d.display().to_string()),
+        };
+        if let Some(dir) = gw_dir {
             mounts.push(Mount {
-                source: Some(dir.display().to_string()),
+                source: Some(dir),
                 target: Some(crate::gateway::SANDBOX_SOCKET_DIR.into()),
                 typ: Some(MountTypeEnum::BIND),
                 read_only: Some(true),
@@ -782,6 +837,86 @@ impl SandboxProvider for OciProvider {
 
     async fn run_as(&self, ns: &str, id: &str, cmd: &[&str], cwd: &str, env: &[String], user: &str) -> Result<(ExecStream, String)> {
         self.attach(ns, id, cmd, cwd, env, user, false).await
+    }
+
+    async fn copy_work(&self, ns: &str, from: &str, to: &str, paths: &[String]) -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let (src, dst) = (container_name(ns, from), container_name(ns, to));
+        let mut pack = vec!["tar", "-C", "/work", "-cf", "-"];
+        if paths.is_empty() {
+            pack.extend(["--exclude=./.kalypso/agents", "."]);
+        } else {
+            pack.push("--");
+            pack.extend(paths.iter().map(String::as_str));
+        }
+        let pack: Vec<String> = pack.into_iter().map(String::from).collect();
+        let unpack: Vec<String> = ["tar", "-C", "/work", "-xf", "-"].into_iter().map(String::from).collect();
+        let (src_user, dst_user) = (self.user_of(&src).await, self.user_of(&dst).await);
+        let create = |container: &str, cmd: &[String], user: &str, stdin: bool| {
+            let options = CreateExecOptions {
+                cmd: Some(cmd.to_vec()),
+                user: Some(user.to_string()),
+                attach_stdin: Some(stdin),
+                attach_stdout: Some(true),
+                attach_stderr: Some(true),
+                ..Default::default()
+            };
+            let (docker, container) = (self.docker.clone(), container.to_string());
+            async move { docker.create_exec(&container, options).await.map_err(rt_err) }
+        };
+        let reader = create(&src, &pack, src_user, false).await?;
+        let writer = create(&dst, &unpack, dst_user, true).await?;
+        let StartExecResults::Attached { output: mut w_out, input: mut w_in } =
+            self.docker.start_exec(&writer.id, None).await.map_err(rt_err)?
+        else {
+            return Err(KalypsoError::Runtime("exec unexpectedly detached".into()));
+        };
+        let StartExecResults::Attached { output: mut r_out, .. } = self.docker.start_exec(&reader.id, None).await.map_err(rt_err)? else {
+            return Err(KalypsoError::Runtime("exec unexpectedly detached".into()));
+        };
+        // Bytes go straight from one tar to the other; the writer's messages are drained alongside.
+        // Picked files come from a sandbox whose agent controls its tar: they are held and
+        // checked before the other side unpacks them (see `super::archive`).
+        let checked = !paths.is_empty();
+        let forward = async {
+            let mut err = String::new();
+            let mut held = Vec::new();
+            while let Some(chunk) = r_out.next().await {
+                match chunk.map_err(rt_err)? {
+                    LogOutput::StdOut { message } if checked => {
+                        if held.len() + message.len() > super::archive::MAX_BYTES {
+                            return Err(KalypsoError::Invalid("the picked files are over 512 MB; copy them another way".into()));
+                        }
+                        held.extend_from_slice(&message);
+                    }
+                    LogOutput::StdOut { message } => w_in.write_all(&message).await?,
+                    other => err.push_str(&other.to_string()),
+                }
+            }
+            if checked {
+                super::archive::check(&held, paths)?;
+                w_in.write_all(&held).await?;
+            }
+            w_in.shutdown().await?;
+            Ok::<_, KalypsoError>(err)
+        };
+        let drain = async {
+            let mut out = String::new();
+            while let Some(chunk) = w_out.next().await {
+                out.push_str(&chunk.map_err(rt_err)?.to_string());
+            }
+            Ok::<_, KalypsoError>(out)
+        };
+        let (read_err, write_out) = tokio::try_join!(forward, drain)?;
+        let code = |id: String| async move { self.docker.inspect_exec(&id).await.map_err(rt_err).map(|e| e.exit_code.unwrap_or(-1)) };
+        // tar exits 1 when a file changed while it was read: still a copy.
+        if !matches!(code(reader.id).await?, 0 | 1) {
+            return Err(KalypsoError::Runtime(format!("could not read /work: {}", read_err.trim())));
+        }
+        if code(writer.id).await? != 0 {
+            return Err(KalypsoError::Runtime(format!("could not write /work: {}", write_out.trim())));
+        }
+        Ok(())
     }
 
     async fn exit_code(&self, handle: &str) -> Result<Option<i64>> {

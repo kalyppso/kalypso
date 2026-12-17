@@ -57,6 +57,11 @@ pub trait SandboxProvider: Send + Sync + 'static {
     /// For tests and engine-specific diagnostics only.
     fn as_any(&self) -> &dyn std::any::Any;
 
+    /// Whether this provider may hold `ns`'s sandboxes. A server's engine serves only its namespace.
+    fn serves(&self, _ns: &str) -> bool {
+        true
+    }
+
     /// Set up what isolates a namespace (e.g. its internal network). Idempotent.
     async fn prepare_namespace(&self, ns: &str) -> Result<()>;
     /// Undo `prepare_namespace`. Idempotent.
@@ -107,6 +112,12 @@ pub trait SandboxProvider: Send + Sync + 'static {
     /// gateway (#87) runs approved commands this way, as a user the agent isn't.
     async fn run_as(&self, _ns: &str, _id: &str, _cmd: &[&str], _cwd: &str, _env: &[String], _user: &str) -> Result<(ExecStream, String)> {
         Err(KalypsoError::Invalid("this sandbox provider can't run commands as another user".into()))
+    }
+
+    /// Copy files from one sandbox's `/work` into another's, streamed, as each one's own user (#102).
+    /// `paths` are relative to `/work`; none copies all of it but the agents' private state.
+    async fn copy_work(&self, _ns: &str, _from: &str, _to: &str, _paths: &[String]) -> Result<()> {
+        Err(KalypsoError::Invalid(format!("{} sandboxes can't copy files between them yet", self.info().label)))
     }
 
     /// The exit code of a process from [`Self::open_process`] or [`Self::open_tty`],

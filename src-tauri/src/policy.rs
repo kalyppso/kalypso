@@ -29,7 +29,7 @@ pub const MAX_DETAIL: usize = 100_000;
 /// How long a call waits for the user before it is denied.
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(600);
 
-const CATEGORIES: &[&str] = &["filesystem", "network", "git", "secrets", "spend", "comms", "deploy", "custom"];
+pub(crate) const CATEGORIES: &[&str] = &["filesystem", "network", "git", "secrets", "spend", "comms", "deploy", "custom"];
 
 /// The checkable part of a policy.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -402,6 +402,21 @@ pub fn set_judge(db: &Db, vault: &Vault, ns: &str, model: &str) -> Result<JudgeS
     judge_status(db, vault, ns)
 }
 
+fn second_opinion_key(ns: &str) -> String {
+    format!("second_opinion.{ns}")
+}
+
+/// Whether the judge's model also looks at calls the rules let through (#132). Off by default:
+/// it sees every call.
+pub fn second_opinion(db: &Db, ns: &str) -> Result<bool> {
+    Ok(db.setting(&second_opinion_key(ns))?.and_then(|v| v.as_bool()).unwrap_or(false))
+}
+
+pub fn set_second_opinion(db: &Db, ns: &str, on: bool) -> Result<()> {
+    db.set_setting(&second_opinion_key(ns), &serde_json::Value::Bool(on))?;
+    db.audit(Some(ns), "user", "policy.second_opinion", if on { "on" } else { "off" })
+}
+
 pub fn judge_status(db: &Db, vault: &Vault, ns: &str) -> Result<JudgeStatus> {
     let model = judge_choice(db, ns)?;
     Ok(match find_judge(db, vault, ns) {
@@ -482,6 +497,27 @@ async fn ask_judge(
         serde_json::to_string(call).map_err(|e| fail("could not encode the call", &e))?.replace('<', "\\u003c").replace('>', "\\u003e");
     let call_json = clip_for_judge(&call_json);
     let data = format!("<policy_rule>\n{rule}\n</policy_rule>\n<tool_call>\n{call_json}\n</tool_call>");
+    let text = ask_model(JUDGE_SYSTEM, &data, "policy judge", http, judge, status, body).await?;
+    match verdict_line(&text) {
+        Some(("ALLOW", _)) => Ok(None),
+        Some((_, reason)) => Ok(Some(reason.to_string())),
+        None => Err(fail("gave an unexpected reply", &text.trim().lines().next().unwrap_or_default())),
+    }
+}
+
+/// Ask the judge's model (a namespace's cheap model) one question: `system` holds the
+/// instructions, `data` the untrusted text. Returns the reply's text; `status` and `body` are
+/// the raw answer, for metering. `who` names the asker in errors.
+pub async fn ask_model(
+    system: &str,
+    data: &str,
+    who: &str,
+    http: &reqwest::Client,
+    judge: &Judge,
+    status: &mut u16,
+    body: &mut Vec<u8>,
+) -> Result<String> {
+    let fail = |what: &str, e: &dyn std::fmt::Display| KalypsoError::Runtime(format!("{who} {what}: {e}"));
     let Judge { provider, model, base_url, api_key, format } = judge;
     let default = DEFAULT_JUDGES.contains(&(provider.as_str(), model.as_str()));
     // The default models answer in one line. One you picked may think first, which takes tokens
@@ -492,7 +528,7 @@ async fn ask_judge(
             let mut ask = serde_json::json!({
                 "model": model,
                 "max_tokens": limit,
-                "system": JUDGE_SYSTEM,
+                "system": system,
                 "messages": [{"role": "user", "content": data}],
             });
             if default {
@@ -507,7 +543,7 @@ async fn ask_judge(
         JudgeFormat::OpenAi => {
             let mut ask = serde_json::json!({
                 "model": model,
-                "messages": [{"role": "system", "content": JUDGE_SYSTEM}, {"role": "user", "content": data}],
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": data}],
             });
             // OpenAI's reasoning models refuse `max_tokens`; other servers may not know the new name.
             ask[if provider == "openai" && !default { "max_completion_tokens" } else { "max_tokens" }] = limit.into();
@@ -530,7 +566,7 @@ async fn ask_judge(
     let text = match format {
         JudgeFormat::Anthropic => {
             if v.get("stop_reason").and_then(|s| s.as_str()) == Some("refusal") {
-                return Err(fail("refused to judge", &"stop_reason refusal"));
+                return Err(fail("refused to answer", &"stop_reason refusal"));
             }
             // The first text block, wherever it is: other block types may come first.
             v.get("content")
@@ -542,11 +578,7 @@ async fn ask_judge(
         }
         JudgeFormat::OpenAi => v.pointer("/choices/0/message/content").and_then(|t| t.as_str()).unwrap_or_default(),
     };
-    match verdict_line(text) {
-        Some(("ALLOW", _)) => Ok(None),
-        Some((_, reason)) => Ok(Some(reason.to_string())),
-        None => Err(fail("gave an unexpected reply", &text.trim().lines().next().unwrap_or_default())),
-    }
+    Ok(text.to_string())
 }
 
 /// The verdict in a judge's reply: the first line that is `ALLOW` or starts with `DENY`.
@@ -690,7 +722,7 @@ fn get(db: &Db, ns: &str, id: &str) -> Result<Policy> {
     list(db, ns)?.into_iter().find(|p| p.id == id).ok_or_else(|| KalypsoError::NotFound(format!("policy {id} in {ns}")))
 }
 
-fn check_fields(name: &str, rule: &str, enforcement: &str) -> Result<()> {
+pub(crate) fn check_fields(name: &str, rule: &str, enforcement: &str) -> Result<()> {
     if name.trim().is_empty() || name.len() > 80 {
         return Err(KalypsoError::Invalid("give the policy a name (up to 80 characters)".into()));
     }

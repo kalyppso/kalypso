@@ -88,6 +88,9 @@ pub struct Task {
     /// A command run in the agent's sandbox when it says it's done; the task counts as done only
     /// when it exits 0. "" for none.
     pub verify: String,
+    /// How it was rated for an agent whose effort is "auto" (#132), e.g. "simple, low effort
+    /// (anthropic/claude-haiku-5-5)"; "" when it wasn't.
+    pub rating: String,
 }
 
 #[derive(Debug, Clone, Deserialize, TS)]
@@ -143,7 +146,7 @@ const SELECT: &str = "SELECT t.id, t.ns, t.agent_id, t.title, t.description, t.p
        t.spent_micros + CASE WHEN t.status = 'running' AND t.started_at IS NOT NULL
          THEN COALESCE((SELECT SUM(u.cost_micros) FROM usage_events u JOIN gateway_keys k ON k.id = u.key_id
                         WHERE k.sandbox_id = a.sandbox_id AND u.ts >= t.started_at), 0) ELSE 0 END,
-       t.run_id, t.input_event, t.plan_id, t.depends_on, t.created_by, t.max_attempts, t.steers, t.verify
+       t.run_id, t.input_event, t.plan_id, t.depends_on, t.created_by, t.max_attempts, t.steers, t.verify, t.rating
   FROM tasks t JOIN agents a ON a.id = t.agent_id";
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<Task> {
@@ -172,6 +175,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Task> {
         max_attempts: r.get::<_, i64>(21)?.max(1) as u32,
         steers: r.get::<_, i64>(22)?.max(0) as u32,
         verify: r.get(23)?,
+        rating: r.get(24)?,
     })
 }
 
@@ -390,6 +394,48 @@ pub fn create_delegated(db: &Db, ns: &str, plan_id: &str, agent_id: &str, title:
     get(db, ns, &id)
 }
 
+/// One step of a playbook run (#135): `phase` says which pass of which phase it belongs to.
+/// "kalypso" steps are done when answered (and their check passes); "user" steps wait in
+/// review for a person, as Board tasks do.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_step(
+    db: &Db,
+    ns: &str,
+    plan_id: &str,
+    agent_id: &str,
+    title: &str,
+    brief: &str,
+    phase: &str,
+    by: &str,
+    verify: &str,
+    max_attempts: u32,
+) -> Result<Task> {
+    worker(db, ns, agent_id)?;
+    check_verify(verify)?;
+    check_attempts(max_attempts)?;
+    let id = new_id("task");
+    db.with(|c| {
+        c.execute(
+            "INSERT INTO tasks (id, ns, agent_id, title, description, plan_id, created_by, max_attempts, verify, phase)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            rusqlite::params![
+                id,
+                ns,
+                agent_id,
+                clip(title.trim(), MAX_TITLE),
+                brief.trim(),
+                plan_id,
+                by,
+                max_attempts,
+                verify.trim(),
+                phase
+            ],
+        )?;
+        Ok(())
+    })?;
+    get(db, ns, &id)
+}
+
 /// What the agent did for this task's latest attempt: the brief it got, its tool calls,
 /// what it said and how it ended. Empty until the task has been handed over.
 pub fn activity(db: &Db, ns: &str, id: &str, limit: u32) -> Result<Vec<agent::AgentEvent>> {
@@ -497,9 +543,29 @@ pub fn reset_after_restart(db: &Db) -> Result<usize> {
         Ok(rows)
     })?;
     for t in &running {
-        finish(db, t, "failed", "KALYPSO closed while it was running; queue it again to retry", "")?;
+        if in_live_playbook(db, t)? {
+            // A playbook run resumes where it was (#135): the step goes back in the queue, and the
+            // attempt KALYPSO cut short doesn't count.
+            requeue(db, t, "KALYPSO restarted; picking it up again", &t.result)?;
+            db.with(|c| Ok(c.execute("UPDATE tasks SET max_attempts = max_attempts + 1 WHERE id = ?1", [&t.id])?))?;
+        } else {
+            finish(db, t, "failed", "KALYPSO closed while it was running; queue it again to retry", "")?;
+        }
     }
     Ok(running.len())
+}
+
+fn in_live_playbook(db: &Db, t: &Task) -> Result<bool> {
+    if t.plan_id.is_empty() {
+        return Ok(false);
+    }
+    db.with(|c| {
+        Ok(c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM playbook_runs WHERE plan_id = ?1 AND status IN ('running', 'waiting'))",
+            [&t.plan_id],
+            |r| r.get(0),
+        )?)
+    })
 }
 
 /// Add the time and cost of the attempt that is ending to the totals.
@@ -789,6 +855,8 @@ pub struct Board {
     finished: std::sync::atomic::AtomicBool,
     /// Itself, for the checks it runs in the background.
     me: std::sync::Weak<Board>,
+    /// The gateway, which rates tasks for agents whose effort is "auto" (#132).
+    gateway: std::sync::OnceLock<std::sync::Weak<crate::gateway::Gateway>>,
 }
 
 impl Board {
@@ -800,7 +868,35 @@ impl Board {
             lock: Default::default(),
             finished: Default::default(),
             me: me.clone(),
+            gateway: Default::default(),
         })
+    }
+
+    pub fn set_gateway(&self, gw: &Arc<crate::gateway::Gateway>) {
+        let _ = self.gateway.set(Arc::downgrade(gw));
+    }
+
+    /// Before an "auto" agent's task starts (#132): rate it, set the agent's effort for it, and
+    /// give it a new conversation, so the effort holds for the whole task and the prompt cache
+    /// with it. Retries carry on in the same conversation. A rating that fails leaves the
+    /// model's default effort; the reason is kept on the task.
+    async fn tier(&self, a: &AgentRecord, t: &Task) {
+        let rated = match self.gateway.get().and_then(std::sync::Weak::upgrade) {
+            Some(gw) => crate::gateway::router::rate_task(&gw, &a.ns, &t.title, &t.description).await,
+            None => Err(crate::error::KalypsoError::Runtime("no task router".into())),
+        };
+        let (effort, rating) = match rated {
+            Ok(r) => (r.effort, format!("{}, {} effort ({})", r.level, r.effort, r.by)),
+            Err(e) => ("", clip(&format!("not rated, model's default effort: {e}"), MAX_NOTE)),
+        };
+        let r = self.db.with(|c| Ok(c.execute("UPDATE tasks SET rating = ?2 WHERE id = ?1", (&t.id, &rating))?));
+        if let Err(e) = r.and_then(|_| agent::set_effort_now(&self.db, &a.id, effort)) {
+            tracing::error!(error = %e, task = %t.id, "could not record the task's rating");
+            return;
+        }
+        if let Err(e) = agent::new_conversation(&self.db, self.sup.runtime(), &self.sup, &a.ns, &a.id).await {
+            tracing::warn!(error = %e, agent = %a.name, "could not start a new conversation for the task");
+        }
     }
 
     /// Run a task's check without holding the Board, then record how it went and move on.
@@ -972,6 +1068,11 @@ impl Board {
                 }
                 self.changed(ns);
                 true
+            }
+            Step::Start(t) | Step::Hand(t) if a.effort == agent::AUTO_EFFORT && t.rating.is_empty() && t.attempts == 0 => {
+                self.tier(a, &t).await;
+                self.changed(ns);
+                false
             }
             Step::Start(t) => {
                 // Starting is asynchronous: the agent's "running" update brings us back here.
@@ -1455,6 +1556,46 @@ mod tests {
         let run = hand(&db, &a, &s);
         assert_eq!(answer(&db, &a, &run, "error", "Stopped at its limit of 40 turns"), "queued");
         assert!(get(&db, "work", &s.id).unwrap().status_note.contains("Stopped at its limit"));
+    }
+
+    #[tokio::test]
+    async fn an_auto_agent_starts_each_new_task_in_a_new_conversation() {
+        let db = Arc::new(db());
+        let new = NewAgent {
+            name: "coder".into(),
+            role: None,
+            runtime: "openai-compat".into(),
+            model: Some("ollama/llama3.1".into()),
+            sandbox_id: Some("sb-1".into()),
+            command: None,
+            max_turns: None,
+            restart: None,
+            max_restarts: None,
+            repo: None,
+            repo_account: None,
+            effort: Some("auto".into()),
+        };
+        let a = agent::create(&db, "work", new).unwrap();
+        let sup = Supervisor::new(db.clone(), Arc::new(crate::vault::Vault::ephemeral()), crate::sandbox::Runtime::none());
+        let board = Board::new(db.clone(), sup);
+        let t = task(&db, &a.id, "Rename a variable", "normal");
+        let Step::Start(first) = next_step(&db, &a, false).unwrap() else { panic!("expected a start") };
+
+        // Rated first (no router here, so the model's default), then started as usual.
+        assert!(!board.apply(&a, Step::Start(first)).await, "the Board goes on to start it");
+        let rated = get(&db, "work", &t.id).unwrap();
+        assert!(rated.rating.starts_with("not rated, model's default effort"), "{}", rated.rating);
+        let audit: Vec<String> = db.audit_list(Some("work"), Some("agent."), 10).unwrap().into_iter().map(|e| e.action).collect();
+        assert!(audit.contains(&"agent.new_conversation".to_string()), "{audit:?}");
+        let a = agent::get(&db, "work", &a.id).unwrap();
+        let Step::Start(again) = next_step(&db, &a, false).unwrap() else { panic!("expected a start") };
+        assert_eq!(again.id, t.id, "rated once");
+
+        // The runner uses the effort picked for the task; a fixed effort is used as it is.
+        agent::set_effort_now(&db, &a.id, "low").unwrap();
+        assert_eq!(agent::get(&db, "work", &a.id).unwrap().effort_in_use(), "low");
+        let fixed = agent::update(&db, "work", &a.id, agent::AgentPatch { effort: Some("high".into()), ..Default::default() }).unwrap();
+        assert_eq!(fixed.effort_in_use(), "high");
     }
 
     #[tokio::test]

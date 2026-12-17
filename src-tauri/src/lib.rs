@@ -6,6 +6,7 @@ pub mod budget;
 pub mod changes;
 pub mod chats;
 pub mod egress;
+pub mod embed;
 pub mod error;
 pub mod events;
 pub mod forward;
@@ -22,7 +23,9 @@ pub mod metrics;
 pub mod ns;
 pub mod ns_guard;
 pub mod ops;
+pub mod playbook;
 pub mod policy;
+pub mod presets;
 pub mod prompts;
 pub mod providers;
 pub mod repo;
@@ -115,6 +118,8 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
         ipc::gateway_key_create,
         ipc::gateway_key_revoke,
         ipc::usage_summary,
+        ipc::usage_runs,
+        ipc::usage_run_requests,
         ipc::pricing_models,
         ipc::budget_overview,
         ipc::budget_set,
@@ -130,6 +135,8 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
         ipc::secret_grant_revoke,
         ipc::policy_judge,
         ipc::policy_judge_set,
+        ipc::policy_second_opinion,
+        ipc::policy_second_opinion_set,
         ipc::policy_pending,
         ipc::policy_decide,
         ipc::sandbox_providers,
@@ -193,6 +200,12 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
         ipc::agent_new_conversation,
         ipc::agent_session,
         ipc::agent_continue_from,
+        ipc::agent_session_turns,
+        ipc::agent_interrupt,
+        ipc::agent_fork,
+        ipc::agent_fork_changes,
+        ipc::agent_fork_diff,
+        ipc::agent_fork_apply,
         ipc::mcp_list,
         ipc::mcp_health,
         ipc::mcp_assign,
@@ -200,6 +213,15 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
         ipc::skill_save,
         ipc::skill_delete,
         ipc::skill_assign,
+        ipc::playbook_list,
+        ipc::playbook_save,
+        ipc::playbook_delete,
+        ipc::playbook_repo,
+        ipc::playbook_approve,
+        ipc::playbook_start,
+        ipc::playbook_runs,
+        ipc::playbook_stop,
+        ipc::playbook_import_role,
         ipc::prompt_assign,
         ipc::mcp_save,
         ipc::mcp_delete,
@@ -305,9 +327,12 @@ pub async fn boot(dir: &std::path::Path) -> std::result::Result<AppState, Box<dy
     // The Board (#20) hands queued tasks to agents and moves them along as they answer.
     let board = task::Board::new(db.clone(), agents.clone());
     board.spawn();
+    // Playbook runs (#135) follow the Board, and pick up where they were after a restart.
+    playbook::spawn(db.clone(), board.clone());
     // The master agent manages the others through the gateway.
     gw.set_agents(agents.clone());
     gw.set_board(board.clone());
+    board.set_gateway(&gw);
     // Store upkeep (#130): a daily backup and the retention clean-up, checked hourly.
     {
         let db = db.clone();

@@ -2722,7 +2722,7 @@ dependencies = [
 
 [[package]]
 name = "kalypso"
-version = "0.3.1-beta"
+version = "0.4.0-beta"
 dependencies = [
  "async-trait",
  "axum",
@@ -2734,6 +2734,7 @@ dependencies = [
  "futures-util",
  "globset",
  "keyring",
+ "libc",
  "rand 0.8.8",
  "regex",
  "reqwest 0.12.28",
@@ -2743,6 +2744,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "syn 2.0.119",
+ "tar",
  "tauri",
  "tauri-build",
  "tauri-plugin-notification",

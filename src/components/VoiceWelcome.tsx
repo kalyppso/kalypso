@@ -8,6 +8,9 @@ import askOgg from "../assets/welcome/ask.ogg";
 import askWav from "../assets/welcome/ask.wav";
 import cues from "../assets/welcome/welcome.json";
 import { useStore } from "../store";
+import { api, isLive } from "../backend";
+import { askDraft } from "../views/Chat";
+import { emptyProfile, firstTask, PROFILE_KEY, type Profile } from "../onboarding";
 import type { ViewId } from "../types";
 import { Orb } from "./Orb";
 
@@ -20,6 +23,8 @@ import { Orb } from "./Orb";
 const SEEN = "kalypso.welcome.v1";
 /** Play the tour again (Settings → General). */
 export const replayWelcome = () => window.dispatchEvent(new Event("kalypso:welcome"));
+/** Offer the tour if it hasn't been seen: after the setup interview (#158), which comes first. */
+export const askTour = () => window.dispatchEvent(new Event("kalypso:tour-ask"));
 const firstStart = () => {
   try { return localStorage.getItem(SEEN) !== "done"; } catch { return false; }
 };
@@ -30,9 +35,12 @@ type Cue = { at: number; end: number; view: string | null; text: string };
 
 export function VoiceWelcome() {
   const { state, dispatch } = useStore();
-  const [open, setOpen] = useState(firstStart);
+  // In the desktop app the setup interview runs first and then asks for the tour.
+  const [open, setOpen] = useState(() => firstStart() && !isLive());
   // First start asks before touring; from Settings the tour just plays.
   const [asking, setAsking] = useState(firstStart);
+  // After the last line: where the profile lives, and a first task from it.
+  const [ended, setEnded] = useState<string | null>(null);
   const [askPlaying, setAskPlaying] = useState(false);
   const askAudio = useRef<HTMLAudioElement | null>(null);
   const [playing, setPlaying] = useState(false);
@@ -58,6 +66,7 @@ export function VoiceWelcome() {
     audio.current?.pause();
     setPlaying(false);
     setLine(null);
+    setEnded(null);
     setOpen(false);
     done();
     dispatch({ type: "view", view: home.current });
@@ -96,12 +105,32 @@ export function VoiceWelcome() {
       setAsking(false);
       setOpen(true);
       setLine(null);
+      setEnded(null);
       if (audio.current) audio.current.currentTime = 0;
       start();
     };
+    const ask = () => {
+      if (!firstStart()) return;
+      home.current = state.view;
+      setAsking(true);
+      setOpen(true);
+    };
     window.addEventListener("kalypso:welcome", again);
-    return () => window.removeEventListener("kalypso:welcome", again);
+    window.addEventListener("kalypso:tour-ask", ask);
+    return () => { window.removeEventListener("kalypso:welcome", again); window.removeEventListener("kalypso:tour-ask", ask); };
   }, [state.view]);
+  const finish = () => {
+    setPlaying(false);
+    light(null);
+    const show = (p: unknown) => setEnded(firstTask(p ? { ...emptyProfile(), ...(p as Partial<Profile>) } : null));
+    if (isLive()) api.settingsGet(PROFILE_KEY).then(show).catch(() => show(null));
+    else show(null);
+  };
+  const tryTask = () => {
+    const task = ended;
+    close();
+    if (task) { dispatch({ type: "view", view: "chat" }); askDraft(task); }
+  };
 
   // First start: she asks whether you'd like the tour (if the webview allows sound yet).
   useEffect(() => {
@@ -113,7 +142,7 @@ export function VoiceWelcome() {
     askAudio.current = a;
     a.play().catch(() => {});
     return () => a.pause();
-  }, []);
+  }, [open, asking]);
   const takeTour = () => { askAudio.current?.pause(); setAsking(false); start(); };
 
   useEffect(() => {
@@ -149,7 +178,7 @@ export function VoiceWelcome() {
         preload={open ? "auto" : "none"}
         onPlay={() => { setPlaying(true); done(); }}
         onPause={() => setPlaying(false)}
-        onEnded={() => { setPlaying(false); setTimeout(close, 1200); }}
+        onEnded={finish}
         onTimeUpdate={(e) => {
           const t = e.currentTarget.currentTime;
           const c = (cues as Cue[]).find((x) => t >= x.at && t < x.end + 0.4) ?? null;
@@ -173,14 +202,23 @@ export function VoiceWelcome() {
             <p className="voice-tour-step">
               {line?.view ? `${NAMES[line.view] ?? ""} · ${at + 1} of ${cues.length}` : blocked && !asking ? "Click anywhere to hear her" : "Welcome"}
             </p>
-            <p className="voice-tour-line">{asking ? ASK : line?.text ?? "Welcome to KALYPSO."}</p>
+            <p className="voice-tour-line">{asking ? ASK : ended ? `Try this first: ${ended}` : line?.text ?? "Welcome to KALYPSO."}</p>
+            {ended && (
+              <>
+                <p className="faint small" style={{ margin: 0 }}>{isLive() ? "Change your profile, or play this tour again, in Settings, Preferences." : "Play this tour again in Settings, Preferences."}</p>
+                <div className="row" style={{ gap: 8, marginTop: 8 }}>
+                  <button className="btn primary" autoFocus onClick={tryTask}>Ask kalypso</button>
+                  <button className="btn ghost" onClick={close}>Close</button>
+                </div>
+              </>
+            )}
             {asking && (
               <div className="row" style={{ gap: 8, marginTop: 8 }}>
                 <button className="btn primary" autoFocus onClick={takeTour}><Play size={13} /> Take the tour</button>
                 <button className="btn ghost" onClick={close}>Skip for now</button>
               </div>
             )}
-            {line && !playing && <button className="btn sm" onClick={start}><Play size={12} /> Resume</button>}
+            {line && !playing && !ended && <button className="btn sm" onClick={start}><Play size={12} /> Resume</button>}
             {playing && line?.view && <button className="btn ghost sm" onClick={() => audio.current?.pause()}><Pause size={12} /> Pause</button>}
           </div>
         </div>

@@ -5,6 +5,10 @@ import { api, errorMessage, isLive, onUsage, useBudgetOverview } from "../backen
 import type { BudgetOverview } from "../bindings/BudgetOverview";
 import type { CleanupReport } from "../bindings/CleanupReport";
 import type { WarmReport } from "../bindings/WarmReport";
+import type { UsageRun } from "../bindings/UsageRun";
+import type { UsageRequest } from "../bindings/UsageRequest";
+import type { UsageTotals } from "../bindings/UsageTotals";
+import type { InputParts } from "../bindings/InputParts";
 import { Card } from "@astryxdesign/core/Card";
 import { HStack, VStack, StackItem } from "@astryxdesign/core/Layout";
 import { Heading, Text } from "@astryxdesign/core/Text";
@@ -294,6 +298,7 @@ export function Budget() {
 
       {isLive() && (
         <VStack gap={4}>
+          <RecentRuns ns={state.ns} />
           <ToolCleanup ns={state.ns} />
           <CacheKeepAlive ns={state.ns} />
         </VStack>
@@ -521,5 +526,84 @@ function CacheKeepAlive({ ns }: { ns: string }) {
         </HStack>
       </VStack>
     </Card>
+  );
+}
+
+const tokens = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k` : String(n));
+const when = (ts: string) => new Date(ts.replace(" ", "T") + "Z").toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+const share = (part: number, whole: number) => (whole ? Math.round((part / whole) * 100) : 0);
+
+/** Input as new, read from cache and written to cache, and by part; output with its thinking share. */
+function TokenCells({ t, parts }: { t: UsageTotals; parts: InputParts }) {
+  const input = t.input_tokens + t.cache_read + t.cache_write;
+  const split = ([["system", parts.system], ["tools", parts.tools], ["history", parts.history], ["tool results", parts.tool_results]] as const)
+    .filter(([, n]) => n > 0).map(([k, n]) => `${k} ${tokens(n)}`).join(" · ");
+  // Writing nearly the whole input on every request means something early in it keeps changing.
+  const rewritten = t.requests >= 3 && t.cache_write > 0 && t.cache_write >= input * 0.8;
+  return (
+    <>
+      <td className="mono">{tokens(input)}<div className="faint small">{share(t.cache_read, input)}% cached{t.cache_write ? ` · ${tokens(t.cache_write)} written` : ""}</div>
+        {split && <div className="faint small">{split}</div>}
+        {rewritten && <div className="small" style={{ color: "var(--warn)" }}>Cache rewritten on almost every request</div>}
+      </td>
+      <td className="mono">{tokens(t.output_tokens)}{t.reasoning_tokens > 0 && <div className="faint small">{share(t.reasoning_tokens, t.output_tokens)}% thinking</div>}</td>
+    </>
+  );
+}
+
+/** Runs (#131): what each run of an agent cost, and where its tokens went, request by request. */
+function RecentRuns({ ns }: { ns: string }) {
+  const [runs, setRuns] = useState<UsageRun[] | null>(null);
+  const [open, setOpen] = useState<string | null>(null);
+  // Keyed by run, so a slow answer for a run closed since can't show under another.
+  const [requests, setRequests] = useState<{ id: string; list: UsageRequest[] }>({ id: "", list: [] });
+  useEffect(() => {
+    setOpen(null);
+    setRuns(null);
+    api.usageRuns(ns, 30).then(setRuns).catch(() => setRuns([]));
+  }, [ns]);
+  if (!runs?.length) return null;
+  const toggle = (r: UsageRun) => {
+    const id = `${r.key_id}/${r.source}`;
+    if (open === id) return setOpen(null);
+    setOpen(id);
+    api.usageRunRequests(ns, r.key_id, r.source).then((list) => setRequests({ id, list })).catch(() => {});
+  };
+  return (
+    <div className="card flush" style={{ marginTop: 16 }}>
+      <div className="card-head" style={{ padding: "16px 16px 0" }}>
+        <span className="card-title">Recent runs</span>
+        <span className="spacer" />
+        <span className="faint small">A run is one agent's requests with one key. Click a run for each request.</span>
+      </div>
+      <table className="table">
+        <thead><tr><th>Run</th><th>Last request</th><th>Requests</th><th>Input</th><th>Output</th><th>Cost</th></tr></thead>
+        <tbody>
+          {runs.map((r) => {
+            const id = `${r.key_id}/${r.source}`;
+            const t = r.totals;
+            return [
+              <tr key={id} onClick={() => toggle(r)} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(r); } }}
+                tabIndex={0} style={{ cursor: "pointer" }} aria-expanded={open === id}>
+                <td><div style={{ fontWeight: 500 }}>{r.source}</div><div className="faint small">{r.models.join(", ")}</div></td>
+                <td className="faint">{when(r.ended)}</td>
+                <td className="mono">{t.requests}{t.errors > 0 && <div className="faint small">{t.errors} failed</div>}</td>
+                <TokenCells t={t} parts={r.parts} />
+                <td className="mono">{usd(dollars(t.cost_micros))}{t.requests > 1 && <div className="faint small">{usd(dollars(t.cost_micros / t.requests))} each</div>}</td>
+              </tr>,
+              open === id && requests.id === id && requests.list.map((q, i) => (
+                <tr key={`${id}-${i}`} className="faint" style={{ background: "var(--bg-2, transparent)" }}>
+                  <td className="small" style={{ paddingLeft: 28 }}>{q.model}{q.status >= 400 && ` · failed (${q.status})`}</td>
+                  <td className="small">{when(q.ts)}</td>
+                  <td className="small mono">{(q.latency_ms / 1000).toFixed(1)}s</td>
+                  <TokenCells t={q.totals} parts={q.parts} />
+                  <td className="small mono">{usd(dollars(q.totals.cost_micros))}</td>
+                </tr>
+              )),
+            ];
+          })}
+        </tbody>
+      </table>
+    </div>
   );
 }

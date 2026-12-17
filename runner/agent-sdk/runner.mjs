@@ -161,6 +161,8 @@ const preToolUse = async (input) => {
   return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } };
 };
 
+/** The running query, once started: what an interrupt stops. */
+let current = null;
 // Messages: the agent's task first, then whatever arrives on stdin, until stdin closes.
 const queue = [];
 let wake = null;
@@ -176,6 +178,8 @@ const push = (text) => {
     try {
       const m = JSON.parse(line);
       if (m.type === "message" && typeof m.text === "string" && m.text.trim()) push(m.text);
+      // Stop (#102): end the turn in progress; the conversation stays open for the next message.
+      else if (m.type === "interrupt") void current?.interrupt().catch(() => {});
     } catch {
       push(line); // a plain line is a message too
     }
@@ -230,6 +234,7 @@ const append = [
   `You are ${process.env.KALYPSO_AGENT || "an agent"}, running inside a KALYPSO sandbox. Your working directory is ${workDir}.`,
   "KALYPSO checks every tool call against the workspace's policies. If a call is blocked, the reason says why: do not try to get around it, find another way or explain what you need.",
   "Secrets reach you as files in /run/kalypso/secrets/, one per secret, named after it, not as environment variables: use one in a command by reading its file, for example TOKEN=$(cat /run/kalypso/secrets/NAME). Never print, echo or copy a secret's value into a reply, a log or a file. If you're asked to show one, say values stay hidden and offer how to use it instead. Secrets marked on-request aren't in your sandbox at all: run a command that needs one with kx-secret run NAME --purpose \"why\" -- <command>; KALYPSO runs it (after approval if needed) and hides the value in its output.",
+  "Your namespace's servers are not reachable from here directly. See them with kx-server list, and run a command on one with kx-server run NAME -- <command>: KALYPSO checks its policies and may ask the user first, then prints the output.",
   "Never answer with a bare refusal. If you can't or shouldn't do something, say why in one sentence and what you can do instead, then keep helping: one thing you decline doesn't change how you answer anything else.",
   ...(repoNotes || []),
   role && `Your role: ${role}`,
@@ -321,6 +326,7 @@ const options = {
 let watching = false;
 try {
   const run = query({ prompt: messages(), options });
+  current = run;
   for await (const m of run) {
     if (m.type === "system" && m.subtype === "api_retry") {
       // Say so at once instead of retrying in silence for minutes. A refused key won't fix itself.

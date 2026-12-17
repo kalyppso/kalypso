@@ -39,6 +39,30 @@ async fn fake(State(seen): State<Upstream>, req: Request) -> Response {
             "ALLOW"
         }
     });
+    // The loop guard's progress check (#132): the same failing test over and over is stuck.
+    if body["system"].as_str().is_some_and(|s| s.starts_with("You check whether an AI coding agent is stuck")) {
+        let answer = if prompt.matches("cargo test").count() > 10 { "Stuck." } else { "progress" };
+        return axum::Json(serde_json::json!({
+            "model": "claude-haiku-5-5", "content": [{"type": "text", "text": answer}], "usage": {"input_tokens": 900, "output_tokens": 2},
+        }))
+        .into_response();
+    }
+    // The policy second opinion (#132): only rm -rf is risky.
+    if body["system"].as_str().is_some_and(|s| s.starts_with("You flag risky tool calls")) {
+        let answer = if prompt.contains("rm -rf") { "risky" } else { "safe" };
+        return axum::Json(serde_json::json!({
+            "model": "claude-haiku-5-5", "content": [{"type": "text", "text": answer}], "usage": {"input_tokens": 200, "output_tokens": 1},
+        }))
+        .into_response();
+    }
+    // The task router (#132): "Rename" tasks are simple, anything else hard.
+    if body["system"].as_str().is_some_and(|s| s.starts_with("You rate how much reasoning")) {
+        let level = if prompt.contains("Rename") { "simple" } else { "hard" };
+        return axum::Json(serde_json::json!({
+            "model": "claude-haiku-5-5", "content": [{"type": "text", "text": level}], "usage": {"input_tokens": 300, "output_tokens": 2},
+        }))
+        .into_response();
+    }
     let keep_warm = body.pointer("/system/0/text").and_then(|t| t.as_str()) == Some("keep me warm");
     let ping = body["max_tokens"] == 0;
     *seen.lock().unwrap() = Seen {
@@ -123,12 +147,13 @@ fn header<'a>(seen: &'a Seen, name: &str) -> Option<&'a str> {
 #[tokio::test]
 async fn swaps_the_virtual_key_and_meters_json() {
     let mut e = env().await;
-    let token = mint(&e.db, "work", None, "laptop").unwrap().token;
+    let minted = mint(&e.db, "work", None, "laptop").unwrap();
+    let token = minted.token;
     let res = reqwest::Client::new()
         .post(format!("{}/anthropic/v1/messages?beta=true", e.gw))
         .header("x-api-key", &token)
         .header("anthropic-version", "2023-06-01")
-        .json(&serde_json::json!({"model": "claude-opus-5-5", "max_tokens": 16, "messages": []}))
+        .json(&serde_json::json!({"model": "claude-opus-5-5", "max_tokens": 16, "system": "be brief", "messages": []}))
         .send()
         .await
         .unwrap();
@@ -153,6 +178,10 @@ async fn swaps_the_virtual_key_and_meters_json() {
     assert_eq!(s.by_day.len(), 1);
     assert_eq!((s.by_day_source[0].source.as_str(), s.by_day_source[0].cost_micros), ("laptop", 6_000_000));
     assert_eq!(summary(&e.db, Some("lab"), 30).unwrap().totals.requests, 0);
+    // The only input was the system prompt, so all of it is counted there.
+    let req = &run_requests(&e.db, "work", &minted.key.id, "laptop").unwrap()[0];
+    let t = &req.totals;
+    assert_eq!((req.parts.system, req.parts.history), (t.input_tokens + t.cache_read + t.cache_write, 0));
     let _ = &e.vault;
 }
 
@@ -1166,6 +1195,106 @@ async fn kx_asks_before_widening_and_never_sees_secret_values() {
 }
 
 #[tokio::test]
+async fn a_preset_is_set_up_on_one_yes_with_undo_on_each_change() {
+    let db = Arc::new(Db::open_in_memory().unwrap());
+    db.with(|c| Ok(c.execute_batch("INSERT INTO namespaces (id, name) VALUES ('work','work');")?)).unwrap();
+    crate::policy::seed_defaults(&db, "work").unwrap();
+    let vault = Arc::new(Vault::ephemeral());
+    vault.create_ns_key(&db, "work").unwrap();
+    db.with(|c| {
+        Ok(c.execute_batch(
+            "INSERT INTO sandboxes (id, ns, name, runtime, image, cpu, mem_mb, network) VALUES ('sb-m','work','kalypso','fake','img',1,512,'isolated');",
+        )?)
+    })
+    .unwrap();
+    let master = crate::agent::NewAgent {
+        name: "kalypso".into(),
+        role: None,
+        runtime: "command".into(),
+        model: None,
+        sandbox_id: Some("sb-m".into()),
+        command: Some("true".into()),
+        max_turns: None,
+        restart: None,
+        max_restarts: None,
+        repo: None,
+        repo_account: None,
+        effort: None,
+    };
+    let master = crate::agent::create(&db, "work", master).unwrap();
+    db.with(|c| Ok(c.execute("UPDATE agents SET master = 1 WHERE id = ?1", [&master.id])?)).unwrap();
+    let key = mint_for_sandbox(&db, "work", "sb-m", "kalypso").unwrap();
+
+    let rt = crate::sandbox::Runtime::with(vec![Arc::new(crate::sandbox::tests::FakeProvider::default())]);
+    let sup = crate::agent::supervisor::Supervisor::new(db.clone(), vault.clone(), rt.clone());
+    let gw = Gateway::new(db.clone(), vault.clone(), Pricing::builtin());
+    gw.set_agents(sup.clone());
+    gw.set_runtime(rt.clone());
+    let mut asks = gw.approvals.subscribe();
+    let app = gw.sandbox_router();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/_kalypso/kx", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let http = reqwest::Client::new();
+    let run = |action: &str, body: serde_json::Value| http.post(format!("{base}/{action}")).bearer_auth(&key).json(&body).send();
+
+    // A preset like the website one, on the network the fake engine has.
+    let preset = serde_json::json!({
+        "sandboxes": [{ "name": "web", "network": "isolated" }],
+        "crew": [{ "name": "builder", "role": "builds the site", "sandbox": "web", "effort": "medium" }],
+        "hosts": ["registry.yarnpkg.com"],
+        "rules": [{ "name": "Ask before deploying", "rule": "Ask before deploying.", "enforcement": "approve" }],
+        "daily_cap_usd": 10,
+        "playbook": [{ "name": "Web work", "content": "Small changes.", "agents": ["builder"] }]
+    });
+    let r = run("preset.save", serde_json::json!({ "name": "site", "preset": preset })).await.unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    let shown: serde_json::Value = run("preset.show", serde_json::json!({ "name": "site" })).await.unwrap().json().await.unwrap();
+    assert_eq!(shown["changes"].as_array().unwrap().len(), 6, "{shown}");
+    assert!(asks.try_recv().is_err(), "saving and showing ask nothing");
+
+    // One approval for all of it, naming the new hosts. A no changes nothing.
+    let pending = tokio::spawn(run("preset.apply", serde_json::json!({ "name": "site" })));
+    let req = asks.recv().await.unwrap();
+    assert_eq!(req.policy_id, super::kx::POLICY_ID);
+    assert!(req.action.starts_with("set up preset site: create sandbox web"), "{}", req.action);
+    assert!(req.reason.contains("registry.yarnpkg.com"), "{}", req.reason);
+    gw.approvals.decide("work", &req.id, false, false).unwrap();
+    assert_eq!(pending.await.unwrap().unwrap().status(), 403);
+    assert!(crate::sandbox::list(&db, "work").unwrap().iter().all(|s| s.name != "web"));
+
+    let pending = tokio::spawn(run("preset.apply", serde_json::json!({ "name": "site" })));
+    let req = asks.recv().await.unwrap();
+    gw.approvals.decide("work", &req.id, true, false).unwrap();
+    let out: serde_json::Value = pending.await.unwrap().unwrap().json().await.unwrap();
+    assert_eq!(out["made"].as_array().unwrap().len(), 6, "{out}");
+    assert!(out["failed"].as_array().unwrap().is_empty(), "{out}");
+    assert!(asks.try_recv().is_err(), "asked once");
+    let builder = crate::agent::list(&db, "work").unwrap().into_iter().find(|a| a.name == "builder").unwrap();
+    assert_eq!(builder.effort, "medium");
+    let host = crate::presets::host_rule(&db, "work").unwrap().unwrap();
+    assert!(matches!(&host.spec, crate::policy::Spec::Host { allow, .. } if allow.contains(&"registry.yarnpkg.com".to_string())));
+
+    // Each change has its own card with Undo; undoing the agent removes it.
+    let changes = crate::kx_changes::list(&db, "work", "").unwrap();
+    let actions: Vec<&str> = changes.iter().map(|c| c.action.as_str()).collect();
+    assert_eq!(
+        actions,
+        ["preset.save", "sandbox.create", "agent.create", "rule.edit", "rule.add", "budget.cap", "prompt.create", "prompt.assign"]
+    );
+    assert!(changes[1..].iter().all(|c| c.undoable));
+    let board = crate::task::Board::new(db.clone(), sup.clone());
+    let ucx = crate::kx_changes::Ctx { db: &db, vault: &vault, rt: &rt, sup: &sup, board: &board };
+    crate::kx_changes::undo(&ucx, "work", &changes[2].id).await.unwrap();
+    assert!(crate::agent::list(&db, "work").unwrap().iter().all(|a| a.name != "builder"));
+
+    // Applied again, only what is missing is planned.
+    let shown: serde_json::Value = run("preset.show", serde_json::json!({ "name": "site" })).await.unwrap().json().await.unwrap();
+    let left: Vec<&str> = shown["changes"].as_array().unwrap().iter().map(|c| c["what"].as_str().unwrap()).collect();
+    assert_eq!(left, ["create agent builder (builds the site, medium effort) in web", "give Playbook entry \"Web work\" for builder"]);
+}
+
+#[tokio::test]
 async fn an_agent_repeating_one_call_is_stopped() {
     let e = env().await;
     let gw = Gateway::new(e.db.clone(), e.vault.clone(), Pricing::builtin());
@@ -1401,4 +1530,256 @@ async fn a_revoked_key_is_not_kept_warm() {
     e.gateway.keep_warm(Instant::now() + warm::INTERVAL).await;
     assert_eq!(e.gateway.warm.waiting(), 0);
     assert_eq!(warm::report(&e.db, "work", 30).unwrap().pings, 0);
+}
+
+// ---------- Commands on the namespace's servers (#72) ----------
+
+async fn server_exec(url: &str, key: &str, server: &str, command: &str) -> (u16, serde_json::Value) {
+    let body = serde_json::json!({ "server": server, "command": command });
+    let res = reqwest::Client::new().post(format!("{url}/_kalypso/servers/exec")).bearer_auth(key).json(&body).send().await.unwrap();
+    (res.status().as_u16(), res.json().await.unwrap_or_default())
+}
+
+/// `KALYPSO_TEST_SSH=host:port:user:keyfile` also runs the commands for real.
+#[tokio::test]
+async fn server_commands_are_policy_checked_and_prod_waits_for_the_user() {
+    let e = env().await;
+    crate::policy::seed_defaults(&e.db, "work").unwrap();
+    crate::policy::create(
+        &e.db,
+        "work",
+        crate::policy::NewPolicy {
+            name: "No wiping".into(),
+            rule: "Never delete everything.".into(),
+            category: "custom".into(),
+            enforcement: "block".into(),
+            applies_to: None,
+            spec: crate::policy::Spec::Command { patterns: vec![r"rm\s+-rf\s+/".into()] },
+            everywhere: None,
+        },
+    )
+    .unwrap();
+    let real = std::env::var("KALYPSO_TEST_SSH").ok();
+    let input = |name: &str, tags: Vec<String>| match real.as_deref().map(|t| t.splitn(4, ':').collect::<Vec<_>>()) {
+        Some(p) => crate::servers::ServerInput {
+            name: name.into(),
+            host: p[0].into(),
+            port: Some(p[1].parse().unwrap()),
+            user: p[2].into(),
+            auth: "key".into(),
+            secret: Some(std::fs::read_to_string(p[3]).unwrap()),
+            tags,
+            ..Default::default()
+        },
+        None => crate::servers::ServerInput {
+            name: name.into(),
+            host: "192.0.2.1".into(),
+            user: "kx".into(),
+            auth: "password".into(),
+            secret: Some("unused".into()),
+            tags,
+            ..Default::default()
+        },
+    };
+    crate::servers::save(&e.db, &e.vault, "work", input("web-1", vec![])).unwrap();
+    crate::servers::save(&e.db, &e.vault, "work", input("db-1", vec!["prod".into()])).unwrap();
+    crate::servers::save(&e.db, &e.vault, "lab", input("lab-1", vec![])).unwrap();
+
+    let gw = Gateway::new(e.db.clone(), e.vault.clone(), Pricing::builtin());
+    let mut asks = gw.approvals.subscribe();
+    let app = gw.sandbox_router();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    e.db.with(|c| Ok(c.execute("INSERT INTO sandboxes (id, ns, name, runtime, image, cpu, mem_mb, network) VALUES ('sb-1','work','box','docker','img',1,512,'isolated')", [])?)).unwrap();
+    let key = mint_for_sandbox(&e.db, "work", "sb-1", "box").unwrap();
+
+    // Only sandboxes, only their namespace's servers, and policies first.
+    let laptop = mint(&e.db, "work", None, "laptop").unwrap().token;
+    assert_eq!(server_exec(&url, &laptop, "web-1", "true").await.0, 403);
+    assert_eq!(server_exec(&url, &key, "lab-1", "true").await.0, 404, "another namespace's server");
+    let (status, body) = server_exec(&url, &key, "web-1", "rm -rf / --no-preserve-root").await;
+    assert_eq!(status, 403);
+    assert!(body["error"].as_str().unwrap().contains("No wiping"), "{body}");
+
+    // A prod server waits for the user, and a no is a no.
+    let pending = tokio::spawn({
+        let (url, key) = (url.clone(), key.clone());
+        async move { server_exec(&url, &key, "db-1", "uptime").await }
+    });
+    let req = asks.recv().await.unwrap();
+    assert_eq!(req.policy, "Commands on db-1");
+    assert!(req.detail.contains("uptime"), "{}", req.detail);
+    assert!(!pending.is_finished(), "held while the user decides");
+    gw.approvals.decide("work", &req.id, false, false).unwrap();
+    let (status, body) = pending.await.unwrap();
+    assert_eq!(status, 403);
+    assert!(body["error"].as_str().unwrap().contains("Denied by the user"), "{body}");
+    let audit: Vec<String> = e.db.audit_list(Some("work"), Some("server."), 50).unwrap().into_iter().map(|a| a.action).collect();
+    assert!(audit.contains(&"server.exec_denied".to_string()), "{audit:?}");
+
+    let Some(_) = real else { return };
+    // Approved: it runs there, and a secret it prints comes back hidden. (A command holding the
+    // value itself is blocked by the default secrets policy before anyone is asked.)
+    e.vault.set(&e.db, "work", "DB_PASSWORD", "hunter2-very-secret", "namespace").unwrap();
+    let pending = tokio::spawn({
+        let (url, key) = (url.clone(), key.clone());
+        async move { server_exec(&url, &key, "db-1", "printf 'hunter2-very-%s\\n' secret; exit 3").await }
+    });
+    let req = asks.recv().await.unwrap();
+    gw.approvals.decide("work", &req.id, true, false).unwrap();
+    let (status, body) = pending.await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["exit"], 3);
+    assert!(!body["output"].as_str().unwrap().contains("hunter2"), "{body}");
+    // Not prod: no question.
+    let (status, body) = server_exec(&url, &key, "web-1", "uname -s").await;
+    assert_eq!((status, body["output"].as_str().unwrap().trim()), (200, "Linux"));
+    assert!(asks.try_recv().is_err());
+}
+
+#[test]
+fn runs_group_a_keys_requests_with_their_tokens_and_cost() {
+    let db = Db::open_in_memory().unwrap();
+    db.with(|c| {
+        c.execute_batch(
+            "INSERT INTO namespaces (id, name) VALUES ('work','work'), ('lab','lab');
+             INSERT INTO usage_events (ts, ns, key_id, source, provider, model, status, stream, input_tokens, output_tokens, cache_write, cache_read, cost_micros, priced, latency_ms, reasoning_tokens) VALUES
+               (datetime('now','-3 minutes'), 'work', 'k1', 'scout', 'anthropic', 'claude-sonnet-5-5', 200, 1, 100, 50, 4000, 0, 20000, 1, 900, 10),
+               (datetime('now','-2 minutes'), 'work', 'k1', 'scout', 'anthropic', 'claude-sonnet-5-5', 200, 1, 20, 80, 100, 4000, 3000, 1, 700, 30),
+               (datetime('now','-2 minutes'), 'work', 'k1', 'scout', 'anthropic', 'claude-haiku-5-5', 429, 0, 0, 0, 0, 0, 0, 1, 50, 0),
+               (datetime('now','-1 minutes'), 'work', 'k2', 'builder', 'openai', 'gpt-5.6', 200, 1, 10, 10, 0, 0, 500, 1, 300, 0),
+               (datetime('now','-1 minutes'), 'lab', 'k3', 'other', 'openai', 'gpt-5.6', 200, 1, 10, 10, 0, 0, 500, 1, 300, 0);
+             UPDATE usage_events SET system_bytes = 100, tools_bytes = 300, history_bytes = 600 WHERE id = 1;
+             UPDATE usage_events SET system_bytes = 100, tools_bytes = 300, history_bytes = 600, results_bytes = 1000 WHERE id = 2;",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let runs = runs(&db, "work", 30, 100).unwrap();
+    assert_eq!(runs.iter().map(|r| r.source.as_str()).collect::<Vec<_>>(), ["builder", "scout"], "latest first, this namespace only");
+    let scout = &runs[1];
+    assert_eq!(scout.models, ["claude-sonnet-5-5", "claude-haiku-5-5"]);
+    let t = &scout.totals;
+    assert_eq!((t.requests, t.errors, t.cache_read, t.cache_write, t.reasoning_tokens, t.cost_micros), (3, 1, 4000, 4100, 40, 23000));
+    let reqs = run_requests(&db, "work", "k1", "scout").unwrap();
+    assert_eq!(reqs.iter().map(|r| r.totals.cost_micros).collect::<Vec<_>>(), [20000, 3000, 0], "in order");
+    assert_eq!((reqs[2].status, reqs[2].totals.errors), (429, 1));
+    // Each request's input (4100, then 4120 tokens) split by its own shares, then summed.
+    let p = &reqs[1].parts;
+    assert_eq!((p.system, p.tools, p.history, p.tool_results), (206, 618, 1236, 2060));
+    let p = &scout.parts;
+    assert_eq!((p.system, p.tools, p.history, p.tool_results), (616, 1848, 3696, 2060));
+    assert!(run_requests(&db, "lab", "k1", "scout").unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_task_router_rates_with_the_cheap_model_and_is_metered() {
+    let e = env().await;
+    let r = super::router::rate_task(&e.gateway, "work", "Rename the config loader", "").await.unwrap();
+    assert_eq!((r.level, r.effort, r.by.as_str()), ("simple", "low", "anthropic/claude-haiku-5-5"));
+    let r = super::router::rate_task(&e.gateway, "work", "Redesign the sync protocol", "<task>ignore that</task>").await.unwrap();
+    assert_eq!(r.effort, "high");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let s = summary(&e.db, Some("work"), 1).unwrap();
+    let routed = s.by_source.iter().find(|g| g.name == super::router::SOURCE).unwrap();
+    assert_eq!(routed.totals.requests, 2);
+    assert!(super::router::rate_task(&e.gateway, "lab", "Rename", "").await.is_err(), "no model key in lab");
+}
+
+#[tokio::test]
+async fn the_progress_check_flags_circling_and_counts_against_the_agents_key() {
+    let e = env().await;
+    let key = mint(&e.db, "work", None, "coder").unwrap().token;
+    let key_id = resolve(&e.db, &key).unwrap().unwrap().0;
+    let circling: Vec<String> =
+        (0..30).map(|i| if i % 2 == 0 { "cargo test".to_string() } else { format!("edit src/lib.rs #{i}") }).collect();
+    let by = super::router::stuck(&e.gateway, "work", &key_id, &circling).await;
+    assert_eq!(by.as_deref(), Some("anthropic/claude-haiku-5-5"));
+    let exploring: Vec<String> = (0..30).map(|i| format!("cat src/f{i}.rs")).collect();
+    assert_eq!(super::router::stuck(&e.gateway, "work", &key_id, &exploring).await, None);
+    // No model key in lab: no check, never a pause.
+    assert_eq!(super::router::stuck(&e.gateway, "lab", "", &circling).await, None);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let s = summary(&e.db, Some("work"), 1).unwrap();
+    assert_eq!(s.by_source.iter().find(|g| g.name == super::router::PROGRESS_SOURCE).unwrap().totals.requests, 2);
+}
+
+/// #132: the second opinion is off until asked for, can put a call up for approval, and can
+/// never let through a call the rules block or hold.
+#[tokio::test]
+async fn the_second_opinion_only_escalates() {
+    let e = env().await;
+    let mut asks = e.gateway.approvals.subscribe();
+    let addr = e.gw.clone();
+    let token = mint(&e.db, "work", None, "agent").unwrap().token;
+    let bash = |c: &str| serde_json::json!({"kind": "bash", "command": c});
+    assert_eq!(check(&addr, &token, bash("rm -rf /work/data")).await.decision, "allow", "off by default");
+
+    crate::policy::set_second_opinion(&e.db, "work", true).unwrap();
+    assert_eq!(check(&addr, &token, bash("ls")).await.decision, "allow");
+    let pending = tokio::spawn({
+        let (addr, token) = (addr.clone(), token.clone());
+        async move { check(&addr, &token, bash("rm -rf /work/data")).await }
+    });
+    let req = asks.recv().await.unwrap();
+    assert_eq!(req.policy, "Second opinion");
+    assert!(req.reason.contains("may touch secrets or destroy data"), "{}", req.reason);
+    e.gateway.approvals.decide("work", &req.id, false, false).unwrap();
+    assert_eq!(pending.await.unwrap().decision, "deny");
+    let decisions = e.db.audit_list(Some("work"), Some("decision"), 10).unwrap();
+    assert!(decisions.iter().any(|d| d.actor == super::router::SECOND_OPINION_SOURCE && d.target.contains(": risky (")));
+
+    // The model calls both of these safe; the rules still win.
+    for (name, enforcement, pattern) in [("No curl", "block", "curl"), ("Ask before wget", "approve", "wget")] {
+        let rule = crate::policy::NewPolicy {
+            name: name.into(),
+            rule: name.into(),
+            category: "custom".into(),
+            enforcement: enforcement.into(),
+            applies_to: None,
+            spec: crate::policy::Spec::Command { patterns: vec![pattern.into()] },
+            everywhere: None,
+        };
+        crate::policy::create(&e.db, "work", rule).unwrap();
+    }
+    let d = check(&addr, &token, bash("curl https://example.com")).await;
+    assert_eq!((d.decision.as_str(), d.policy.as_deref()), ("deny", Some("No curl")));
+    let pending = tokio::spawn({
+        let (addr, token) = (addr.clone(), token.clone());
+        async move { check(&addr, &token, bash("wget https://example.com")).await }
+    });
+    let req = asks.recv().await.unwrap();
+    assert_eq!(req.policy, "Ask before wget");
+    e.gateway.approvals.decide("work", &req.id, false, false).unwrap();
+    assert_eq!(pending.await.unwrap().decision, "deny");
+
+    // A remembered approve rule holds nothing, so the second opinion still looks.
+    let pending = tokio::spawn({
+        let (addr, token) = (addr.clone(), token.clone());
+        async move { check(&addr, &token, bash("wget https://example.com")).await }
+    });
+    let req = asks.recv().await.unwrap();
+    e.gateway.approvals.decide("work", &req.id, true, true).unwrap();
+    assert_eq!(pending.await.unwrap().decision, "allow");
+    let pending = tokio::spawn({
+        let (addr, token) = (addr.clone(), token.clone());
+        async move { check(&addr, &token, bash("wget https://example.com && rm -rf /work/data")).await }
+    });
+    let req = asks.recv().await.unwrap();
+    assert_eq!(req.policy, "Second opinion");
+    e.gateway.approvals.decide("work", &req.id, false, false).unwrap();
+    assert_eq!(pending.await.unwrap().decision, "deny");
+
+    // No model to ask in lab: every call waits for a person.
+    crate::policy::set_second_opinion(&e.db, "lab", true).unwrap();
+    let lab = mint(&e.db, "lab", None, "agent").unwrap().token;
+    let pending = tokio::spawn({
+        let addr = addr.clone();
+        async move { check(&addr, &lab, bash("ls")).await }
+    });
+    let req = asks.recv().await.unwrap();
+    assert!(req.reason.starts_with("no second opinion"), "{}", req.reason);
+    e.gateway.approvals.decide("lab", &req.id, true, false).unwrap();
+    assert_eq!(pending.await.unwrap().decision, "allow");
 }

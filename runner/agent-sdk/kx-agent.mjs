@@ -3,7 +3,7 @@
 // agent and plan commands it started with; `kx agent list` and `kx-agent list` are the same.
 //
 //   kx actions                       what you can do here, and what waits for the user's yes
-//   kx sandbox|rule|budget|secret|provider|skill|mcp|board VERB ...   (see kx help)
+//   kx sandbox|rule|budget|secret|provider|skill|mcp|board|playbook VERB ...   (see kx help)
 //
 //   kx-agent list
 //   kx-agent create NAME --role "what it does" [--model M] [--effort low|medium|high] [--repo owner/name] [--task "first task"] [--max-turns N]
@@ -75,6 +75,14 @@ const KX_USAGE = `usage: kx AREA VERB ...   (every change is checked like in the
   kx board review TASK_ID approve|changes [--note TEXT]
   kx prompt list | assign PROMPT AGENT | unassign PROMPT AGENT
   kx prompt create NAME --content TEXT [--kind instruction|persona] [--description D]
+  kx playbook list [--repo owner/name]        playbooks: built-in, this namespace's, or a repository's
+  kx playbook run NAME "request" [--repo owner/name] [--from owner/name]
+                                               run one; --from takes it from that repository's .kalypso/playbooks
+  kx playbook show [RUN_ID] [--wait S]         runs and their phases; --wait holds until the run needs someone
+  kx playbook stop RUN_ID
+  kx preset list | show PRESET | apply PRESET  a ready setup for a kind of project; apply asks the user once
+  kx preset save NAME [--description D] [--preset JSON]
+                                               save this namespace's setup, or an edited preset
   kx insight spend [--days N] | audit [--limit N]
   kx link list | send AGENT "message" [--wait SECONDS]   message an agent you're linked to`;
 
@@ -233,6 +241,23 @@ function kxAction(area, verb, pos, flags) {
       return ["prompt.create", { name: need(0, "its name"), content: flags.content ?? die("say what it says with --content"), kind: opt(flags.kind), description: opt(flags.description) }];
     case "prompt assign": case "prompt unassign":
       return ["prompt.assign", { name: need(0, "the Playbook entry"), agent: need(1, "the agent"), on: verb === "assign" }];
+    case "playbook list":
+      return ["playbook.list", { repo: opt(flags.repo) }];
+    case "playbook run":
+      return ["playbook.run", { name: need(0, "the playbook's name"), request: pos.slice(1).join(" ").trim() || die("say what the run is for, in quotes"), repo: opt(flags.repo), from: opt(flags.from) }];
+    case "playbook show":
+      return ["playbook.show", { id: opt(pos[0]), wait: flags.wait && usd(flags.wait) }];
+    case "playbook stop":
+      return ["playbook.stop", { id: need(0, "the run's id") }];
+    case "preset list":
+      return ["preset.list", {}];
+    case "preset show": case "preset apply":
+      return [`preset.${verb}`, { name: need(0, "the preset (see kx preset list)") }];
+    case "preset save": {
+      let preset;
+      if (flags.preset !== undefined) { try { preset = JSON.parse(flags.preset); } catch { die(`--preset is not valid JSON`); } }
+      return ["preset.save", { name: need(0, "the preset's name"), description: opt(flags.description), preset }];
+    }
     case "insight spend":
       return ["insight.spend", { days: flags.days && usd(flags.days) }];
     case "insight audit":
@@ -262,7 +287,7 @@ if (cmd === "link") {
   process.exit(0);
 }
 
-const AREAS = ["sandbox", "rule", "budget", "secret", "provider", "skill", "mcp", "board", "prompt", "insight"];
+const AREAS = ["sandbox", "rule", "budget", "secret", "provider", "skill", "mcp", "board", "prompt", "playbook", "preset", "insight"];
 if (cmd === "actions" || AREAS.includes(cmd)) {
   try {
     if (cmd === "actions") {

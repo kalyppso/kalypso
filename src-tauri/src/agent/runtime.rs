@@ -171,7 +171,7 @@ impl AgentRuntime for ClaudeSdkRuntime {
             format!("KALYPSO_TASK={}", first_task(a)),
             format!("KALYPSO_MAX_TURNS={}", a.max_turns),
             // Empty: the model's own default.
-            format!("KALYPSO_EFFORT={}", a.effort),
+            format!("KALYPSO_EFFORT={}", a.effort_in_use()),
             format!("KALYPSO_MCP={}", ctx.mcp),
             format!("KALYPSO_SKILLS={}", ctx.skills),
         ];
@@ -228,7 +228,7 @@ impl AgentRuntime for OpenAiRuntime {
             format!("KALYPSO_TASK={}", first_task(a)),
             format!("KALYPSO_MAX_TURNS={}", a.max_turns),
             // Empty: the model's own default.
-            format!("KALYPSO_EFFORT={}", a.effort),
+            format!("KALYPSO_EFFORT={}", a.effort_in_use()),
             format!("KALYPSO_MCP={}", ctx.mcp),
             format!("KALYPSO_SKILLS={}", ctx.skills),
             // MCP servers at a URL go out through the sandbox's proxy settings, which Node
@@ -285,7 +285,7 @@ impl AgentRuntime for ClaudeCodeRuntime {
             format!("KALYPSO_TASK={}", a.command),
             format!("KALYPSO_MAX_TURNS={}", a.max_turns),
             // Empty: the model's own default.
-            format!("KALYPSO_EFFORT={}", a.effort),
+            format!("KALYPSO_EFFORT={}", a.effort_in_use()),
             format!("KALYPSO_MCP={}", ctx.mcp),
             format!("KALYPSO_SKILLS={}", ctx.skills),
         ];

@@ -3,6 +3,7 @@ import { GitHubAccounts } from "./GitHubAccounts";
 import { greetingOn, replayWelcome, setGreeting } from "../components/VoiceWelcome";
 import { checkForUpdates } from "../components/UpdateNotice";
 import { openSetup } from "./Setup";
+import { openOnboarding } from "./Onboarding";
 import { useCallback, useEffect, useState } from "react";
 import { api, errorMessage, isLive } from "../backend";
 import type { AuditEntry } from "../bindings/AuditEntry";
@@ -115,6 +116,20 @@ function JudgeSetting() {
   );
 }
 
+/** The judge's model also looks at calls the rules let through, and can only ask you first (#132). */
+function SecondOpinionSetting() {
+  const { state } = useStore();
+  const toast = useToast();
+  const [on, setOn] = useState<boolean | null>(null);
+  useEffect(() => { setOn(null); api.policySecondOpinion(state.ns).then(setOn).catch(() => {}); }, [state.ns]);
+  const set = (v: boolean) => api.policySecondOpinionSet(state.ns, v).then(() => setOn(v)).catch((e) => toast(errorMessage(e), "err"));
+  return (
+    <Setting title="Second opinion" desc={`The policy judge also reads every call your policies let through in ${state.ns}, and holds for your approval any that may touch secrets or destroy data. It can never allow a call a policy stops. If it can't answer, the call waits for you.`}>
+      <Toggle on={on ?? false} onChange={set} label="Second opinion" />
+    </Setting>
+  );
+}
+
 function Preferences() {
   const { state, dispatch } = useStore();
   const toast = useToast();
@@ -136,7 +151,7 @@ function Preferences() {
             {state.namespaces.map((n) => <option key={n.id} value={n.id}>{n.name}</option>)}
           </select>
         </Setting>
-        <Setting title="Voice welcome" desc="A 36-second spoken tour of where things are. It plays once on first start.">
+        <Setting title="Voice welcome" desc="A short spoken tour of where things are, offered once after setup. It ends with a first task from your profile.">
           <button className="btn sm" onClick={replayWelcome}>Play again</button>
         </Setting>
         <Setting title="Greeting on start" desc="“Welcome back”, once, each time KALYPSO opens.">
@@ -169,6 +184,7 @@ function Preferences() {
           <Toggle on={p.startPodman} onChange={(v) => set({ startPodman: v })} label="Start Podman" />
         </Setting>
         {live && <JudgeSetting />}
+        {live && <SecondOpinionSetting />}
         <Setting title="Refresh model prices" desc="Once a day, download LiteLLM's public price list from GitHub, so new models count toward budgets. Your pricing.toml still wins.">
           <Toggle on={p.refreshPrices} onChange={(v) => set({ refreshPrices: v })} label="Refresh model prices" />
         </Setting>
@@ -205,6 +221,9 @@ function Preferences() {
 
       {live && (
         <Group title="Setup">
+          <Setting title="Your profile" desc="Your setup answers: role, models, code, how careful, budget and answer style. They stay on this machine. Change them and apply the parts you want again.">
+            <button className="btn" onClick={openOnboarding}>Edit profile</button>
+          </Setting>
           <Setting title="First-run setup" desc="Walks through the container engine, your model key, a first sandbox and a first agent. Steps that are already done are skipped.">
             <button className="btn" onClick={openSetup}>Run setup</button>
           </Setting>
@@ -542,6 +561,7 @@ const KINDS = [
   { id: "budget.", label: "Budgets" },
   { id: "gateway.", label: "Gateway keys" },
   { id: "terminal.", label: "Terminals" },
+  { id: "decision", label: "Decisions" },
 ];
 
 // Security-relevant actions recorded by the core (src-tauri/src/store). Newest first.

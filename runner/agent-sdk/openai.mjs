@@ -22,6 +22,7 @@ import { mcpServers } from "./claude-common.mjs";
 import { connectMcp, watchMcp } from "./mcp.mjs";
 import { assembleResponse, fromResponse, toResponses, usesResponses } from "./responses.mjs";
 import { SUMMARY_PROMPT, afterSummary, clearToolResults, estimate, kTokens, resultLimit, tailStart, thresholds, windowFor } from "./context.mjs";
+import { metaTools, split } from "./tool-search.mjs";
 
 const SOCK = process.env.KALYPSO_GATEWAY_SOCK || "/run/kalypso/gateway/gateway.sock";
 const KEY_FILE = process.env.KALYPSO_GATEWAY_KEY_FILE || "/run/kalypso/secrets/KALYPSO_GATEWAY_KEY";
@@ -316,7 +317,9 @@ const TOOLS = [
 ];
 // MCP servers KALYPSO gives this agent (Toolkit, #25).
 const mcp = await connectMcp(mcpServers(process.env.KALYPSO_MCP, path.dirname(KEY_FILE), (text) => emit({ t: "status", text }), process.env));
-TOOLS.push(...mcp.tools);
+// Many or large MCP tools are found on demand instead of sent with every request (#131 §3).
+const mcpSplit = split(mcp.tools);
+TOOLS.push(...mcpSplit.direct, ...(mcpSplit.deferred.length ? metaTools(mcpSplit.deferred) : []));
 const byName = Object.fromEntries(TOOLS.map((t) => [t.name, t]));
 const toolSpecs = TOOLS.map((t) => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.parameters } }));
 
@@ -347,6 +350,7 @@ const system = [
   repo && `You work in the GitHub repository ${repo}, cloned at ${WORK}, on your own branch ${branch}. Commit your work there. To share it, push your branch (git push -u origin ${branch}) and open a pull request with: gh-api POST /repos/${repo}/pulls '{"title":"…","head":"${branch}","base":"<default branch>","body":"…"}'. Never push to main or master, and never force-push.`,
   "Work step by step, check your results (run the tests), and finish with a short summary of what you did.",
   mcp.tools.length && "Tools named mcp__<server>__<tool> come from MCP servers the user gave you.",
+  mcpSplit.deferred.length && "Most of your MCP tools aren't listed: find the one you need with find_tools, then call it with use_tool.",
   skills.length && `Skills you have. When a task matches one, read its file with read_file first and follow it:\n${skills.map((k) => `- ${k.name}: ${k.description} (${k.file})`).join("\n")}`,
   role && `Your role: ${role}`,
   projectInstructions(WORK, true),
@@ -567,7 +571,8 @@ async function work(task) {
       } else {
         const label = `${tool.name}  ${String(tool.summary(args) ?? "").split("\n")[0].slice(0, 300)}`;
         emit({ t: "tool", text: label });
-        const d = await check(tool.policy(args));
+        const asked = tool.policy(args);
+        const d = asked ? await check(asked) : { decision: "allow" };
         for (const w of d.warnings ?? []) emit({ t: "policy", text: `Warning: ${w}` });
         if (d.decision === "deny") {
           const reason = d.reason || "Blocked by a KALYPSO policy.";

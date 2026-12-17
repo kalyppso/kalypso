@@ -28,6 +28,8 @@ const MAX_HOPS: usize = 4;
 struct Pin {
     expected: Option<String>,
     seen: Arc<Mutex<Option<String>>>,
+    /// Pass the server's gateway socket on to the local gateway (#72): set on linked sessions.
+    gateway: bool,
 }
 
 impl client::Handler for Pin {
@@ -42,6 +44,25 @@ impl client::Handler for Pin {
         let ok = self.expected.as_ref().is_none_or(|e| *e == fp);
         *self.seen.lock().unwrap() = Some(fp);
         Ok(ok)
+    }
+
+    /// A sandbox on the server opened the gateway socket: pipe it to the local gateway's sandbox
+    /// port, which checks the sandbox's key as it does for local relays. Dropping `reply` refuses.
+    async fn server_channel_open_forwarded_streamlocal(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        _socket_path: &str,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> std::result::Result<(), Self::Error> {
+        let Some(port) = crate::gateway::sandbox_port().filter(|_| self.gateway) else { return Ok(()) };
+        reply.accept().await;
+        tokio::spawn(async move {
+            if let Ok(mut local) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                let _ = tokio::io::copy_bidirectional(&mut channel.into_stream(), &mut local).await;
+            }
+        });
+        Ok(())
     }
 }
 
@@ -83,12 +104,31 @@ pub struct Session {
     pub host_key: String,
 }
 
-fn config() -> Arc<client::Config> {
-    Arc::new(client::Config { inactivity_timeout: Some(Duration::from_secs(60)), ..Default::default() })
+/// A linked session stays open for as long as its sandboxes do, so it pings instead of timing out.
+fn config(linked: bool) -> Arc<client::Config> {
+    Arc::new(if linked {
+        client::Config {
+            inactivity_timeout: None,
+            keepalive_interval: Some(Duration::from_secs(20)),
+            keepalive_max: 3,
+            ..Default::default()
+        }
+    } else {
+        client::Config { inactivity_timeout: Some(Duration::from_secs(60)), ..Default::default() }
+    })
 }
 
 /// Connect and log in to `s`, through its jump hosts.
 pub async fn connect(db: &Db, vault: &Vault, s: &Server) -> std::result::Result<Session, Failure> {
+    open(db, vault, s, false).await
+}
+
+/// [`connect`] for running sandboxes there (#72): kept alive, and carrying the gateway back.
+pub async fn connect_linked(db: &Db, vault: &Vault, s: &Server) -> std::result::Result<Session, Failure> {
+    open(db, vault, s, true).await
+}
+
+async fn open(db: &Db, vault: &Vault, s: &Server, linked: bool) -> std::result::Result<Session, Failure> {
     // The chain from the first hop to `s`.
     let mut chain = vec![s.clone()];
     while let Some(via) = chain.last().and_then(|c| c.via.clone()) {
@@ -102,13 +142,14 @@ pub async fn connect(db: &Db, vault: &Vault, s: &Server) -> std::result::Result<
     let mut hops: Vec<client::Handle<Pin>> = Vec::new();
     for (i, srv) in chain.iter().enumerate() {
         let seen = Arc::new(Mutex::new(None));
-        let pin = Pin { expected: srv.host_key.clone(), seen: seen.clone() };
+        let last = i + 1 == chain.len();
+        let pin = Pin { expected: srv.host_key.clone(), seen: seen.clone(), gateway: linked && last };
         let connected = tokio::time::timeout(CONNECT_TIMEOUT, async {
             match hops.last() {
-                None => client::connect(config(), (srv.host.as_str(), srv.port), pin).await,
+                None => client::connect(config(linked), (srv.host.as_str(), srv.port), pin).await,
                 Some(prev) => {
                     let ch = prev.channel_open_direct_tcpip(srv.host.clone(), srv.port as u32, "127.0.0.1", 0).await?;
-                    client::connect_stream(config(), ch.into_stream(), pin).await
+                    client::connect_stream(config(linked), ch.into_stream(), pin).await
                 }
             }
         })
@@ -190,6 +231,36 @@ impl Session {
             return Err(KalypsoError::Runtime(format!("the command didn't finish within {}s", COMMAND_TIMEOUT.as_secs())));
         }
         Ok((code.unwrap_or(255), String::from_utf8_lossy(&out).into_owned()))
+    }
+
+    /// Ask the server to listen on the Unix socket `path` and send its connections here,
+    /// where they go to the gateway (see [`Pin`]).
+    pub async fn forward_gateway(&self, path: &str) -> Result<()> {
+        self.handle
+            .streamlocal_forward(path)
+            .await
+            .map_err(|e| KalypsoError::Runtime(format!("the server refused to forward the gateway socket: {}", plain(&e))))
+    }
+
+    /// Serve the server's Unix socket `remote` (its container engine) at `local`, a socket in a
+    /// folder only this user can open. Stops once the session is gone.
+    #[cfg(unix)]
+    pub fn serve_socket(self: &Arc<Self>, remote: String, local: &std::path::Path) -> Result<()> {
+        let _ = std::fs::remove_file(local);
+        let listener = tokio::net::UnixListener::bind(local)?;
+        let me = Arc::downgrade(self);
+        tokio::spawn(async move {
+            while let Ok((mut conn, _)) = listener.accept().await {
+                let Some(s) = me.upgrade() else { break };
+                let remote = remote.clone();
+                tokio::spawn(async move {
+                    if let Ok(ch) = s.handle.channel_open_direct_streamlocal(remote).await {
+                        let _ = tokio::io::copy_bidirectional(&mut conn, &mut ch.into_stream()).await;
+                    }
+                });
+            }
+        });
+        Ok(())
     }
 
     pub async fn close(self) {

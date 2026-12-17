@@ -36,7 +36,7 @@ const fromRecord = (r: TaskRecord): Task => ({
   status: r.status as TaskStatus, priority: r.priority as Task["priority"], progress: 0,
   startedAt: hhmm(r.started_at), minutes: Math.round(r.seconds / 60), cost: r.cost_usd, pr: null,
   note: r.status_note, result: r.result, reviewNote: r.review_note, attempts: r.attempts,
-  verify: r.verify || undefined, maxAttempts: r.max_attempts,
+  verify: r.verify || undefined, maxAttempts: r.max_attempts, rating: r.rating || undefined,
 });
 
 /**
@@ -431,6 +431,8 @@ function TaskPanel({ board, task, onClose }: { board: Board; task: Task; onClose
               />
               {tooLong && <span className="field-error" role="alert">Keep the description under {MAX_DESCRIPTION} characters; changes past that aren't saved.</span>}
             </div>
+
+            {board.live && task.rating && <p className="dim small">Rated {task.rating}</p>}
 
             {board.live && task.result && (task.status === "review" || task.status === "done" || task.status === "failed" || (task.status === "queued" && checkFailed)) && (
               <section>

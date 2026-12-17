@@ -35,6 +35,7 @@ use crate::agent::supervisor::Supervisor;
 use crate::agent::{self, AgentPatch, AgentRecord};
 use crate::kx_changes::Undo;
 use crate::policy::{self, Answer, ApprovalRequest, Policy, Spec};
+use crate::presets::{self, Op, Preset};
 use crate::sandbox::{self, NewSandbox, SandboxRecord};
 use crate::vault::SecretMeta;
 use crate::{budget, mcp, ops, providers, skills, task};
@@ -124,6 +125,26 @@ const ACTIONS: &[Action] = &[
     Action("kx prompt list", "the Playbook: instructions and personas, and who has them", Asks::Never),
     Action("kx prompt create NAME --content TEXT [--kind instruction|persona] [--description D]", "add one to the Playbook", Asks::Never),
     Action("kx prompt assign|unassign PROMPT AGENT", "give an agent a Playbook entry, or take it away", Asks::Never),
+    Action("kx playbook list [--repo owner/name]", "playbooks: built-in, the namespace's, or a repository's", Asks::Never),
+    Action(
+        "kx playbook run NAME \"request\" [--repo owner/name] [--from owner/name]",
+        "run a playbook on a request; --from takes it from a repository's .kalypso/playbooks",
+        Asks::When("a repository's playbook isn't approved in this version"),
+    ),
+    Action("kx playbook show [RUN_ID] [--wait S]", "runs and where each stands; --wait holds until the run needs someone", Asks::Never),
+    Action("kx playbook stop RUN_ID", "stop a run and its unfinished tasks", Asks::Never),
+    Action("kx preset list", "ready setups for kinds of project, and the signs of each in a request or repository", Asks::Never),
+    Action("kx preset show PRESET", "the plan: what applying it here would create, and what needs the user's yes", Asks::Never),
+    Action(
+        "kx preset apply PRESET",
+        "set up its crew, sandboxes, hosts, MCP servers, skills, rules, cap and Playbook, each with Undo",
+        Asks::Always,
+    ),
+    Action(
+        "kx preset save NAME [--description D] [--preset JSON]",
+        "save this namespace's setup as a preset, or save an edited one; every namespace can apply it",
+        Asks::Never,
+    ),
     Action("kx insight spend [--days N]", "spend and tokens by model and by agent", Asks::Never),
     Action("kx insight audit [--limit N]", "the latest changes in this namespace, and who made them", Asks::Never),
 ];
@@ -221,6 +242,14 @@ async fn dispatch(cx: &Kx, action: &str, body: &[u8]) -> Out {
         "prompt.list" => prompt_list(cx),
         "prompt.create" => prompt_create(cx, args(body)?),
         "prompt.assign" => prompt_assign(cx, args(body)?),
+        "playbook.list" => playbook_list(cx, args(body)?).await,
+        "playbook.run" => playbook_run(cx, args(body)?).await,
+        "playbook.show" => playbook_show(cx, args(body)?).await,
+        "playbook.stop" => playbook_stop(cx, args(body)?).await,
+        "preset.list" => preset_list(cx),
+        "preset.show" => preset_show(cx, args(body)?),
+        "preset.apply" => preset_apply(cx, args(body)?).await,
+        "preset.save" => preset_save(cx, args(body)?),
         "insight.spend" => insight_spend(cx, args(body)?),
         "insight.audit" => insight_audit(cx, args(body)?),
         other => Err(fail(StatusCode::NOT_FOUND, format!("kx has no action {other}. See what it can do with: kx actions"))),
@@ -271,7 +300,12 @@ impl Kx {
     }
 
     async fn ask_as(&self, policy_id: &str, what: &str, why: &str) -> std::result::Result<(), Response> {
-        ask_as(&self.gw, &self.me, policy_id, what, why).await
+        ask_as(&self.gw, &self.me, policy_id, what, what, why).await
+    }
+
+    /// Ask, showing `detail` (the full text being approved) under the one-line `what`.
+    async fn ask_detail(&self, what: &str, detail: &str, why: &str) -> std::result::Result<(), Response> {
+        ask_as(&self.gw, &self.me, POLICY_ID, what, detail, why).await
     }
 
     fn agents(&self) -> std::result::Result<Vec<AgentRecord>, Response> {
@@ -338,10 +372,10 @@ impl Kx {
 /// Wait for the user's yes to `what`, asked by `me` (the master agent) in Ask and the app-wide
 /// prompt. A no, or no answer in time, is a 403 with the reason; both are logged and audited.
 pub(super) async fn ask(gw: &Gateway, me: &AgentRecord, what: &str, why: &str) -> std::result::Result<(), Response> {
-    ask_as(gw, me, POLICY_ID, what, why).await
+    ask_as(gw, me, POLICY_ID, what, what, why).await
 }
 
-async fn ask_as(gw: &Gateway, me: &AgentRecord, policy_id: &str, what: &str, why: &str) -> std::result::Result<(), Response> {
+async fn ask_as(gw: &Gateway, me: &AgentRecord, policy_id: &str, what: &str, detail: &str, why: &str) -> std::result::Result<(), Response> {
     let ns = me.ns.clone();
     let synthetic = Policy {
         id: policy_id.into(),
@@ -372,7 +406,7 @@ async fn ask_as(gw: &Gateway, me: &AgentRecord, policy_id: &str, what: &str, why
         rule: POLICY_RULE.into(),
         reason: why.into(),
         source: me.name.clone(),
-        detail: what.into(),
+        detail: detail.into(),
         action: what.into(),
     };
     // Each change is asked for on its own: "don't ask again" doesn't carry over.
@@ -1174,6 +1208,318 @@ fn prompt_assign(cx: &Kx, req: Assign) -> Out {
     Ok(json!({ "name": p.name, "agent": a.name, "assigned": req.on }))
 }
 
+// ---------- Playbooks (#135) ----------
+
+#[derive(Deserialize)]
+struct PlaybookFrom {
+    #[serde(default)]
+    repo: Option<String>,
+}
+
+async fn playbook_list(cx: &Kx, req: PlaybookFrom) -> Out {
+    let all = match req.repo.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+        Some(repo) => crate::playbook::from_repo(&cx.gw.db, &cx.gw.vault, &cx.gw.github(), cx.ns(), repo).await.map_err(error)?,
+        None => crate::playbook::list(&cx.gw.db, cx.ns()).map_err(error)?,
+    };
+    Ok(json!(all
+        .iter()
+        .map(|p| json!({
+            "name": p.name, "description": p.description, "source": p.source, "approved": p.approved, "error": p.error,
+            "phases": p.phases.iter().map(|ph| json!({ "id": ph.id, "role": ph.role, "gate": ph.gate })).collect::<Vec<_>>(),
+        }))
+        .collect::<Vec<_>>()))
+}
+
+fn run_view(r: &crate::playbook::PlaybookRun, agents: &[AgentRecord]) -> Value {
+    let name = |id: &str| agents.iter().find(|a| a.id == id).map(|a| a.name.clone()).unwrap_or_default();
+    json!({
+        "id": r.id, "playbook": r.name, "source": r.source, "request": r.request, "status": r.status,
+        "phase": r.phase, "note": r.note,
+        "phases": r.phases.iter().map(|p| json!({
+            "id": p.id, "role": p.role, "gate": p.gate,
+            "tasks": p.tasks.iter().map(|t| json!({
+                "id": t.id, "title": t.title, "agent": name(&t.agent_id), "status": t.status, "note": t.status_note,
+                "attempts": t.attempts, "cost_usd": (t.cost_usd * 10_000.0).round() / 10_000.0,
+            })).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+#[derive(Deserialize)]
+struct PlaybookRunReq {
+    name: String,
+    request: String,
+    #[serde(default)]
+    repo: Option<String>,
+    /// A repository whose `.kalypso/playbooks` holds it.
+    #[serde(default)]
+    from: Option<String>,
+}
+
+async fn playbook_run(cx: &Kx, req: PlaybookRunReq) -> Out {
+    let rt = cx.rt()?;
+    let board = cx.board()?;
+    let db = &cx.gw.db;
+    let hub = cx.gw.github();
+    let from = req.from.as_deref().map(str::trim).filter(|r| !r.is_empty());
+    let p = match from {
+        Some(repo) => crate::playbook::resolve(db, &cx.gw.vault, &hub, cx.ns(), &format!("repo:{repo}"), req.name.trim()).await,
+        None => match crate::playbook::resolve(db, &cx.gw.vault, &hub, cx.ns(), crate::playbook::SOURCE_NAMESPACE, req.name.trim()).await {
+            Ok(p) => Ok(p),
+            Err(_) => crate::playbook::resolve(db, &cx.gw.vault, &hub, cx.ns(), crate::playbook::SOURCE_BUILT_IN, req.name.trim()).await,
+        },
+    }
+    .map_err(error)?;
+    if !p.error.is_empty() {
+        return Err(fail(StatusCode::BAD_REQUEST, format!("the playbook {} doesn't read: {}", p.name, p.error)));
+    }
+    // A repository's playbook is the repository's say, not the user's: they approve this exact text first.
+    let p = if p.approved {
+        p
+    } else {
+        let gates: Vec<String> = p.phases.iter().filter(|ph| !ph.gate.is_empty()).map(|ph| format!("{}: {}", ph.id, ph.gate)).collect();
+        let what = format!(
+            "run the {} playbook from {} (version {}), phases {}{}",
+            p.name,
+            p.source.trim_start_matches("repo:"),
+            &p.version[..12],
+            p.phases.iter().map(|ph| ph.id.as_str()).collect::<Vec<_>>().join(" > "),
+            if gates.is_empty() { String::new() } else { format!("; gates {}", gates.join("; ")) }
+        );
+        // The whole text, instructions and rules included: that is what the user approves.
+        cx.ask_detail(&what, &p.content, "a repository's playbook runs only after you approve that version").await?;
+        crate::playbook::approve(db, cx.ns(), &p.source, &p.content).map_err(error)?
+    };
+    let run = crate::playbook::start(db, &rt, cx.ns(), &p, &req.request, req.repo.as_deref().unwrap_or_default(), "kalypso")
+        .await
+        .map_err(error)?;
+    crate::playbook::wake(db, &board, cx.ns()).await;
+    cx.audit("playbook.run", &format!("{} ({})", p.name, p.source));
+    let run = crate::playbook::get(db, cx.ns(), &run.id).map_err(error)?;
+    Ok(run_view(&run, &cx.agents()?))
+}
+
+#[derive(Deserialize)]
+struct PlaybookShow {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    wait: Option<u64>,
+}
+
+async fn playbook_show(cx: &Kx, req: PlaybookShow) -> Out {
+    let db = &cx.gw.db;
+    let Some(id) = req.id.as_deref().map(str::trim).filter(|i| !i.is_empty()) else {
+        let all = crate::playbook::runs(db, cx.ns()).map_err(error)?;
+        let agents = cx.agents()?;
+        return Ok(json!(all.iter().take(10).map(|r| run_view(r, &agents)).collect::<Vec<_>>()));
+    };
+    crate::playbook::get(db, cx.ns(), id).map_err(error)?;
+    if let Some(secs) = req.wait {
+        // Until it needs someone: done, failed, stopped, or waiting on the user.
+        let board = cx.board()?;
+        let mut rx = board.subscribe();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(secs.min(1800));
+        while crate::playbook::get(db, cx.ns(), id).is_ok_and(|r| r.status == "running") {
+            if tokio::time::timeout_at(deadline, rx.recv()).await.is_err() {
+                break;
+            }
+        }
+    }
+    let run = crate::playbook::get(db, cx.ns(), id).map_err(error)?;
+    Ok(run_view(&run, &cx.agents()?))
+}
+
+#[derive(Deserialize)]
+struct PlaybookStop {
+    id: String,
+}
+
+async fn playbook_stop(cx: &Kx, req: PlaybookStop) -> Out {
+    let board = cx.board()?;
+    let run = crate::playbook::stop(&cx.gw.db, &board, cx.ns(), req.id.trim(), &cx.me.name).await.map_err(error)?;
+    cx.audit("playbook.stop", &run.name);
+    Ok(run_view(&run, &cx.agents()?))
+}
+
+// ---------- Presets (#136) ----------
+
+fn preset_list(cx: &Kx) -> Out {
+    let all = presets::list(&cx.gw.db).map_err(error)?;
+    Ok(json!(all
+        .iter()
+        .map(|(p, saved)| json!({ "name": p.name, "description": p.description, "signs": p.signs, "saved": saved }))
+        .collect::<Vec<_>>()))
+}
+
+#[derive(Deserialize)]
+struct PresetRef {
+    name: String,
+}
+
+fn preset_plan(cx: &Kx, name: &str) -> std::result::Result<(Preset, presets::Plan), Response> {
+    let p = presets::get(&cx.gw.db, name)
+        .map_err(|_| fail(StatusCode::NOT_FOUND, format!("there is no preset called {name}. See them with: kx preset list")))?;
+    let plan = presets::plan(&cx.gw.db, cx.ns(), cx.me.sandbox_id.as_deref(), &p).map_err(error)?;
+    Ok((p, plan))
+}
+
+fn preset_show(cx: &Kx, req: PresetRef) -> Out {
+    let (p, plan) = preset_plan(cx, &req.name)?;
+    let changes: Vec<Value> = plan.steps.iter().map(|s| json!({ "what": s.what, "gives_more_reach": s.widens })).collect();
+    Ok(json!({ "preset": p, "changes": changes, "left_as_is": plan.skipped }))
+}
+
+/// Ask the user once for the whole plan, naming what gives agents more reach, then make each
+/// change the way its own `kx` action does, recorded with its own Undo.
+async fn preset_apply(cx: &Kx, req: PresetRef) -> Out {
+    let (p, plan) = preset_plan(cx, &req.name)?;
+    if plan.steps.is_empty() {
+        return Ok(json!({ "preset": p.name, "made": [], "failed": [], "left_as_is": plan.skipped }));
+    }
+    let rt = cx.rt()?;
+    let what = format!("set up preset {}: {}", p.name, plan.steps.iter().map(|s| s.what.as_str()).collect::<Vec<_>>().join("; "));
+    let widens: Vec<&str> = plan.steps.iter().filter_map(|s| s.widens.as_deref()).collect();
+    let why = if widens.is_empty() { "nothing in it gives agents more reach".to_string() } else { widens.join("; ") };
+    cx.ask(&what, &why).await?;
+    let (mut made, mut failed) = (vec![], vec![]);
+    for s in plan.steps {
+        match preset_step(cx, &rt, s.op).await {
+            Ok(()) => made.push(s.what),
+            Err(r) => {
+                let body = axum::body::to_bytes(r.into_body(), 64 * 1024).await.unwrap_or_default();
+                failed.push(json!({ "what": s.what, "error": String::from_utf8_lossy(&body) }));
+            }
+        }
+    }
+    Ok(json!({ "preset": p.name, "made": made, "failed": failed, "left_as_is": plan.skipped }))
+}
+
+async fn preset_step(cx: &Kx, rt: &sandbox::Runtime, op: Op) -> std::result::Result<(), Response> {
+    let (db, ns) = (&cx.gw.db, cx.ns());
+    match op {
+        Op::Sandbox(s) => {
+            let sb = sandbox::create(db, rt, ns, presets::new_sandbox(&s)).await.map_err(error)?;
+            let what = format!("{} ({})", sb.name, sb.network);
+            cx.changed("sandbox.create", &what, format!("Created sandbox {what}"), Some(Undo::DeleteSandbox { id: sb.id }), "");
+        }
+        Op::Agent(a) => {
+            let req = super::agents::Create {
+                name: a.name,
+                role: a.role,
+                model: a.model,
+                repo: None,
+                task: None,
+                effort: a.effort,
+                max_turns: None,
+            };
+            let made = super::agents::new_worker(&cx.gw, &cx.me, &cx.sup, req, Some(&a.sandbox)).await?;
+            cx.changed("agent.create", &made.name, format!("Created agent {}", made.name), Some(Undo::DeleteAgent { id: made.id }), "");
+        }
+        Op::Hosts { rule, add } => {
+            // Read it again: the user may have changed it while they were asked.
+            let p = cx.rule(&rule.id)?;
+            let Spec::Host { allow, deny } = &p.spec else {
+                return Err(fail(StatusCode::CONFLICT, format!("\"{}\" no longer lists hosts", p.name)));
+            };
+            let mut allow = allow.clone();
+            for h in &add {
+                if !allow.contains(h) {
+                    allow.push(h.clone());
+                }
+            }
+            let patch = policy::PolicyPatch { spec: Some(Spec::Host { allow, deny: deny.clone() }), ..Default::default() };
+            policy::update(db, ns, &p.id, patch).map_err(error)?;
+            cx.changed("rule.edit", &p.name, format!("Allowed {} in \"{}\"", add.join(", "), p.name), Some(Undo::rule(&p)), "");
+        }
+        Op::Mcp { server_id, server, agent } => {
+            let a = cx.agent(&agent)?;
+            mcp::assign(db, ns, &server_id, &a.id, true).map_err(error)?;
+            let undo = Undo::AssignMcp { server_id, agent_id: a.id, on: false };
+            cx.changed("mcp.assign", &server, format!("Gave MCP server {server} to {}", a.name), Some(undo), "");
+        }
+        Op::Skill { skill_id, skill, agent } => {
+            let a = cx.agent(&agent)?;
+            skills::assign(db, ns, &skill_id, &a.id, true).map_err(error)?;
+            let undo = Undo::AssignSkill { skill_id, agent_id: a.id, on: false };
+            cx.changed("skill.assign", &skill, format!("Gave skill {skill} to {}", a.name), Some(undo), "");
+        }
+        Op::Rule(r) => {
+            let new = policy::NewPolicy {
+                name: r.name,
+                rule: r.rule,
+                category: r.category,
+                enforcement: r.enforcement,
+                applies_to: None,
+                spec: r.spec,
+                everywhere: None,
+            };
+            let p = policy::create(db, ns, new).map_err(error)?;
+            let summary = format!("Added rule \"{}\" ({})", p.name, p.enforcement);
+            cx.changed("rule.add", &p.name, summary, Some(Undo::DeleteRule { id: p.id }), "");
+        }
+        Op::Cap(usd) => {
+            let rule = budget::NewBudgetRule {
+                target: "namespace".into(),
+                period: "day".into(),
+                cap: micros(usd)?,
+                action: "pause".into(),
+                downgrade_to: None,
+            };
+            let r = budget::create_rule(db, ns, rule).map_err(error)?;
+            let what = budget::usd(r.cap);
+            cx.changed("budget.cap", &what, format!("Added a {what} day cap"), Some(Undo::RemoveCap { id: r.id }), "");
+        }
+        Op::Prompt { entry, existing } => {
+            let id = match existing {
+                Some(id) => id,
+                None => {
+                    let input = crate::prompts::PromptInput {
+                        id: None,
+                        name: entry.name.clone(),
+                        kind: entry.kind.clone(),
+                        description: entry.description.clone(),
+                        content: entry.content.clone(),
+                        agents: vec![],
+                    };
+                    let p = crate::prompts::save(db, ns, input).map_err(error)?;
+                    let summary = format!("Added {} \"{}\" to the Playbook", p.kind, p.name);
+                    cx.changed("prompt.create", &p.name, summary, Some(Undo::DeletePrompt { id: p.id.clone() }), "");
+                    p.id
+                }
+            };
+            for name in &entry.agents {
+                let a = cx.agent(name)?;
+                crate::prompts::assign(db, ns, &id, &a.id, true).map_err(error)?;
+                let undo = Undo::AssignPrompt { prompt_id: id.clone(), agent_id: a.id, on: false };
+                cx.changed("prompt.assign", &entry.name, format!("Gave \"{}\" to {}", entry.name, a.name), Some(undo), "");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct PresetSave {
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    /// An edited preset to save under `name`; the namespace's setup when not given.
+    #[serde(default)]
+    preset: Option<Preset>,
+}
+
+fn preset_save(cx: &Kx, req: PresetSave) -> Out {
+    let p = match req.preset {
+        Some(p) => Preset { name: req.name.trim().into(), description: req.description.unwrap_or(p.description.clone()), ..p },
+        None => presets::snapshot(&cx.gw.db, cx.ns(), &req.name, req.description.as_deref().unwrap_or_default()).map_err(error)?,
+    };
+    let p = presets::save(&cx.gw.db, p).map_err(error)?;
+    let what = format!("{} ({} agents, {} sandboxes)", p.name, p.crew.len(), p.sandboxes.len());
+    cx.changed("preset.save", &what, format!("Saved preset {what}"), None, "save it again to change it");
+    Ok(json!({ "name": p.name, "saved": true, "agents": p.crew.len(), "sandboxes": p.sandboxes.len() }))
+}
+
 // ---------- Insight ----------
 
 #[derive(Deserialize)]
@@ -1241,6 +1587,11 @@ mod parity {
         ("prompt_save", "prompt.create"),
         ("prompt_assign", "prompt.assign"),
         ("task_list", "board.list"),
+        ("playbook_list", "playbook.list"),
+        ("playbook_repo", "playbook.list"),
+        ("playbook_start", "playbook.run"),
+        ("playbook_runs", "playbook.show"),
+        ("playbook_stop", "playbook.stop"),
         ("task_create", "board.create"),
         ("task_move", "board.move"),
         ("task_review", "board.review"),
@@ -1287,6 +1638,10 @@ mod parity {
         ("gh_account_check", "the user's GitHub accounts"),
         ("gh_repos", "the user's GitHub accounts; agents use gh-api in their own repository"),
         ("budget_block_unpriced", "the user's spending rules"),
+        ("playbook_save", "the user writes playbooks; kalypso runs them"),
+        ("playbook_delete", "the user's playbooks"),
+        ("playbook_approve", "approving a repository's playbook is the user's call"),
+        ("playbook_import_role", "the user's files; kalypso makes agents with kx agent create"),
         ("gl_accounts", "the user's GitLab accounts"),
         ("gl_connect", "the user's GitLab credentials"),
         ("gl_account_rename", "the user's GitLab accounts"),
@@ -1314,9 +1669,13 @@ mod parity {
         ("policy_events", "the rule log, on the Rules page"),
         ("policy_judge", "which model judges the rules, in Settings"),
         ("policy_judge_set", "kalypso can't pick who judges it"),
+        ("policy_second_opinion", "whether calls get a second opinion, in Settings"),
+        ("policy_second_opinion_set", "kalypso can't turn off a check on itself"),
         ("policy_pending", "kalypso can't see or answer approvals"),
         ("policy_decide", "kalypso can't answer its own approvals"),
         ("sandbox_providers", "container engines on the user's machine"),
+        ("usage_runs", "the Spend page's run detail; insight.spend has the totals"),
+        ("usage_run_requests", "the Spend page's run detail; insight.spend has the totals"),
         ("sandbox_pause", "pausing is the user's brake"),
         ("agent_pause", "pausing is the user's brake"),
         ("agent_resume", "pausing is the user's brake"),
@@ -1324,6 +1683,12 @@ mod parity {
         ("agent_new_conversation", "the user's control over an agent's history"),
         ("agent_session", "the user's control over an agent's history"),
         ("agent_continue_from", "the user's control over an agent's history"),
+        ("agent_interrupt", "stopping a turn is the user's brake"),
+        ("agent_session_turns", "the user's control over an agent's history"),
+        ("agent_fork", "forking is the user's, from the agent page"),
+        ("agent_fork_changes", "the user reviews a fork's files"),
+        ("agent_fork_diff", "the user reviews a fork's files"),
+        ("agent_fork_apply", "only the user brings a fork's files back"),
         ("master_get", "kalypso itself"),
         ("master_ensure", "kalypso itself"),
         ("master_new_chat", "the user's chats"),

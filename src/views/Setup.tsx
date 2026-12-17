@@ -6,9 +6,9 @@ import { Modal } from "../components/ui";
 import { RUNNER_IMAGE } from "./Agents";
 import type { EngineStatus } from "../bindings/EngineStatus";
 
-// First-run setup (#94): engine, model key, first sandbox, first agent. It opens on the first
-// launch, can be skipped, picks up where it left off (each step checks the real state), and
-// Settings can open it again.
+// Setup (#94): engine, model key, first sandbox, first agent. It picks up where it left off (each
+// step checks the real state). The setup interview (Onboarding, #158) is what opens on first
+// launch now; this opens from Settings, Overview and the interview when no engine runs.
 
 const SETTINGS_KEY = "setup";
 type Mark = { done?: boolean; skipped?: boolean };
@@ -28,15 +28,7 @@ const STARTER_TASK =
 export const openSetup = () => window.dispatchEvent(new Event("kalypso:setup"));
 
 export function Setup() {
-  const { state } = useStore();
   const [open, setOpen] = useState(false);
-  // First launch: open, unless it was finished or skipped before.
-  useEffect(() => {
-    if (!isLive() || !state.session) return;
-    api.settingsGet(SETTINGS_KEY)
-      .then((v) => { const m = (v ?? {}) as Mark; if (!m.done && !m.skipped) setOpen(true); })
-      .catch(() => {});
-  }, [state.session]);
   useEffect(() => {
     const on = () => setOpen(true);
     window.addEventListener("kalypso:setup", on);

@@ -10,6 +10,7 @@
 //! any other OpenAI-compatible provider needs `<PROVIDER>_BASE_URL` set.
 
 pub mod pricing;
+pub mod router;
 pub mod usage;
 
 use std::net::SocketAddr;
@@ -42,6 +43,7 @@ pub mod kx;
 pub mod links;
 pub mod loops;
 pub mod secrets;
+pub mod servers;
 pub mod sessions;
 pub mod tasks;
 pub mod warm;
@@ -217,12 +219,13 @@ pub struct UsageEvent {
     pub latency_ms: u64,
 }
 
-fn record(db: &Db, key_id: &str, stream: bool, ev: &UsageEvent) -> Result<()> {
+fn record(db: &Db, key_id: &str, stream: bool, parts: [u64; 4], ev: &UsageEvent) -> Result<()> {
     db.with(|c| {
         c.execute(
             "INSERT INTO usage_events (ns, key_id, source, provider, model, status, stream, input_tokens, output_tokens,
-               cache_write, cache_read, cost_micros, priced, latency_ms, reasoning_tokens)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+               cache_write, cache_read, cost_micros, priced, latency_ms, reasoning_tokens,
+               system_bytes, tools_bytes, history_bytes, results_bytes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             rusqlite::params![
                 ev.ns,
                 key_id,
@@ -239,6 +242,10 @@ fn record(db: &Db, key_id: &str, stream: bool, ev: &UsageEvent) -> Result<()> {
                 ev.cost_micros.is_some(),
                 ev.latency_ms as i64,
                 ev.reasoning_tokens as i64,
+                parts[0] as i64,
+                parts[1] as i64,
+                parts[2] as i64,
+                parts[3] as i64,
             ],
         )?;
         Ok(())
@@ -340,6 +347,114 @@ pub fn summary(db: &Db, ns: Option<&str>, days: u32) -> Result<UsageSummary> {
         ))?;
         let unpriced = st.query_map((ns, &since), |r| r.get(0))?.collect::<std::result::Result<Vec<String>, _>>()?;
         Ok(UsageSummary { days, totals: total, by_day, by_model, by_source, by_day_source, unpriced })
+    })
+}
+
+/// Input tokens by part (#131 §7): the provider's input total (new, cached and written) split by
+/// the request's shares of system prompt, tool definitions, conversation and tool results.
+#[derive(Debug, Clone, Default, Serialize, TS)]
+#[ts(export)]
+pub struct InputParts {
+    #[ts(type = "number")]
+    pub system: i64,
+    #[ts(type = "number")]
+    pub tools: i64,
+    #[ts(type = "number")]
+    pub history: i64,
+    #[ts(type = "number")]
+    pub tool_results: i64,
+}
+
+/// Summed per request, so each request is split by its own shares. Requests from before the
+/// split was recorded count as nothing.
+const PARTS: &str = "coalesce(sum((input_tokens + cache_read + cache_write) * system_bytes / nullif(system_bytes + tools_bytes + history_bytes + results_bytes, 0)), 0),
+    coalesce(sum((input_tokens + cache_read + cache_write) * tools_bytes / nullif(system_bytes + tools_bytes + history_bytes + results_bytes, 0)), 0),
+    coalesce(sum((input_tokens + cache_read + cache_write) * history_bytes / nullif(system_bytes + tools_bytes + history_bytes + results_bytes, 0)), 0),
+    coalesce(sum((input_tokens + cache_read + cache_write) * results_bytes / nullif(system_bytes + tools_bytes + history_bytes + results_bytes, 0)), 0)";
+
+fn input_parts(r: &rusqlite::Row, at: usize) -> rusqlite::Result<InputParts> {
+    Ok(InputParts { system: r.get(at)?, tools: r.get(at + 1)?, history: r.get(at + 2)?, tool_results: r.get(at + 3)? })
+}
+
+/// One run: the requests made with one gateway key by one source (an agent, a tool), #131.
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export)]
+pub struct UsageRun {
+    pub key_id: String,
+    pub source: String,
+    pub started: String,
+    pub ended: String,
+    /// The models it used, most used first.
+    pub models: Vec<String>,
+    pub totals: UsageTotals,
+    pub parts: InputParts,
+}
+
+/// One model request, for a run's breakdown.
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export)]
+pub struct UsageRequest {
+    pub ts: String,
+    pub model: String,
+    pub status: u16,
+    pub totals: UsageTotals,
+    pub parts: InputParts,
+    #[ts(type = "number")]
+    pub latency_ms: i64,
+}
+
+/// The namespace's runs in the last `days` days, the latest first.
+pub fn runs(db: &Db, ns: &str, days: u32, limit: u32) -> Result<Vec<UsageRun>> {
+    let since = format!("-{} days", days.clamp(1, 366) - 1);
+    db.with(|c| {
+        let mut st = c.prepare(&format!(
+            "SELECT key_id, source, min(ts), max(ts), group_concat(model, char(31)), {TOTALS}, {PARTS} FROM usage_events
+             WHERE ns = ?1 AND ts >= date('now', ?2) GROUP BY key_id, source ORDER BY max(ts) DESC, max(id) DESC LIMIT ?3"
+        ))?;
+        let rows = st.query_map((ns, &since, limit.min(500)), |r| {
+            let all: String = r.get(4)?;
+            // Most used first; ties by name, so the same runs always read the same.
+            let mut counts: Vec<(String, usize)> = Vec::new();
+            for m in all.split('\u{1f}') {
+                match counts.iter_mut().find(|(n, _)| n == m) {
+                    Some((_, k)) => *k += 1,
+                    None => counts.push((m.to_string(), 1)),
+                }
+            }
+            counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            Ok(UsageRun {
+                key_id: r.get(0)?,
+                source: r.get(1)?,
+                started: r.get(2)?,
+                ended: r.get(3)?,
+                models: counts.into_iter().map(|(m, _)| m).collect(),
+                totals: totals(r, 5)?,
+                parts: input_parts(r, 13)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    })
+}
+
+/// A run's requests in order, at most the last 500.
+pub fn run_requests(db: &Db, ns: &str, key_id: &str, source: &str) -> Result<Vec<UsageRequest>> {
+    let one = "1, status >= 400, input_tokens, output_tokens, cache_write, cache_read, cost_micros, reasoning_tokens";
+    db.with(|c| {
+        let mut st = c.prepare(&format!(
+            "SELECT * FROM (SELECT id, ts, model, status, latency_ms, {one}, {PARTS} FROM usage_events
+             WHERE ns = ?1 AND key_id = ?2 AND source = ?3 GROUP BY id ORDER BY id DESC LIMIT 500) ORDER BY id"
+        ))?;
+        let rows = st.query_map((ns, key_id, source), |r| {
+            Ok(UsageRequest {
+                ts: r.get(1)?,
+                model: r.get(2)?,
+                status: r.get(3)?,
+                latency_ms: r.get(4)?,
+                totals: totals(r, 5)?,
+                parts: input_parts(r, 13)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     })
 }
 
@@ -571,6 +686,7 @@ impl Gateway {
             model: e.model.clone(),
             stream: false,
             started: Instant::now(),
+            parts: [0; 4],
         };
         let res = self.http.post(&e.url).headers(headers).body(e.body.clone()).timeout(std::time::Duration::from_secs(60)).send().await;
         let Ok(res) = res else {
@@ -682,6 +798,8 @@ impl Gateway {
         Router::new()
             .route("/_kalypso/secrets/run", post(secrets::run))
             .route("/_kalypso/git/credential", post(git::credential))
+            .route("/_kalypso/servers", get(servers::list))
+            .route("/_kalypso/servers/exec", post(servers::exec))
             .route("/_kalypso/github/{*path}", axum::routing::any(git::api))
             .route("/_kalypso/agents", get(agents::list).post(agents::create))
             .route("/_kalypso/agents/{name}", get(agents::show).delete(agents::remove))
@@ -817,6 +935,8 @@ struct Call {
     model: String,
     stream: bool,
     started: Instant,
+    /// The request's input by part, for the token breakdown ([`usage::parts`]).
+    parts: [u64; 4],
 }
 
 impl Call {
@@ -838,7 +958,7 @@ impl Call {
             cost_micros: cost,
             latency_ms: self.started.elapsed().as_millis() as u64,
         };
-        if let Err(e) = record(&self.gw.db, &self.key_id, self.stream, &ev) {
+        if let Err(e) = record(&self.gw.db, &self.key_id, self.stream, self.parts, &ev) {
             tracing::error!(error = %e, "could not record model usage");
         }
         let _ = self.gw.events.send(ev);
@@ -949,6 +1069,17 @@ async fn policy_check(State(gw): State<Arc<Gateway>>, headers: HeaderMap, body: 
         }
         return axum::Json(PolicyDecision { decision: "deny".into(), policy: None, reason: Some(why), warnings: vec![] }).into_response();
     }
+    // Loops the fixed rule misses (#132): the cheap model reads the last steps, off the call's path.
+    if let (Some(steps), Some(sup)) = (gw.loops.window(&key_id, &raw), gw.agents.get().cloned()) {
+        let (gw, ns, key_id) = (gw.clone(), ns.clone(), key_id.clone());
+        tokio::spawn(async move {
+            if let Some(by) = router::stuck(&gw, &ns, &key_id, &steps).await {
+                let why = loops::no_progress(&by);
+                tracing::warn!(ns = %ns, "{why}");
+                sup.pause_key(&ns, &key_id, &why).await;
+            }
+        });
+    }
     match decide(&gw, &key_id, &ns, &source, &call, None).await {
         Ok(warnings) => axum::Json(PolicyDecision { decision: "allow".into(), policy: None, reason: None, warnings }).into_response(),
         Err(denied) => axum::Json(denied).into_response(),
@@ -1012,6 +1143,7 @@ async fn judge(
                 model: judge.model.clone(),
                 stream: false,
                 started: Instant::now(),
+                parts: [0; 4],
             };
             let judged = policy::judge_text(rule, call, &gw.http, judge).await;
             let mut meter = Meter::new(if judge.provider == "anthropic" { Format::Anthropic } else { Format::OpenAi }, false);
@@ -1064,6 +1196,8 @@ pub(crate) struct DefaultAsk {
     pub name: String,
     pub rule: String,
     pub reason: String,
+    /// One of the policy categories, shown with the approval.
+    pub category: &'static str,
 }
 
 /// Run `call` past the namespace's policies, asking the user where needed.
@@ -1131,6 +1265,31 @@ pub(crate) async fn decide(
         hits.sort_by_key(|h| policy::rank(&h.policy.enforcement));
     }
 
+    // The cheap model's second opinion (#132), only on calls nothing else blocks or holds (a
+    // secret request always asks): it can add an approval, never lift one. An approve rule this
+    // key already has a grant for holds nothing, so it doesn't skip the second opinion.
+    let gated = default_ask.is_some()
+        || hits.iter().any(|h| {
+            h.policy.enforcement == "block"
+                || (h.policy.enforcement == "approve" && !policy::granted(&gw.db, &key_id, &h.policy.id).unwrap_or(false))
+        });
+    if !gated && policy::second_opinion(&gw.db, &ns).unwrap_or(true) {
+        if let Some(reason) = router::second_opinion(gw, &ns, &key_id, &action, &detail).await {
+            let policy = policy::Policy {
+                id: "second-opinion".into(),
+                ns: ns.clone(),
+                name: "Second opinion".into(),
+                rule: "Calls the cheap model thinks may touch secrets or destroy data wait for your approval.".into(),
+                category: "custom".into(),
+                enforcement: "approve".into(),
+                applies_to: None,
+                enabled: true,
+                spec: policy::Spec::Text,
+            };
+            hits.push(policy::Hit { policy, reason });
+        }
+    }
+
     if let Some(h) = hits.iter().find(|h| h.policy.enforcement == "block") {
         log(&h.policy, "blocked");
         return Err(deny(&h.policy, format!("Blocked by policy \"{}\": {}. {}", h.policy.name, h.reason, h.policy.rule)));
@@ -1180,13 +1339,17 @@ pub(crate) async fn decide(
     }
     // Nothing decided it: secret requests still need a yes.
     if let Some(d) = default_ask {
-        if hits.is_empty() && !policy::granted(&gw.db, &key_id, &d.policy_id).unwrap_or(false) {
+        // Unless a policy already asked, or one about this kind of call decided it: a warning
+        // rule for secrets ("tests may use STRIPE_* without asking") is a yes for secrets, but a
+        // warning about some command is no yes for a prod server.
+        let decided = hits.iter().any(|h| h.policy.enforcement == "approve" || h.policy.category == d.category);
+        if !decided && !policy::granted(&gw.db, &key_id, &d.policy_id).unwrap_or(false) {
             let synthetic = policy::Policy {
                 id: d.policy_id.clone(),
                 ns: ns.clone(),
                 name: d.name.clone(),
                 rule: d.rule.clone(),
-                category: "secrets".into(),
+                category: d.category.into(),
                 enforcement: "approve".into(),
                 applies_to: None,
                 enabled: true,
@@ -1316,6 +1479,7 @@ async fn proxy(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
     let mut model = String::from("unknown");
     let mut stream = false;
     let mut warm_req: Option<(Vec<u8>, Option<Vec<u8>>)> = None;
+    let mut input_parts = [0; 4];
     if let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(&bytes) {
         if let Some(m) = json.get("model").and_then(|m| m.as_str()) {
             model = m.to_string();
@@ -1349,6 +1513,7 @@ async fn proxy(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
         if changed {
             bytes = serde_json::to_vec(&json).unwrap_or_default().into();
         }
+        input_parts = usage::parts(&json);
         // Claude conversations: the cache keep-alive needs to know which one this is (#131).
         if format == Format::Anthropic && parts.method == axum::http::Method::POST && rest == "v1/messages" {
             warm_req = Some((warm::conversation(&json), warm::ping_body(&json)));
@@ -1390,7 +1555,7 @@ async fn proxy(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
         let returned = gw.warm.back(&key_id, &conv, started);
         WarmCandidate { conv, ping, url: url.clone(), headers: kept, returned }
     });
-    let call = Call { gw: gw.clone(), key_id, ns, source, provider: provider.to_string(), model, stream, started };
+    let call = Call { gw: gw.clone(), key_id, ns, source, provider: provider.to_string(), model, stream, started, parts: input_parts };
     if let Some(msg) = decision.block {
         let _ = gw.blocks.send(BudgetBlocked {
             ns: call.ns.clone(),
