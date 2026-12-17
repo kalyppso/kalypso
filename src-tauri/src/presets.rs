@@ -196,7 +196,12 @@ pub fn validate(p: &Preset) -> Result<()> {
         return bad("the daily cap is an amount in dollars, like 10".into());
     }
     for e in &p.playbook {
-        if !name_ok(&e.name) || e.content.trim().is_empty() || !["instruction", "persona"].contains(&e.kind.as_str()) {
+        // Playbook names go up to 80, as in prompts::save, so any namespace's entries can be saved.
+        if e.name.trim().is_empty()
+            || e.name.len() > 80
+            || e.content.trim().is_empty()
+            || !["instruction", "persona"].contains(&e.kind.as_str())
+        {
             return bad(format!("Playbook entry {} needs a name, an instruction or persona kind, and content", e.name));
         }
         if let Some(a) = e.agents.iter().find(|a| !crew.contains(&a.as_str())) {
@@ -260,12 +265,14 @@ pub fn snapshot(db: &Db, ns: &str, name: &str, description: &str) -> Result<Pres
     let grant = |name: &str, ids: &[String]| Some(Grant { name: name.into(), agents: names(ids) }).filter(|g| !g.agents.is_empty());
     let mcp = mcp::list(db, ns)?.iter().filter(|s| s.scope == "chosen").filter_map(|s| grant(&s.name, &s.agents)).collect();
     let skills = skills::list(db, ns)?.iter().filter_map(|s| grant(&s.name, &s.agents)).collect();
+    let host = host_rule(db, ns)?;
+    // Only the allow-list goes to `hosts`; other host rules (blocked hosts) stay rules.
     let rules = policy::list(db, ns)?
         .into_iter()
-        .filter(|p| p.ns == ns && p.enabled && !matches!(p.spec, Spec::Host { .. }))
+        .filter(|p| p.ns == ns && p.enabled && host.as_ref().is_none_or(|h| h.id != p.id))
         .map(|p| PresetRule { name: p.name, rule: p.rule, category: p.category, enforcement: p.enforcement, spec: p.spec })
         .collect();
-    let hosts = match host_rule(db, ns)?.map(|p| p.spec) {
+    let hosts = match host.map(|p| p.spec) {
         Some(Spec::Host { allow, .. }) => allow,
         _ => vec![],
     };
@@ -379,7 +386,12 @@ pub fn plan(db: &Db, ns: &str, own_sandbox: Option<&str>, p: &Preset) -> Result<
         }
         new_agents += 1;
         let effort = a.effort.as_deref().map(|e| format!(", {e} effort")).unwrap_or_default();
-        plan.steps.push(step(Op::Agent(a.clone()), format!("create agent {} ({}{effort}) in {}", a.name, a.role, a.sandbox), None));
+        // A sandbox made by this plan is flagged at its own step; one that exists is not.
+        let widens = boxes
+            .iter()
+            .any(|b| b.name == a.sandbox && b.network == "internet")
+            .then(|| format!("{} runs in {}, which has internet access", a.name, a.sandbox));
+        plan.steps.push(step(Op::Agent(a.clone()), format!("create agent {} ({}{effort}) in {}", a.name, a.role, a.sandbox), widens));
     }
     if master::own_workers(&agents) + new_agents > master::MAX_WORKERS {
         return Err(KalypsoError::Conflict(format!("this would make more than the {} agents kalypso may have", master::MAX_WORKERS)));
@@ -462,7 +474,13 @@ pub fn plan(db: &Db, ns: &str, own_sandbox: Option<&str>, p: &Preset) -> Result<
 
     let entries = prompts::list(db, ns)?;
     for e in &p.playbook {
-        let existing = entries.iter().find(|x| x.name == e.name).map(|x| x.id.clone());
+        let found = entries.iter().find(|x| x.name == e.name);
+        let existing = found.map(|x| x.id.clone());
+        let mut e = e.clone();
+        // Only agents that don't have it yet: Undo then never takes away an assignment made before.
+        if let Some(x) = found {
+            e.agents.retain(|n| !agents.iter().any(|a| &a.name == n && x.agents.contains(&a.id)));
+        }
         let to = if e.agents.is_empty() { String::new() } else { format!(" for {}", e.agents.join(", ")) };
         let what = if existing.is_some() {
             if e.agents.is_empty() {
@@ -473,7 +491,7 @@ pub fn plan(db: &Db, ns: &str, own_sandbox: Option<&str>, p: &Preset) -> Result<
         } else {
             format!("add {} \"{}\" to the Playbook{to}", e.kind, e.name)
         };
-        plan.steps.push(step(Op::Prompt { entry: e.clone(), existing }, what, None));
+        plan.steps.push(step(Op::Prompt { entry: e, existing }, what, None));
     }
     Ok(plan)
 }
@@ -596,6 +614,55 @@ mod tests {
         let mut broken = p;
         broken.playbook[0].agents = vec!["stranger".into()];
         assert!(save(&db, broken).is_err());
+    }
+
+    #[test]
+    fn an_existing_internet_sandbox_widens_and_held_entries_are_left_alone() {
+        let db = db();
+        db.with(|c| {
+            Ok(c.execute_batch(
+                "INSERT INTO sandboxes (id, ns, name, runtime, image, cpu, mem_mb, network) VALUES ('sb-w','work','web','docker','img',1,512,'internet');",
+            )?)
+        })
+        .unwrap();
+        let builder = agent::NewAgent {
+            name: "builder".into(),
+            role: Some("builds".into()),
+            runtime: "claude-sdk".into(),
+            model: None,
+            sandbox_id: Some("sb-w".into()),
+            command: None,
+            max_turns: None,
+            restart: None,
+            max_restarts: None,
+            repo: None,
+            repo_account: None,
+            effort: None,
+        };
+        let builder = agent::create(&db, "work", builder).unwrap();
+        let entry = prompts::PromptInput {
+            id: None,
+            name: "Web work".into(),
+            kind: "instruction".into(),
+            description: String::new(),
+            content: "Mine.".into(),
+            agents: vec![builder.id],
+        };
+        prompts::save(&db, "work", entry).unwrap();
+
+        let plan = plan(&db, "work", None, &get(&db, "website").unwrap()).unwrap();
+        let reviewer = plan.steps.iter().find(|s| matches!(&s.op, Op::Agent(a) if a.name == "reviewer")).unwrap();
+        assert!(reviewer.widens.as_deref().is_some_and(|w| w.contains("internet")), "{reviewer:?}");
+        // builder has the entry already, so only reviewer gets it (and Undo can't take builder's away).
+        let given: Vec<_> = plan
+            .steps
+            .iter()
+            .filter_map(|s| match &s.op {
+                Op::Prompt { entry, existing: Some(_) } => Some(entry.agents.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(given, [vec!["reviewer".to_string()]]);
     }
 
     #[test]
