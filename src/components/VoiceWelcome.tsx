@@ -10,7 +10,7 @@ import cues from "../assets/welcome/welcome.json";
 import { useStore } from "../store";
 import { api, isLive } from "../backend";
 import { askDraft } from "../views/Chat";
-import { firstTask, PROFILE_KEY, type Profile } from "../onboarding";
+import { emptyProfile, firstTask, PROFILE_KEY, type Profile } from "../onboarding";
 import type { ViewId } from "../types";
 import { Orb } from "./Orb";
 
@@ -122,7 +122,7 @@ export function VoiceWelcome() {
   const finish = () => {
     setPlaying(false);
     light(null);
-    const show = (p: unknown) => setEnded(firstTask((p ?? null) as Profile | null));
+    const show = (p: unknown) => setEnded(firstTask(p ? { ...emptyProfile(), ...(p as Partial<Profile>) } : null));
     if (isLive()) api.settingsGet(PROFILE_KEY).then(show).catch(() => show(null));
     else show(null);
   };
@@ -205,7 +205,7 @@ export function VoiceWelcome() {
             <p className="voice-tour-line">{asking ? ASK : ended ? `Try this first: ${ended}` : line?.text ?? "Welcome to KALYPSO."}</p>
             {ended && (
               <>
-                <p className="faint small" style={{ margin: 0 }}>Change your profile, or play this tour again, in Settings, Preferences.</p>
+                <p className="faint small" style={{ margin: 0 }}>{isLive() ? "Change your profile, or play this tour again, in Settings, Preferences." : "Play this tour again in Settings, Preferences."}</p>
                 <div className="row" style={{ gap: 8, marginTop: 8 }}>
                   <button className="btn primary" autoFocus onClick={tryTask}>Ask kalypso</button>
                   <button className="btn ghost" onClick={close}>Close</button>

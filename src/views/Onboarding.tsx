@@ -114,7 +114,7 @@ function Interview({ start, onClose }: { start: Profile; onClose: (mark: "done" 
             <Panel title="Where does your code live?" lead="Agents only touch the repositories you list here.">
               <div className="segmented" role="group" aria-label="Where code lives">
                 {(["github", "gitlab", "local"] as const).map((c) => (
-                  <button key={c} className={p.code === c ? "active" : ""} onClick={() => set({ code: p.code === c ? "" : c })}>{c === "github" ? "GitHub" : c === "gitlab" ? "GitLab" : "A local folder"}</button>
+                  <button key={c} className={p.code === c ? "active" : ""} aria-pressed={p.code === c} onClick={() => set({ code: p.code === c ? "" : c })}>{c === "github" ? "GitHub" : c === "gitlab" ? "GitLab" : "A local folder"}</button>
                 ))}
               </div>
               {p.code && (
@@ -129,7 +129,7 @@ function Interview({ start, onClose }: { start: Profile; onClose: (mark: "done" 
           {step === "care" && (
             <Panel title="How careful should agents be?" lead="This sets your first rules and how long a held call waits for you.">
               <div className="segmented" role="group" aria-label="How careful">
-                {CARE.map((c) => <button key={c.id} className={p.care === c.id ? "active" : ""} onClick={() => set({ care: c.id })}>{c.label}</button>)}
+                {CARE.map((c) => <button key={c.id} className={p.care === c.id ? "active" : ""} aria-pressed={p.care === c.id} onClick={() => set({ care: c.id })}>{c.label}</button>)}
               </div>
               <p className="faint small">{CARE.find((c) => c.id === p.care)?.hint}</p>
             </Panel>
@@ -145,7 +145,7 @@ function Interview({ start, onClose }: { start: Profile; onClose: (mark: "done" 
           {step === "answers" && (
             <Panel title="How do you like answers?">
               <div className="segmented" role="group" aria-label="Report style">
-                {(["concise", "balanced", "detailed"] as const).map((s) => <button key={s} className={p.style === s ? "active" : ""} onClick={() => set({ style: s })}>{s === "concise" ? "Short" : s === "balanced" ? "Balanced" : "Detailed"}</button>)}
+                {(["concise", "balanced", "detailed"] as const).map((s) => <button key={s} className={p.style === s ? "active" : ""} aria-pressed={p.style === s} onClick={() => set({ style: s })}>{s === "concise" ? "Short" : s === "balanced" ? "Balanced" : "Detailed"}</button>)}
               </div>
               <label className="field">Language<input className="input" value={p.language} placeholder="English" onChange={(e) => set({ language: e.target.value })} /></label>
             </Panel>
