@@ -57,6 +57,11 @@ pub trait SandboxProvider: Send + Sync + 'static {
     /// For tests and engine-specific diagnostics only.
     fn as_any(&self) -> &dyn std::any::Any;
 
+    /// Whether this provider may hold `ns`'s sandboxes. A server's engine serves only its namespace.
+    fn serves(&self, _ns: &str) -> bool {
+        true
+    }
+
     /// Set up what isolates a namespace (e.g. its internal network). Idempotent.
     async fn prepare_namespace(&self, ns: &str) -> Result<()>;
     /// Undo `prepare_namespace`. Idempotent.

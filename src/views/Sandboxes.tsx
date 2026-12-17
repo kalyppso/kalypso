@@ -109,11 +109,17 @@ function NewSandbox({ onClose }: { onClose: () => void }) {
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [provider, setProvider] = useState<string>("");
   useEffect(() => {
-    if (isLive()) api.sandboxProviders().then(setProviders).catch(() => {});
-  }, []);
+    setProvider("");
+    if (isLive())
+      api.sandboxProviders(state.ns).then((ps) => {
+        setProviders(ps);
+        // With no engine on this machine, a server's is the only choice.
+        if (ps.length && ps.every((p) => p.remote)) setProvider(ps[0].kind);
+      }).catch(() => {});
+  }, [state.ns]);
   const engine = useEngine();
   const create = () => {
-    if (engineDown(engine)) { toast(engine === "starting" ? "Podman is still starting. Try again in a moment." : "No container engine is connected yet. Start Podman or Docker; KALYPSO connects on its own.", "err"); return; }
+    if (engineDown(engine) && !provider.startsWith("server:")) { toast(engine === "starting" ? "Podman is still starting. Try again in a moment." : "No container engine is connected yet. Start Podman or Docker; KALYPSO connects on its own.", "err"); return; }
     const name = form.name.trim();
     const ok = check({
       name: !name ? "Name the sandbox."
@@ -143,15 +149,15 @@ function NewSandbox({ onClose }: { onClose: () => void }) {
 
   return (
     <Modal title="New sandbox" subtitle="Hardened by default: read-only root, all capabilities dropped." onClose={onClose}>
-      {engineDown(engine) && <NoEngine compact />}
+      {engineDown(engine) && !provider.startsWith("server:") && <NoEngine compact />}
       <Field label="Name" error={errors.name}>
         <input className="input" autoFocus value={form.name} onChange={(e) => set("name", e.target.value)} placeholder="repo-workspace" />
       </Field>
       <div className="field-row">
-        {providers.length > 1 && (
+        {(providers.length > 1 || providers.some((p) => p.remote)) && (
           <label className="field">Provider
-            <select className="select" value={provider} onChange={(e) => setProvider(e.target.value)}>
-              {providers.map((p, i) => <option key={p.kind} value={i === 0 ? "" : p.kind}>{p.label} ({p.isolation}{p.remote ? ", hosted" : ""})</option>)}
+            <select className="select" value={provider} onChange={(e) => { setProvider(e.target.value); if (e.target.value.startsWith("server:") && form.network === "internet") set("network", "namespace"); }}>
+              {providers.map((p, i) => <option key={p.kind} value={i === 0 && !p.remote ? "" : p.kind}>{p.kind.startsWith("server:") ? `Server: ${p.label}` : `${p.label} (${p.isolation}${p.remote ? ", hosted" : ""})`}</option>)}
             </select>
           </label>
         )}
@@ -165,7 +171,7 @@ function NewSandbox({ onClose }: { onClose: () => void }) {
         )}
         <label className="field">Network
           <select className="select" value={form.network} onChange={(e) => set("network", e.target.value as Sandbox["network"])}>
-            <option value="isolated">Isolated (no network)</option><option value="namespace">Namespace only</option><option value="internet">Internet via egress proxy</option>
+            <option value="isolated">Isolated (no network)</option><option value="namespace">Namespace only</option>{!provider.startsWith("server:") && <option value="internet">Internet via egress proxy</option>}
           </select>
         </label>
       </div>

@@ -511,8 +511,9 @@ pub fn policy_decide(s: Core<'_>, ns: String, id: String, approve: bool, remembe
 
 /// Sandbox providers available on this machine, default first.
 #[tauri::command]
-pub fn sandbox_providers(s: Core<'_>) -> Vec<ProviderInfo> {
-    s.rt.infos()
+pub fn sandbox_providers(s: Core<'_>, ns: String) -> Result<Vec<ProviderInfo>> {
+    ensure_ns(&s, &ns)?;
+    Ok(s.rt.infos(&ns))
 }
 
 #[tauri::command]
@@ -1283,6 +1284,7 @@ pub fn server_delete(s: Core<'_>, ns: String, id: String) -> Result<()> {
     ensure_ns(&s, &ns)?;
     let srv = crate::servers::get(&s.db, &ns, &id)?;
     crate::servers::delete(&s.db, &s.vault, &ns, &id)?;
+    s.rt.remove_remote(&crate::sandbox::remote::kind_of(&srv));
     s.db.audit(Some(&ns), "user", "server.delete", &srv.name)
 }
 
@@ -1333,6 +1335,13 @@ pub(crate) async fn check_server(s: &AppState, srv: &crate::servers::Server) -> 
     let c = crate::ssh::check(&s.db, &s.vault, srv).await;
     let newly_changed = c.status == "host_key_changed" && srv.status != "host_key_changed";
     let changed = crate::servers::record(&s.db, srv, &c).unwrap_or(false);
+    // Run its sandboxes there (#72), or stop using a server that no longer proves who it is.
+    let kind = crate::sandbox::remote::kind_of(srv);
+    if c.status == "host_key_changed" {
+        s.rt.remove_remote(&kind);
+    } else if let Ok(fresh) = crate::servers::get(&s.db, &srv.ns, &srv.id) {
+        crate::sandbox::remote::follow(s.db.clone(), s.vault.clone(), s.rt.clone(), s.events.clone(), fresh);
+    }
     if newly_changed {
         tracing::warn!(ns = %srv.ns, server = %srv.name, "server host key changed; refused");
         let _ = s.db.audit(Some(&srv.ns), "core", "server.host_key_changed", &srv.name);
