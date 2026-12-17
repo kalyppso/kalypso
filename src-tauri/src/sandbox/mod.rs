@@ -300,6 +300,10 @@ pub fn validate(spec: &NewSandbox) -> Result<()> {
     if spec.image.trim().is_empty() {
         return Err(KalypsoError::Invalid("image is required".into()));
     }
+    // An image reference, never a flag or a host path: `msb create ./dir` boots that host folder as the root (#48).
+    if spec.image.starts_with(['-', '.', '/', '~']) {
+        return Err(KalypsoError::Invalid("image must be an image reference such as alpine:3.20".into()));
+    }
     if !(0.25..=64.0).contains(&spec.cpu) || !(128..=262_144).contains(&spec.mem_mb) {
         return Err(KalypsoError::Invalid("cpu must be 0.25 to 64 and memory 128 MB to 256 GB".into()));
     }
@@ -756,6 +760,9 @@ pub(crate) mod tests {
         assert_eq!(validate(&spec("bad name!")).unwrap_err().code(), "invalid");
         assert_eq!(validate(&NewSandbox { cpu: 0.0, ..spec("x") }).unwrap_err().code(), "invalid");
         assert_eq!(validate(&NewSandbox { network: "host".into(), ..spec("x") }).unwrap_err().code(), "invalid");
+        for image in ["/", "./rootfs", "--net-rule=allow@public", "~/x"] {
+            assert_eq!(validate(&NewSandbox { image: image.into(), ..spec("x") }).unwrap_err().code(), "invalid", "{image}");
+        }
     }
 
     #[tokio::test]
