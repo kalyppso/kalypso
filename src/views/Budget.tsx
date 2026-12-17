@@ -555,15 +555,19 @@ function TokenCells({ t, parts }: { t: UsageTotals; parts: InputParts }) {
 function RecentRuns({ ns }: { ns: string }) {
   const [runs, setRuns] = useState<UsageRun[] | null>(null);
   const [open, setOpen] = useState<string | null>(null);
-  const [requests, setRequests] = useState<UsageRequest[]>([]);
-  useEffect(() => { setOpen(null); api.usageRuns(ns, 30).then(setRuns).catch(() => {}); }, [ns]);
+  // Keyed by run, so a slow answer for a run closed since can't show under another.
+  const [requests, setRequests] = useState<{ id: string; list: UsageRequest[] }>({ id: "", list: [] });
+  useEffect(() => {
+    setOpen(null);
+    setRuns(null);
+    api.usageRuns(ns, 30).then(setRuns).catch(() => setRuns([]));
+  }, [ns]);
   if (!runs?.length) return null;
   const toggle = (r: UsageRun) => {
     const id = `${r.key_id}/${r.source}`;
     if (open === id) return setOpen(null);
     setOpen(id);
-    setRequests([]);
-    api.usageRunRequests(ns, r.key_id, r.source).then(setRequests).catch(() => {});
+    api.usageRunRequests(ns, r.key_id, r.source).then((list) => setRequests({ id, list })).catch(() => {});
   };
   return (
     <div className="card flush" style={{ marginTop: 16 }}>
@@ -579,14 +583,15 @@ function RecentRuns({ ns }: { ns: string }) {
             const id = `${r.key_id}/${r.source}`;
             const t = r.totals;
             return [
-              <tr key={id} onClick={() => toggle(r)} style={{ cursor: "pointer" }} aria-expanded={open === id}>
+              <tr key={id} onClick={() => toggle(r)} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(r); } }}
+                tabIndex={0} style={{ cursor: "pointer" }} aria-expanded={open === id}>
                 <td><div style={{ fontWeight: 500 }}>{r.source}</div><div className="faint small">{r.models.join(", ")}</div></td>
                 <td className="faint">{when(r.ended)}</td>
                 <td className="mono">{t.requests}{t.errors > 0 && <div className="faint small">{t.errors} failed</div>}</td>
                 <TokenCells t={t} parts={r.parts} />
                 <td className="mono">{usd(dollars(t.cost_micros))}{t.requests > 1 && <div className="faint small">{usd(dollars(t.cost_micros / t.requests))} each</div>}</td>
               </tr>,
-              open === id && requests.map((q, i) => (
+              open === id && requests.id === id && requests.list.map((q, i) => (
                 <tr key={`${id}-${i}`} className="faint" style={{ background: "var(--bg-2, transparent)" }}>
                   <td className="small" style={{ paddingLeft: 28 }}>{q.model}{q.status >= 400 && ` · failed (${q.status})`}</td>
                   <td className="small">{when(q.ts)}</td>

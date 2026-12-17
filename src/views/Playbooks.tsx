@@ -20,6 +20,7 @@ export function Playbooks() {
   const [open, setOpen] = useState<PlaybookInfo | null>(null);
   const [importing, setImporting] = useState(false);
   const [repo, setRepo] = useState("");
+  const [reading, setReading] = useState(false);
 
   const load = () => {
     api.playbookList(state.ns).then(setBooks).catch((e) => toast(errorMessage(e), "err"));
@@ -27,19 +28,26 @@ export function Playbooks() {
   };
   useEffect(() => {
     if (!live) return;
-    load();
+    // Nothing from the namespace left behind shows while the new one loads.
+    setBooks([]);
+    setRuns([]);
     setRepoBooks([]);
+    setOpen(null);
+    load();
     const off = onTaskChanged((ns) => { if (ns === state.ns) api.playbookRuns(ns).then(setRuns).catch(() => {}); });
     return () => { off.then((f) => f()); };
   }, [state.ns]);
 
   const readRepo = async () => {
+    setReading(true);
     try {
       const found = await api.playbookRepo(state.ns, repo.trim());
       setRepoBooks(found);
       if (!found.length) toast(`${repo.trim()} has no playbooks in .kalypso/playbooks`, "warn");
     } catch (e) {
       toast(errorMessage(e), "err");
+    } finally {
+      setReading(false);
     }
   };
 
@@ -69,7 +77,7 @@ export function Playbooks() {
         <div className="row" style={{ marginTop: 10, gap: 8 }}>
           <GitBranch size={14} className="faint" />
           <input className="input" style={{ maxWidth: 260 }} value={repo} onChange={(e) => setRepo(e.target.value)} placeholder="owner/name" aria-label="Repository" />
-          <button className="btn ghost" onClick={readRepo} disabled={!repo.includes("/")}>Read its playbooks</button>
+          <button className="btn ghost" onClick={readRepo} disabled={reading || !repo.includes("/")}>{reading ? "Reading…" : "Read its playbooks"}</button>
         </div>
       </section>
 
