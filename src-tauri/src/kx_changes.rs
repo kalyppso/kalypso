@@ -29,6 +29,9 @@ pub enum Undo {
     DeleteSandbox {
         id: String,
     },
+    DeleteAgent {
+        id: String,
+    },
     StartSandbox {
         id: String,
     },
@@ -264,6 +267,7 @@ async fn apply(cx: &Ctx<'_>, ns: &str, steps: Undo) -> Result<()> {
     let db = cx.db;
     match steps {
         Undo::DeleteSandbox { id } => ops::sandbox_delete(db, cx.rt, cx.sup, ns, &id).await,
+        Undo::DeleteAgent { id } => ops::agent_delete(db, cx.sup, ns, &id).await,
         Undo::StartSandbox { id } => ops::sandbox_start(db, cx.vault, cx.rt, ns, &id).await.map(|_| ()),
         Undo::StopSandbox { id } => ops::sandbox_stop(db, cx.rt, cx.sup, ns, &id).await.map(|_| ()),
         Undo::DeleteRule { id } => policy::delete(db, ns, &id),

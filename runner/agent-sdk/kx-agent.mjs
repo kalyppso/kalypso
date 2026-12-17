@@ -80,6 +80,9 @@ const KX_USAGE = `usage: kx AREA VERB ...   (every change is checked like in the
                                                run one; --from takes it from that repository's .kalypso/playbooks
   kx playbook show [RUN_ID] [--wait S]         runs and their phases; --wait holds until the run needs someone
   kx playbook stop RUN_ID
+  kx preset list | show PRESET | apply PRESET  a ready setup for a kind of project; apply asks the user once
+  kx preset save NAME [--description D] [--preset JSON]
+                                               save this namespace's setup, or an edited preset
   kx insight spend [--days N] | audit [--limit N]
   kx link list | send AGENT "message" [--wait SECONDS]   message an agent you're linked to`;
 
@@ -246,6 +249,15 @@ function kxAction(area, verb, pos, flags) {
       return ["playbook.show", { id: opt(pos[0]), wait: flags.wait && usd(flags.wait) }];
     case "playbook stop":
       return ["playbook.stop", { id: need(0, "the run's id") }];
+    case "preset list":
+      return ["preset.list", {}];
+    case "preset show": case "preset apply":
+      return [`preset.${verb}`, { name: need(0, "the preset (see kx preset list)") }];
+    case "preset save": {
+      let preset;
+      if (flags.preset !== undefined) { try { preset = JSON.parse(flags.preset); } catch { die(`--preset is not valid JSON`); } }
+      return ["preset.save", { name: need(0, "the preset's name"), description: opt(flags.description), preset }];
+    }
     case "insight spend":
       return ["insight.spend", { days: flags.days && usd(flags.days) }];
     case "insight audit":
@@ -275,7 +287,7 @@ if (cmd === "link") {
   process.exit(0);
 }
 
-const AREAS = ["sandbox", "rule", "budget", "secret", "provider", "skill", "mcp", "board", "prompt", "playbook", "insight"];
+const AREAS = ["sandbox", "rule", "budget", "secret", "provider", "skill", "mcp", "board", "prompt", "playbook", "preset", "insight"];
 if (cmd === "actions" || AREAS.includes(cmd)) {
   try {
     if (cmd === "actions") {

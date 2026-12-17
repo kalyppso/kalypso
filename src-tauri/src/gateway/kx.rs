@@ -35,6 +35,7 @@ use crate::agent::supervisor::Supervisor;
 use crate::agent::{self, AgentPatch, AgentRecord};
 use crate::kx_changes::Undo;
 use crate::policy::{self, Answer, ApprovalRequest, Policy, Spec};
+use crate::presets::{self, Op, Preset};
 use crate::sandbox::{self, NewSandbox, SandboxRecord};
 use crate::vault::SecretMeta;
 use crate::{budget, mcp, ops, providers, skills, task};
@@ -132,6 +133,18 @@ const ACTIONS: &[Action] = &[
     ),
     Action("kx playbook show [RUN_ID] [--wait S]", "runs and where each stands; --wait holds until the run needs someone", Asks::Never),
     Action("kx playbook stop RUN_ID", "stop a run and its unfinished tasks", Asks::Never),
+    Action("kx preset list", "ready setups for kinds of project, and the signs of each in a request or repository", Asks::Never),
+    Action("kx preset show PRESET", "the plan: what applying it here would create, and what needs the user's yes", Asks::Never),
+    Action(
+        "kx preset apply PRESET",
+        "set up its crew, sandboxes, hosts, MCP servers, skills, rules, cap and Playbook, each with Undo",
+        Asks::Always,
+    ),
+    Action(
+        "kx preset save NAME [--description D] [--preset JSON]",
+        "save this namespace's setup as a preset, or save an edited one; every namespace can apply it",
+        Asks::Never,
+    ),
     Action("kx insight spend [--days N]", "spend and tokens by model and by agent", Asks::Never),
     Action("kx insight audit [--limit N]", "the latest changes in this namespace, and who made them", Asks::Never),
 ];
@@ -233,6 +246,10 @@ async fn dispatch(cx: &Kx, action: &str, body: &[u8]) -> Out {
         "playbook.run" => playbook_run(cx, args(body)?).await,
         "playbook.show" => playbook_show(cx, args(body)?).await,
         "playbook.stop" => playbook_stop(cx, args(body)?).await,
+        "preset.list" => preset_list(cx),
+        "preset.show" => preset_show(cx, args(body)?),
+        "preset.apply" => preset_apply(cx, args(body)?).await,
+        "preset.save" => preset_save(cx, args(body)?),
         "insight.spend" => insight_spend(cx, args(body)?),
         "insight.audit" => insight_audit(cx, args(body)?),
         other => Err(fail(StatusCode::NOT_FOUND, format!("kx has no action {other}. See what it can do with: kx actions"))),
@@ -1323,6 +1340,184 @@ async fn playbook_stop(cx: &Kx, req: PlaybookStop) -> Out {
     let run = crate::playbook::stop(&cx.gw.db, &board, cx.ns(), req.id.trim(), &cx.me.name).await.map_err(error)?;
     cx.audit("playbook.stop", &run.name);
     Ok(run_view(&run, &cx.agents()?))
+}
+
+// ---------- Presets (#136) ----------
+
+fn preset_list(cx: &Kx) -> Out {
+    let all = presets::list(&cx.gw.db).map_err(error)?;
+    Ok(json!(all
+        .iter()
+        .map(|(p, saved)| json!({ "name": p.name, "description": p.description, "signs": p.signs, "saved": saved }))
+        .collect::<Vec<_>>()))
+}
+
+#[derive(Deserialize)]
+struct PresetRef {
+    name: String,
+}
+
+fn preset_plan(cx: &Kx, name: &str) -> std::result::Result<(Preset, presets::Plan), Response> {
+    let p = presets::get(&cx.gw.db, name)
+        .map_err(|_| fail(StatusCode::NOT_FOUND, format!("there is no preset called {name}. See them with: kx preset list")))?;
+    let plan = presets::plan(&cx.gw.db, cx.ns(), cx.me.sandbox_id.as_deref(), &p).map_err(error)?;
+    Ok((p, plan))
+}
+
+fn preset_show(cx: &Kx, req: PresetRef) -> Out {
+    let (p, plan) = preset_plan(cx, &req.name)?;
+    let changes: Vec<Value> = plan.steps.iter().map(|s| json!({ "what": s.what, "gives_more_reach": s.widens })).collect();
+    Ok(json!({ "preset": p, "changes": changes, "left_as_is": plan.skipped }))
+}
+
+/// Ask the user once for the whole plan, naming what gives agents more reach, then make each
+/// change the way its own `kx` action does, recorded with its own Undo.
+async fn preset_apply(cx: &Kx, req: PresetRef) -> Out {
+    let (p, plan) = preset_plan(cx, &req.name)?;
+    if plan.steps.is_empty() {
+        return Ok(json!({ "preset": p.name, "made": [], "failed": [], "left_as_is": plan.skipped }));
+    }
+    let rt = cx.rt()?;
+    let what = format!("set up preset {}: {}", p.name, plan.steps.iter().map(|s| s.what.as_str()).collect::<Vec<_>>().join("; "));
+    let widens: Vec<&str> = plan.steps.iter().filter_map(|s| s.widens.as_deref()).collect();
+    let why = if widens.is_empty() { "nothing in it gives agents more reach".to_string() } else { widens.join("; ") };
+    cx.ask(&what, &why).await?;
+    let (mut made, mut failed) = (vec![], vec![]);
+    for s in plan.steps {
+        match preset_step(cx, &rt, s.op).await {
+            Ok(()) => made.push(s.what),
+            Err(r) => {
+                let body = axum::body::to_bytes(r.into_body(), 64 * 1024).await.unwrap_or_default();
+                failed.push(json!({ "what": s.what, "error": String::from_utf8_lossy(&body) }));
+            }
+        }
+    }
+    Ok(json!({ "preset": p.name, "made": made, "failed": failed, "left_as_is": plan.skipped }))
+}
+
+async fn preset_step(cx: &Kx, rt: &sandbox::Runtime, op: Op) -> std::result::Result<(), Response> {
+    let (db, ns) = (&cx.gw.db, cx.ns());
+    match op {
+        Op::Sandbox(s) => {
+            let sb = sandbox::create(db, rt, ns, presets::new_sandbox(&s)).await.map_err(error)?;
+            let what = format!("{} ({})", sb.name, sb.network);
+            cx.changed("sandbox.create", &what, format!("Created sandbox {what}"), Some(Undo::DeleteSandbox { id: sb.id }), "");
+        }
+        Op::Agent(a) => {
+            let req = super::agents::Create {
+                name: a.name,
+                role: a.role,
+                model: a.model,
+                repo: None,
+                task: None,
+                effort: a.effort,
+                max_turns: None,
+            };
+            let made = super::agents::new_worker(&cx.gw, &cx.me, &cx.sup, req, Some(&a.sandbox)).await?;
+            cx.changed("agent.create", &made.name, format!("Created agent {}", made.name), Some(Undo::DeleteAgent { id: made.id }), "");
+        }
+        Op::Hosts { rule, add } => {
+            // Read it again: the user may have changed it while they were asked.
+            let p = cx.rule(&rule.id)?;
+            let Spec::Host { allow, deny } = &p.spec else {
+                return Err(fail(StatusCode::CONFLICT, format!("\"{}\" no longer lists hosts", p.name)));
+            };
+            let mut allow = allow.clone();
+            for h in &add {
+                if !allow.contains(h) {
+                    allow.push(h.clone());
+                }
+            }
+            let patch = policy::PolicyPatch { spec: Some(Spec::Host { allow, deny: deny.clone() }), ..Default::default() };
+            policy::update(db, ns, &p.id, patch).map_err(error)?;
+            cx.changed("rule.edit", &p.name, format!("Allowed {} in \"{}\"", add.join(", "), p.name), Some(Undo::rule(&p)), "");
+        }
+        Op::Mcp { server_id, server, agent } => {
+            let a = cx.agent(&agent)?;
+            mcp::assign(db, ns, &server_id, &a.id, true).map_err(error)?;
+            let undo = Undo::AssignMcp { server_id, agent_id: a.id, on: false };
+            cx.changed("mcp.assign", &server, format!("Gave MCP server {server} to {}", a.name), Some(undo), "");
+        }
+        Op::Skill { skill_id, skill, agent } => {
+            let a = cx.agent(&agent)?;
+            skills::assign(db, ns, &skill_id, &a.id, true).map_err(error)?;
+            let undo = Undo::AssignSkill { skill_id, agent_id: a.id, on: false };
+            cx.changed("skill.assign", &skill, format!("Gave skill {skill} to {}", a.name), Some(undo), "");
+        }
+        Op::Rule(r) => {
+            let new = policy::NewPolicy {
+                name: r.name,
+                rule: r.rule,
+                category: r.category,
+                enforcement: r.enforcement,
+                applies_to: None,
+                spec: r.spec,
+                everywhere: None,
+            };
+            let p = policy::create(db, ns, new).map_err(error)?;
+            let summary = format!("Added rule \"{}\" ({})", p.name, p.enforcement);
+            cx.changed("rule.add", &p.name, summary, Some(Undo::DeleteRule { id: p.id }), "");
+        }
+        Op::Cap(usd) => {
+            let rule = budget::NewBudgetRule {
+                target: "namespace".into(),
+                period: "day".into(),
+                cap: micros(usd)?,
+                action: "pause".into(),
+                downgrade_to: None,
+            };
+            let r = budget::create_rule(db, ns, rule).map_err(error)?;
+            let what = budget::usd(r.cap);
+            cx.changed("budget.cap", &what, format!("Added a {what} day cap"), Some(Undo::RemoveCap { id: r.id }), "");
+        }
+        Op::Prompt { entry, existing } => {
+            let id = match existing {
+                Some(id) => id,
+                None => {
+                    let input = crate::prompts::PromptInput {
+                        id: None,
+                        name: entry.name.clone(),
+                        kind: entry.kind.clone(),
+                        description: entry.description.clone(),
+                        content: entry.content.clone(),
+                        agents: vec![],
+                    };
+                    let p = crate::prompts::save(db, ns, input).map_err(error)?;
+                    let summary = format!("Added {} \"{}\" to the Playbook", p.kind, p.name);
+                    cx.changed("prompt.create", &p.name, summary, Some(Undo::DeletePrompt { id: p.id.clone() }), "");
+                    p.id
+                }
+            };
+            for name in &entry.agents {
+                let a = cx.agent(name)?;
+                crate::prompts::assign(db, ns, &id, &a.id, true).map_err(error)?;
+                let undo = Undo::AssignPrompt { prompt_id: id.clone(), agent_id: a.id, on: false };
+                cx.changed("prompt.assign", &entry.name, format!("Gave \"{}\" to {}", entry.name, a.name), Some(undo), "");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct PresetSave {
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    /// An edited preset to save under `name`; the namespace's setup when not given.
+    #[serde(default)]
+    preset: Option<Preset>,
+}
+
+fn preset_save(cx: &Kx, req: PresetSave) -> Out {
+    let p = match req.preset {
+        Some(p) => Preset { name: req.name.trim().into(), description: req.description.unwrap_or(p.description.clone()), ..p },
+        None => presets::snapshot(&cx.gw.db, cx.ns(), &req.name, req.description.as_deref().unwrap_or_default()).map_err(error)?,
+    };
+    let p = presets::save(&cx.gw.db, p).map_err(error)?;
+    let what = format!("{} ({} agents, {} sandboxes)", p.name, p.crew.len(), p.sandboxes.len());
+    cx.changed("preset.save", &what, format!("Saved preset {what}"), None, "save it again to change it");
+    Ok(json!({ "name": p.name, "saved": true, "agents": p.crew.len(), "sandboxes": p.sandboxes.len() }))
 }
 
 // ---------- Insight ----------

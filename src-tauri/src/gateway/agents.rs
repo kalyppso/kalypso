@@ -110,20 +110,20 @@ pub async fn list(State(gw): State<Arc<Gateway>>, headers: HeaderMap) -> Respons
 
 #[derive(Deserialize)]
 pub struct Create {
-    name: String,
-    role: String,
+    pub(super) name: String,
+    pub(super) role: String,
     #[serde(default)]
-    model: Option<String>,
+    pub(super) model: Option<String>,
     #[serde(default)]
-    repo: Option<String>,
+    pub(super) repo: Option<String>,
     #[serde(default)]
-    task: Option<String>,
+    pub(super) task: Option<String>,
     /// Reasoning effort: low for lookups and summaries, medium for routine work, high for hard problems.
     #[serde(default)]
-    effort: Option<String>,
+    pub(super) effort: Option<String>,
     /// Model turns per task; [`master::WORKER_TURNS`] when not given.
     #[serde(default)]
-    max_turns: Option<u32>,
+    pub(super) max_turns: Option<u32>,
 }
 
 pub async fn create(State(gw): State<Arc<Gateway>>, headers: HeaderMap, Json(req): Json<Create>) -> Response {
@@ -131,25 +131,46 @@ pub async fn create(State(gw): State<Arc<Gateway>>, headers: HeaderMap, Json(req
         Ok(c) => c,
         Err(r) => return r,
     };
-    let ns = me.ns.clone();
-    let Some(rt) = gw.rt.get() else { return fail(StatusCode::SERVICE_UNAVAILABLE, "no container engine is connected") };
-    let existing = match agent::list(&gw.db, &ns) {
+    let name = req.name.trim().to_string();
+    let created = match new_worker(&gw, &me, &sup, req, None).await {
         Ok(a) => a,
-        Err(e) => return error(e),
+        Err(r) => return r,
     };
+    if !created.command.is_empty() {
+        return match sup.start(&me.ns, &created.id).await {
+            Ok(a) => Json(view(&a)).into_response(),
+            Err(e) => fail(StatusCode::BAD_GATEWAY, format!("{name} was created but didn't start: {e}")),
+        };
+    }
+    Json(view(&created)).into_response()
+}
+
+/// Make one of kalypso's agents, in the sandbox named `sandbox` (its own, named after it, when
+/// None), with the same checks for `kx agent create` and presets. It isn't started.
+#[allow(clippy::result_large_err)]
+pub(super) async fn new_worker(
+    gw: &Gateway,
+    me: &AgentRecord,
+    sup: &Supervisor,
+    req: Create,
+    sandbox: Option<&str>,
+) -> Result<AgentRecord, Response> {
+    let ns = me.ns.clone();
+    let Some(rt) = gw.rt.get() else { return Err(fail(StatusCode::SERVICE_UNAVAILABLE, "no container engine is connected")) };
+    let existing = agent::list(&gw.db, &ns).map_err(error)?;
     // Only the agents it made count: the user's own agents are theirs, whatever their number.
     if master::own_workers(&existing) >= master::MAX_WORKERS {
-        return fail(
+        return Err(fail(
             StatusCode::CONFLICT,
             format!(
                 "you already made {} agents, the most you may have. Reuse one, or delete one of yours whose work is finished.",
                 master::MAX_WORKERS
             ),
-        );
+        ));
     }
     let max_turns = req.max_turns.unwrap_or(master::WORKER_TURNS);
     if !(1..=master::MAX_WORKER_TURNS).contains(&max_turns) {
-        return fail(StatusCode::BAD_REQUEST, format!("--max-turns must be between 1 and {}", master::MAX_WORKER_TURNS));
+        return Err(fail(StatusCode::BAD_REQUEST, format!("--max-turns must be between 1 and {}", master::MAX_WORKER_TURNS)));
     }
     let name = req.name.trim().to_string();
     // The same model as the master unless told otherwise, on the runtime that model needs.
@@ -159,15 +180,15 @@ pub async fn create(State(gw): State<Arc<Gateway>>, headers: HeaderMap, Json(req
     let repo_account = if repo.is_some() {
         match crate::github::for_ns(&gw.db, &ns).unwrap_or_default().into_iter().next() {
             Some(a) => Some(a.id),
-            None => return fail(StatusCode::BAD_REQUEST, "this namespace has no GitHub account connected, so agents can't be linked to a repository. Ask the user to connect one in Settings."),
+            None => return Err(fail(StatusCode::BAD_REQUEST, "this namespace has no GitHub account connected, so agents can't be linked to a repository. Ask the user to connect one in Settings.")),
         }
     } else {
         None
     };
-    let sandbox_id = match master::sandbox_named(&gw.db, rt, &ns, &name).await {
-        Ok(id) => id,
-        Err(e) => return error(e),
-    };
+    let sandbox_id = master::sandbox_named(&gw.db, rt, &ns, sandbox.unwrap_or(&name)).await.map_err(error)?;
+    if me.sandbox_id.as_deref() == Some(sandbox_id.as_str()) {
+        return Err(fail(StatusCode::FORBIDDEN, "agents can't share your sandbox; give it its own"));
+    }
     let task = req.task.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
     let new = NewAgent {
         name: name.clone(),
@@ -175,7 +196,7 @@ pub async fn create(State(gw): State<Arc<Gateway>>, headers: HeaderMap, Json(req
         runtime: runtime.into(),
         model: Some(model),
         sandbox_id: Some(sandbox_id),
-        command: task.clone(),
+        command: task,
         max_turns: Some(max_turns),
         restart: Some("on-failure".into()),
         max_restarts: None,
@@ -183,19 +204,10 @@ pub async fn create(State(gw): State<Arc<Gateway>>, headers: HeaderMap, Json(req
         repo_account,
         effort: req.effort.map(|e| e.trim().to_string()).filter(|e| !e.is_empty()),
     };
-    let created = match agent::create_by(&gw.db, &ns, new, "kalypso") {
-        Ok(a) => a,
-        Err(e) => return error(e),
-    };
+    let created = agent::create_by(&gw.db, &ns, new, "kalypso").map_err(error)?;
     let _ = gw.db.audit(Some(&ns), &me.name, "master.agent.create", &name);
     sup.announce(&ns, &created.id);
-    if task.is_some() {
-        return match sup.start(&ns, &created.id).await {
-            Ok(a) => Json(view(&a)).into_response(),
-            Err(e) => fail(StatusCode::BAD_GATEWAY, format!("{name} was created but didn't start: {e}")),
-        };
-    }
-    Json(view(&created)).into_response()
+    Ok(created)
 }
 
 /// `limit` and `wait` from the query string.

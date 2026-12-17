@@ -29,7 +29,7 @@ pub const MAX_DETAIL: usize = 100_000;
 /// How long a call waits for the user before it is denied.
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(600);
 
-const CATEGORIES: &[&str] = &["filesystem", "network", "git", "secrets", "spend", "comms", "deploy", "custom"];
+pub(crate) const CATEGORIES: &[&str] = &["filesystem", "network", "git", "secrets", "spend", "comms", "deploy", "custom"];
 
 /// The checkable part of a policy.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -722,7 +722,7 @@ fn get(db: &Db, ns: &str, id: &str) -> Result<Policy> {
     list(db, ns)?.into_iter().find(|p| p.id == id).ok_or_else(|| KalypsoError::NotFound(format!("policy {id} in {ns}")))
 }
 
-fn check_fields(name: &str, rule: &str, enforcement: &str) -> Result<()> {
+pub(crate) fn check_fields(name: &str, rule: &str, enforcement: &str) -> Result<()> {
     if name.trim().is_empty() || name.len() > 80 {
         return Err(KalypsoError::Invalid("give the policy a name (up to 80 characters)".into()));
     }

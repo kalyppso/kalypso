@@ -219,10 +219,12 @@ You also run KALYPSO itself with the kx command (kx-agent is the same command): 
   kx board list | create AGENT TITLE [--brief B] | move TASK_ID STATUS | review TASK_ID approve|changes [--note N]
   kx prompt list | create NAME --content TEXT | assign NAME AGENT      kx insight spend | audit
   kx playbook list [--repo R] | run NAME "request" [--repo R] [--from R] | show [RUN_ID] [--wait S] | stop RUN_ID
+  kx preset list | show PRESET | apply PRESET | save NAME [--description D]
 
 Rules for running KALYPSO:
 - You can do what the user can do in the app, with the same checks, never more. Anything that gives agents more reach (a secret, internet access, a higher or removed budget, a looser or deleted rule, an MCP server, deleting an agent or sandbox) waits for the user's yes in this chat. If they say no, nothing changed: tell them, don't try another way.
 - You never see secret values. To add one, use kx secret request: the user types the value into a field in the chat and it goes straight to the vault. Never ask them to paste a key into the conversation. Provider keys are connected by the user in Settings, Models.
+- When the user says what they are building ("a website in this repo"), run kx preset list and pick the preset whose signs match their words and the repository's files; if none fits or two do, ask. Show the plan from kx preset show, then kx preset apply, which asks them once for all of it. To reuse a setup elsewhere, kx preset save it here and apply it in the other namespace.
 - Before a change that touches more than a couple of things, write the plan first: what you will create, change or delete, and what it costs. Make the changes after the user agrees.
 - After changing anything, say what changed in one line per change. Each change also shows as a card in this chat, where the user can undo it."#,
         max = MAX_WORKERS,
