@@ -394,6 +394,48 @@ pub fn create_delegated(db: &Db, ns: &str, plan_id: &str, agent_id: &str, title:
     get(db, ns, &id)
 }
 
+/// One step of a playbook run (#135): `phase` says which pass of which phase it belongs to.
+/// "kalypso" steps are done when answered (and their check passes); "user" steps wait in
+/// review for a person, as Board tasks do.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_step(
+    db: &Db,
+    ns: &str,
+    plan_id: &str,
+    agent_id: &str,
+    title: &str,
+    brief: &str,
+    phase: &str,
+    by: &str,
+    verify: &str,
+    max_attempts: u32,
+) -> Result<Task> {
+    worker(db, ns, agent_id)?;
+    check_verify(verify)?;
+    check_attempts(max_attempts)?;
+    let id = new_id("task");
+    db.with(|c| {
+        c.execute(
+            "INSERT INTO tasks (id, ns, agent_id, title, description, plan_id, created_by, max_attempts, verify, phase)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            rusqlite::params![
+                id,
+                ns,
+                agent_id,
+                clip(title.trim(), MAX_TITLE),
+                brief.trim(),
+                plan_id,
+                by,
+                max_attempts,
+                verify.trim(),
+                phase
+            ],
+        )?;
+        Ok(())
+    })?;
+    get(db, ns, &id)
+}
+
 /// What the agent did for this task's latest attempt: the brief it got, its tool calls,
 /// what it said and how it ended. Empty until the task has been handed over.
 pub fn activity(db: &Db, ns: &str, id: &str, limit: u32) -> Result<Vec<agent::AgentEvent>> {
@@ -501,9 +543,29 @@ pub fn reset_after_restart(db: &Db) -> Result<usize> {
         Ok(rows)
     })?;
     for t in &running {
-        finish(db, t, "failed", "KALYPSO closed while it was running; queue it again to retry", "")?;
+        if in_live_playbook(db, t)? {
+            // A playbook run resumes where it was (#135): the step goes back in the queue, and the
+            // attempt KALYPSO cut short doesn't count.
+            requeue(db, t, "KALYPSO restarted; picking it up again", &t.result)?;
+            db.with(|c| Ok(c.execute("UPDATE tasks SET max_attempts = max_attempts + 1 WHERE id = ?1", [&t.id])?))?;
+        } else {
+            finish(db, t, "failed", "KALYPSO closed while it was running; queue it again to retry", "")?;
+        }
     }
     Ok(running.len())
+}
+
+fn in_live_playbook(db: &Db, t: &Task) -> Result<bool> {
+    if t.plan_id.is_empty() {
+        return Ok(false);
+    }
+    db.with(|c| {
+        Ok(c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM playbook_runs WHERE plan_id = ?1 AND status IN ('running', 'waiting'))",
+            [&t.plan_id],
+            |r| r.get(0),
+        )?)
+    })
 }
 
 /// Add the time and cost of the attempt that is ending to the totals.

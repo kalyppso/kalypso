@@ -124,6 +124,14 @@ const ACTIONS: &[Action] = &[
     Action("kx prompt list", "the Playbook: instructions and personas, and who has them", Asks::Never),
     Action("kx prompt create NAME --content TEXT [--kind instruction|persona] [--description D]", "add one to the Playbook", Asks::Never),
     Action("kx prompt assign|unassign PROMPT AGENT", "give an agent a Playbook entry, or take it away", Asks::Never),
+    Action("kx playbook list [--repo owner/name]", "playbooks: built-in, the namespace's, or a repository's", Asks::Never),
+    Action(
+        "kx playbook run NAME \"request\" [--repo owner/name] [--from owner/name]",
+        "run a playbook on a request; --from takes it from a repository's .kalypso/playbooks",
+        Asks::When("a repository's playbook isn't approved in this version"),
+    ),
+    Action("kx playbook show [RUN_ID] [--wait S]", "runs and where each stands; --wait holds until the run needs someone", Asks::Never),
+    Action("kx playbook stop RUN_ID", "stop a run and its unfinished tasks", Asks::Never),
     Action("kx insight spend [--days N]", "spend and tokens by model and by agent", Asks::Never),
     Action("kx insight audit [--limit N]", "the latest changes in this namespace, and who made them", Asks::Never),
 ];
@@ -221,6 +229,10 @@ async fn dispatch(cx: &Kx, action: &str, body: &[u8]) -> Out {
         "prompt.list" => prompt_list(cx),
         "prompt.create" => prompt_create(cx, args(body)?),
         "prompt.assign" => prompt_assign(cx, args(body)?),
+        "playbook.list" => playbook_list(cx, args(body)?).await,
+        "playbook.run" => playbook_run(cx, args(body)?).await,
+        "playbook.show" => playbook_show(cx, args(body)?).await,
+        "playbook.stop" => playbook_stop(cx, args(body)?).await,
         "insight.spend" => insight_spend(cx, args(body)?),
         "insight.audit" => insight_audit(cx, args(body)?),
         other => Err(fail(StatusCode::NOT_FOUND, format!("kx has no action {other}. See what it can do with: kx actions"))),
@@ -271,7 +283,12 @@ impl Kx {
     }
 
     async fn ask_as(&self, policy_id: &str, what: &str, why: &str) -> std::result::Result<(), Response> {
-        ask_as(&self.gw, &self.me, policy_id, what, why).await
+        ask_as(&self.gw, &self.me, policy_id, what, what, why).await
+    }
+
+    /// Ask, showing `detail` (the full text being approved) under the one-line `what`.
+    async fn ask_detail(&self, what: &str, detail: &str, why: &str) -> std::result::Result<(), Response> {
+        ask_as(&self.gw, &self.me, POLICY_ID, what, detail, why).await
     }
 
     fn agents(&self) -> std::result::Result<Vec<AgentRecord>, Response> {
@@ -338,10 +355,10 @@ impl Kx {
 /// Wait for the user's yes to `what`, asked by `me` (the master agent) in Ask and the app-wide
 /// prompt. A no, or no answer in time, is a 403 with the reason; both are logged and audited.
 pub(super) async fn ask(gw: &Gateway, me: &AgentRecord, what: &str, why: &str) -> std::result::Result<(), Response> {
-    ask_as(gw, me, POLICY_ID, what, why).await
+    ask_as(gw, me, POLICY_ID, what, what, why).await
 }
 
-async fn ask_as(gw: &Gateway, me: &AgentRecord, policy_id: &str, what: &str, why: &str) -> std::result::Result<(), Response> {
+async fn ask_as(gw: &Gateway, me: &AgentRecord, policy_id: &str, what: &str, detail: &str, why: &str) -> std::result::Result<(), Response> {
     let ns = me.ns.clone();
     let synthetic = Policy {
         id: policy_id.into(),
@@ -372,7 +389,7 @@ async fn ask_as(gw: &Gateway, me: &AgentRecord, policy_id: &str, what: &str, why
         rule: POLICY_RULE.into(),
         reason: why.into(),
         source: me.name.clone(),
-        detail: what.into(),
+        detail: detail.into(),
         action: what.into(),
     };
     // Each change is asked for on its own: "don't ask again" doesn't carry over.
@@ -1174,6 +1191,140 @@ fn prompt_assign(cx: &Kx, req: Assign) -> Out {
     Ok(json!({ "name": p.name, "agent": a.name, "assigned": req.on }))
 }
 
+// ---------- Playbooks (#135) ----------
+
+#[derive(Deserialize)]
+struct PlaybookFrom {
+    #[serde(default)]
+    repo: Option<String>,
+}
+
+async fn playbook_list(cx: &Kx, req: PlaybookFrom) -> Out {
+    let all = match req.repo.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+        Some(repo) => crate::playbook::from_repo(&cx.gw.db, &cx.gw.vault, &cx.gw.github(), cx.ns(), repo).await.map_err(error)?,
+        None => crate::playbook::list(&cx.gw.db, cx.ns()).map_err(error)?,
+    };
+    Ok(json!(all
+        .iter()
+        .map(|p| json!({
+            "name": p.name, "description": p.description, "source": p.source, "approved": p.approved, "error": p.error,
+            "phases": p.phases.iter().map(|ph| json!({ "id": ph.id, "role": ph.role, "gate": ph.gate })).collect::<Vec<_>>(),
+        }))
+        .collect::<Vec<_>>()))
+}
+
+fn run_view(r: &crate::playbook::PlaybookRun, agents: &[AgentRecord]) -> Value {
+    let name = |id: &str| agents.iter().find(|a| a.id == id).map(|a| a.name.clone()).unwrap_or_default();
+    json!({
+        "id": r.id, "playbook": r.name, "source": r.source, "request": r.request, "status": r.status,
+        "phase": r.phase, "note": r.note,
+        "phases": r.phases.iter().map(|p| json!({
+            "id": p.id, "role": p.role, "gate": p.gate,
+            "tasks": p.tasks.iter().map(|t| json!({
+                "id": t.id, "title": t.title, "agent": name(&t.agent_id), "status": t.status, "note": t.status_note,
+                "attempts": t.attempts, "cost_usd": (t.cost_usd * 10_000.0).round() / 10_000.0,
+            })).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+#[derive(Deserialize)]
+struct PlaybookRunReq {
+    name: String,
+    request: String,
+    #[serde(default)]
+    repo: Option<String>,
+    /// A repository whose `.kalypso/playbooks` holds it.
+    #[serde(default)]
+    from: Option<String>,
+}
+
+async fn playbook_run(cx: &Kx, req: PlaybookRunReq) -> Out {
+    let rt = cx.rt()?;
+    let board = cx.board()?;
+    let db = &cx.gw.db;
+    let hub = cx.gw.github();
+    let from = req.from.as_deref().map(str::trim).filter(|r| !r.is_empty());
+    let p = match from {
+        Some(repo) => crate::playbook::resolve(db, &cx.gw.vault, &hub, cx.ns(), &format!("repo:{repo}"), req.name.trim()).await,
+        None => match crate::playbook::resolve(db, &cx.gw.vault, &hub, cx.ns(), crate::playbook::SOURCE_NAMESPACE, req.name.trim()).await {
+            Ok(p) => Ok(p),
+            Err(_) => crate::playbook::resolve(db, &cx.gw.vault, &hub, cx.ns(), crate::playbook::SOURCE_BUILT_IN, req.name.trim()).await,
+        },
+    }
+    .map_err(error)?;
+    if !p.error.is_empty() {
+        return Err(fail(StatusCode::BAD_REQUEST, format!("the playbook {} doesn't read: {}", p.name, p.error)));
+    }
+    // A repository's playbook is the repository's say, not the user's: they approve this exact text first.
+    let p = if p.approved {
+        p
+    } else {
+        let gates: Vec<String> = p.phases.iter().filter(|ph| !ph.gate.is_empty()).map(|ph| format!("{}: {}", ph.id, ph.gate)).collect();
+        let what = format!(
+            "run the {} playbook from {} (version {}), phases {}{}",
+            p.name,
+            p.source.trim_start_matches("repo:"),
+            &p.version[..12],
+            p.phases.iter().map(|ph| ph.id.as_str()).collect::<Vec<_>>().join(" > "),
+            if gates.is_empty() { String::new() } else { format!("; gates {}", gates.join("; ")) }
+        );
+        // The whole text, instructions and rules included: that is what the user approves.
+        cx.ask_detail(&what, &p.content, "a repository's playbook runs only after you approve that version").await?;
+        crate::playbook::approve(db, cx.ns(), &p.source, &p.content).map_err(error)?
+    };
+    let run = crate::playbook::start(db, &rt, cx.ns(), &p, &req.request, req.repo.as_deref().unwrap_or_default(), "kalypso")
+        .await
+        .map_err(error)?;
+    crate::playbook::wake(db, &board, cx.ns()).await;
+    cx.audit("playbook.run", &format!("{} ({})", p.name, p.source));
+    let run = crate::playbook::get(db, cx.ns(), &run.id).map_err(error)?;
+    Ok(run_view(&run, &cx.agents()?))
+}
+
+#[derive(Deserialize)]
+struct PlaybookShow {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    wait: Option<u64>,
+}
+
+async fn playbook_show(cx: &Kx, req: PlaybookShow) -> Out {
+    let db = &cx.gw.db;
+    let Some(id) = req.id.as_deref().map(str::trim).filter(|i| !i.is_empty()) else {
+        let all = crate::playbook::runs(db, cx.ns()).map_err(error)?;
+        let agents = cx.agents()?;
+        return Ok(json!(all.iter().take(10).map(|r| run_view(r, &agents)).collect::<Vec<_>>()));
+    };
+    crate::playbook::get(db, cx.ns(), id).map_err(error)?;
+    if let Some(secs) = req.wait {
+        // Until it needs someone: done, failed, stopped, or waiting on the user.
+        let board = cx.board()?;
+        let mut rx = board.subscribe();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(secs.min(1800));
+        while crate::playbook::get(db, cx.ns(), id).is_ok_and(|r| r.status == "running") {
+            if tokio::time::timeout_at(deadline, rx.recv()).await.is_err() {
+                break;
+            }
+        }
+    }
+    let run = crate::playbook::get(db, cx.ns(), id).map_err(error)?;
+    Ok(run_view(&run, &cx.agents()?))
+}
+
+#[derive(Deserialize)]
+struct PlaybookStop {
+    id: String,
+}
+
+async fn playbook_stop(cx: &Kx, req: PlaybookStop) -> Out {
+    let board = cx.board()?;
+    let run = crate::playbook::stop(&cx.gw.db, &board, cx.ns(), req.id.trim(), &cx.me.name).await.map_err(error)?;
+    cx.audit("playbook.stop", &run.name);
+    Ok(run_view(&run, &cx.agents()?))
+}
+
 // ---------- Insight ----------
 
 #[derive(Deserialize)]
@@ -1241,6 +1392,11 @@ mod parity {
         ("prompt_save", "prompt.create"),
         ("prompt_assign", "prompt.assign"),
         ("task_list", "board.list"),
+        ("playbook_list", "playbook.list"),
+        ("playbook_repo", "playbook.list"),
+        ("playbook_start", "playbook.run"),
+        ("playbook_runs", "playbook.show"),
+        ("playbook_stop", "playbook.stop"),
         ("task_create", "board.create"),
         ("task_move", "board.move"),
         ("task_review", "board.review"),
@@ -1287,6 +1443,10 @@ mod parity {
         ("gh_account_check", "the user's GitHub accounts"),
         ("gh_repos", "the user's GitHub accounts; agents use gh-api in their own repository"),
         ("budget_block_unpriced", "the user's spending rules"),
+        ("playbook_save", "the user writes playbooks; kalypso runs them"),
+        ("playbook_delete", "the user's playbooks"),
+        ("playbook_approve", "approving a repository's playbook is the user's call"),
+        ("playbook_import_role", "the user's files; kalypso makes agents with kx agent create"),
         ("gl_accounts", "the user's GitLab accounts"),
         ("gl_connect", "the user's GitLab credentials"),
         ("gl_account_rename", "the user's GitLab accounts"),

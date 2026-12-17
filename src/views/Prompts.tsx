@@ -5,6 +5,7 @@ import type { Prompt } from "../bindings/Prompt";
 import { AgentFace, EmptyState, Field, Modal, PageHead, PrimaryButton, Skeleton, useErrors } from "../components/ui";
 import { useNamespaced, useStore, useToast } from "../store";
 import type { Agent } from "../types";
+import { Playbooks } from "./Playbooks";
 import "../styles/prompts.css";
 
 /**
@@ -54,6 +55,8 @@ export function Prompts() {
       <PageHead title="Playbook" subtitle="Write a prompt once and give it to any of your agents. Personas say who an agent is; instructions say how it works.">
         <PrimaryButton onClick={() => setEditing({ kind: "instruction" })} icon={<Plus size={14} />}>New prompt</PrimaryButton>
       </PageHead>
+
+      {live && <Playbooks />}
 
       {prompts === null ? (
         <Skeleton rows={3} height={84} />
