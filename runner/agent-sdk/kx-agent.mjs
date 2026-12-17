@@ -75,6 +75,9 @@ const KX_USAGE = `usage: kx AREA VERB ...   (every change is checked like in the
   kx board review TASK_ID approve|changes [--note TEXT]
   kx prompt list | assign PROMPT AGENT | unassign PROMPT AGENT
   kx prompt create NAME --content TEXT [--kind instruction|persona] [--description D]
+  kx preset list | show PRESET | apply PRESET  a ready setup for a kind of project; apply asks the user once
+  kx preset save NAME [--description D] [--preset JSON]
+                                               save this namespace's setup, or an edited preset
   kx insight spend [--days N] | audit [--limit N]
   kx link list | send AGENT "message" [--wait SECONDS]   message an agent you're linked to`;
 
@@ -233,6 +236,15 @@ function kxAction(area, verb, pos, flags) {
       return ["prompt.create", { name: need(0, "its name"), content: flags.content ?? die("say what it says with --content"), kind: opt(flags.kind), description: opt(flags.description) }];
     case "prompt assign": case "prompt unassign":
       return ["prompt.assign", { name: need(0, "the Playbook entry"), agent: need(1, "the agent"), on: verb === "assign" }];
+    case "preset list":
+      return ["preset.list", {}];
+    case "preset show": case "preset apply":
+      return [`preset.${verb}`, { name: need(0, "the preset (see kx preset list)") }];
+    case "preset save": {
+      let preset;
+      if (flags.preset !== undefined) { try { preset = JSON.parse(flags.preset); } catch { die(`--preset is not valid JSON`); } }
+      return ["preset.save", { name: need(0, "the preset's name"), description: opt(flags.description), preset }];
+    }
     case "insight spend":
       return ["insight.spend", { days: flags.days && usd(flags.days) }];
     case "insight audit":
@@ -262,7 +274,7 @@ if (cmd === "link") {
   process.exit(0);
 }
 
-const AREAS = ["sandbox", "rule", "budget", "secret", "provider", "skill", "mcp", "board", "prompt", "insight"];
+const AREAS = ["sandbox", "rule", "budget", "secret", "provider", "skill", "mcp", "board", "prompt", "preset", "insight"];
 if (cmd === "actions" || AREAS.includes(cmd)) {
   try {
     if (cmd === "actions") {

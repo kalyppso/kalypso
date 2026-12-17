@@ -1166,6 +1166,106 @@ async fn kx_asks_before_widening_and_never_sees_secret_values() {
 }
 
 #[tokio::test]
+async fn a_preset_is_set_up_on_one_yes_with_undo_on_each_change() {
+    let db = Arc::new(Db::open_in_memory().unwrap());
+    db.with(|c| Ok(c.execute_batch("INSERT INTO namespaces (id, name) VALUES ('work','work');")?)).unwrap();
+    crate::policy::seed_defaults(&db, "work").unwrap();
+    let vault = Arc::new(Vault::ephemeral());
+    vault.create_ns_key(&db, "work").unwrap();
+    db.with(|c| {
+        Ok(c.execute_batch(
+            "INSERT INTO sandboxes (id, ns, name, runtime, image, cpu, mem_mb, network) VALUES ('sb-m','work','kalypso','fake','img',1,512,'isolated');",
+        )?)
+    })
+    .unwrap();
+    let master = crate::agent::NewAgent {
+        name: "kalypso".into(),
+        role: None,
+        runtime: "command".into(),
+        model: None,
+        sandbox_id: Some("sb-m".into()),
+        command: Some("true".into()),
+        max_turns: None,
+        restart: None,
+        max_restarts: None,
+        repo: None,
+        repo_account: None,
+        effort: None,
+    };
+    let master = crate::agent::create(&db, "work", master).unwrap();
+    db.with(|c| Ok(c.execute("UPDATE agents SET master = 1 WHERE id = ?1", [&master.id])?)).unwrap();
+    let key = mint_for_sandbox(&db, "work", "sb-m", "kalypso").unwrap();
+
+    let rt = crate::sandbox::Runtime::with(vec![Arc::new(crate::sandbox::tests::FakeProvider::default())]);
+    let sup = crate::agent::supervisor::Supervisor::new(db.clone(), vault.clone(), rt.clone());
+    let gw = Gateway::new(db.clone(), vault.clone(), Pricing::builtin());
+    gw.set_agents(sup.clone());
+    gw.set_runtime(rt.clone());
+    let mut asks = gw.approvals.subscribe();
+    let app = gw.sandbox_router();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/_kalypso/kx", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let http = reqwest::Client::new();
+    let run = |action: &str, body: serde_json::Value| http.post(format!("{base}/{action}")).bearer_auth(&key).json(&body).send();
+
+    // A preset like the website one, on the network the fake engine has.
+    let preset = serde_json::json!({
+        "sandboxes": [{ "name": "web", "network": "isolated" }],
+        "crew": [{ "name": "builder", "role": "builds the site", "sandbox": "web", "effort": "medium" }],
+        "hosts": ["registry.yarnpkg.com"],
+        "rules": [{ "name": "Ask before deploying", "rule": "Ask before deploying.", "enforcement": "approve" }],
+        "daily_cap_usd": 10,
+        "playbook": [{ "name": "Web work", "content": "Small changes.", "agents": ["builder"] }]
+    });
+    let r = run("preset.save", serde_json::json!({ "name": "site", "preset": preset })).await.unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    let shown: serde_json::Value = run("preset.show", serde_json::json!({ "name": "site" })).await.unwrap().json().await.unwrap();
+    assert_eq!(shown["changes"].as_array().unwrap().len(), 6, "{shown}");
+    assert!(asks.try_recv().is_err(), "saving and showing ask nothing");
+
+    // One approval for all of it, naming the new hosts. A no changes nothing.
+    let pending = tokio::spawn(run("preset.apply", serde_json::json!({ "name": "site" })));
+    let req = asks.recv().await.unwrap();
+    assert_eq!(req.policy_id, super::kx::POLICY_ID);
+    assert!(req.action.starts_with("set up preset site: create sandbox web"), "{}", req.action);
+    assert!(req.reason.contains("registry.yarnpkg.com"), "{}", req.reason);
+    gw.approvals.decide("work", &req.id, false, false).unwrap();
+    assert_eq!(pending.await.unwrap().unwrap().status(), 403);
+    assert!(crate::sandbox::list(&db, "work").unwrap().iter().all(|s| s.name != "web"));
+
+    let pending = tokio::spawn(run("preset.apply", serde_json::json!({ "name": "site" })));
+    let req = asks.recv().await.unwrap();
+    gw.approvals.decide("work", &req.id, true, false).unwrap();
+    let out: serde_json::Value = pending.await.unwrap().unwrap().json().await.unwrap();
+    assert_eq!(out["made"].as_array().unwrap().len(), 6, "{out}");
+    assert!(out["failed"].as_array().unwrap().is_empty(), "{out}");
+    assert!(asks.try_recv().is_err(), "asked once");
+    let builder = crate::agent::list(&db, "work").unwrap().into_iter().find(|a| a.name == "builder").unwrap();
+    assert_eq!(builder.effort, "medium");
+    let host = crate::presets::host_rule(&db, "work").unwrap().unwrap();
+    assert!(matches!(&host.spec, crate::policy::Spec::Host { allow, .. } if allow.contains(&"registry.yarnpkg.com".to_string())));
+
+    // Each change has its own card with Undo; undoing the agent removes it.
+    let changes = crate::kx_changes::list(&db, "work", "").unwrap();
+    let actions: Vec<&str> = changes.iter().map(|c| c.action.as_str()).collect();
+    assert_eq!(
+        actions,
+        ["preset.save", "sandbox.create", "agent.create", "rule.edit", "rule.add", "budget.cap", "prompt.create", "prompt.assign"]
+    );
+    assert!(changes[1..].iter().all(|c| c.undoable));
+    let board = crate::task::Board::new(db.clone(), sup.clone());
+    let ucx = crate::kx_changes::Ctx { db: &db, vault: &vault, rt: &rt, sup: &sup, board: &board };
+    crate::kx_changes::undo(&ucx, "work", &changes[2].id).await.unwrap();
+    assert!(crate::agent::list(&db, "work").unwrap().iter().all(|a| a.name != "builder"));
+
+    // Applied again, only what is missing is planned.
+    let shown: serde_json::Value = run("preset.show", serde_json::json!({ "name": "site" })).await.unwrap().json().await.unwrap();
+    let left: Vec<&str> = shown["changes"].as_array().unwrap().iter().map(|c| c["what"].as_str().unwrap()).collect();
+    assert_eq!(left, ["create agent builder (builds the site, medium effort) in web", "give Playbook entry \"Web work\" for builder"]);
+}
+
+#[tokio::test]
 async fn an_agent_repeating_one_call_is_stopped() {
     let e = env().await;
     let gw = Gateway::new(e.db.clone(), e.vault.clone(), Pricing::builtin());

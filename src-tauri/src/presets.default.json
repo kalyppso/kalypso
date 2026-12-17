@@ -1,0 +1,111 @@
+[
+  {
+    "name": "website",
+    "description": "A website or web app: a builder and a reviewer in one sandbox with the package registries and web docs allowed.",
+    "signs": ["website", "web app", "landing page", "frontend", "package.json", "index.html", "next.config.js", "vite.config.ts", "astro.config.mjs"],
+    "sandboxes": [{ "name": "web", "network": "internet", "mem_mb": 4096 }],
+    "crew": [
+      { "name": "builder", "role": "Builds the site: pages, components, styles and tests", "sandbox": "web", "effort": "medium" },
+      { "name": "reviewer", "role": "Reviews the builder's changes for bugs, accessibility and layout", "sandbox": "web", "effort": "low" }
+    ],
+    "hosts": ["registry.npmjs.org", "registry.yarnpkg.com", "nodejs.org", "developer.mozilla.org", "cdn.jsdelivr.net", "unpkg.com"],
+    "mcp": [{ "name": "playwright", "agents": ["reviewer"] }],
+    "rules": [
+      {
+        "name": "No pushes to main",
+        "rule": "Push your own branch and open a pull request; never push to main or master.",
+        "category": "git",
+        "enforcement": "block",
+        "spec": { "kind": "command", "patterns": ["\\bgit\\s+push\\b[^;&|]*\\s\\+?(\\S+:)?(refs/heads/)?(main|master)\\b"] }
+      },
+      {
+        "name": "Ask before deploying",
+        "rule": "Ask before deploying the site anywhere.",
+        "category": "deploy",
+        "enforcement": "approve",
+        "spec": { "kind": "command", "patterns": ["\\b(vercel|netlify|firebase|wrangler|surge)\\b[^;&|]*\\b(deploy|publish|--prod)\\b"] }
+      }
+    ],
+    "daily_cap_usd": 10,
+    "playbook": [
+      {
+        "name": "Web work",
+        "description": "How to work on a website",
+        "content": "Keep changes small and in their own branch. Run the build and the tests before you say you are done. Check pages at phone and desktop widths, and keep them accessible: labels, alt text, focus and contrast.",
+        "agents": ["builder", "reviewer"]
+      }
+    ]
+  },
+  {
+    "name": "data pipeline",
+    "description": "A data pipeline or ETL job: an engineer and a reviewer in a larger sandbox with the Python package hosts allowed.",
+    "signs": ["data pipeline", "etl", "airflow", "dbt", "spark", "requirements.txt", "pyproject.toml", "dbt_project.yml", "dags/"],
+    "sandboxes": [{ "name": "data", "network": "internet", "mem_mb": 8192, "cpu": 4 }],
+    "crew": [
+      { "name": "engineer", "role": "Builds and tests the pipeline: jobs, transforms and checks on the data", "sandbox": "data", "effort": "medium" },
+      { "name": "reviewer", "role": "Reviews the engineer's changes for correctness and data loss", "sandbox": "data", "effort": "low" }
+    ],
+    "hosts": ["pypi.org", "files.pythonhosted.org", "repo.anaconda.com", "conda.anaconda.org"],
+    "rules": [
+      {
+        "name": "No pushes to main",
+        "rule": "Push your own branch and open a pull request; never push to main or master.",
+        "category": "git",
+        "enforcement": "block",
+        "spec": { "kind": "command", "patterns": ["\\bgit\\s+push\\b[^;&|]*\\s\\+?(\\S+:)?(refs/heads/)?(main|master)\\b"] }
+      },
+      {
+        "name": "Ask before dropping data",
+        "rule": "Ask before dropping or truncating a table or database.",
+        "category": "custom",
+        "enforcement": "approve",
+        "spec": { "kind": "command", "patterns": ["(?i)\\b(drop\\s+(table|database|schema)|truncate\\s+table)\\b"] }
+      }
+    ],
+    "daily_cap_usd": 15,
+    "playbook": [
+      {
+        "name": "Data work",
+        "description": "How to work on a data pipeline",
+        "content": "Work on a sample before the full data. Never change production data without asking. Add a check for each transform, and say how many rows went in and came out.",
+        "agents": ["engineer", "reviewer"]
+      }
+    ]
+  },
+  {
+    "name": "mobile app",
+    "description": "A mobile app: a builder and a reviewer in a larger sandbox with the npm, Gradle and CocoaPods hosts allowed.",
+    "signs": ["mobile app", "ios", "android", "react native", "flutter", "app.json", "pubspec.yaml", "android/", "ios/", "Podfile"],
+    "sandboxes": [{ "name": "mobile", "network": "internet", "mem_mb": 8192, "cpu": 4 }],
+    "crew": [
+      { "name": "builder", "role": "Builds the app: screens, navigation, state and tests", "sandbox": "mobile", "effort": "medium" },
+      { "name": "reviewer", "role": "Reviews the builder's changes for bugs and platform differences", "sandbox": "mobile", "effort": "low" }
+    ],
+    "hosts": ["registry.npmjs.org", "dl.google.com", "maven.google.com", "repo.maven.apache.org", "services.gradle.org", "plugins.gradle.org", "pub.dev", "cdn.cocoapods.org"],
+    "rules": [
+      {
+        "name": "No pushes to main",
+        "rule": "Push your own branch and open a pull request; never push to main or master.",
+        "category": "git",
+        "enforcement": "block",
+        "spec": { "kind": "command", "patterns": ["\\bgit\\s+push\\b[^;&|]*\\s\\+?(\\S+:)?(refs/heads/)?(main|master)\\b"] }
+      },
+      {
+        "name": "Ask before publishing",
+        "rule": "Ask before submitting a build to an app store.",
+        "category": "deploy",
+        "enforcement": "approve",
+        "spec": { "kind": "command", "patterns": ["\\b(fastlane|eas\\s+submit|flutter\\s+pub\\s+publish)\\b", "\\bgradlew?\\b[^;&|]*\\bpublish"] }
+      }
+    ],
+    "daily_cap_usd": 10,
+    "playbook": [
+      {
+        "name": "Mobile work",
+        "description": "How to work on a mobile app",
+        "content": "Keep changes small and in their own branch. Run the tests and a build for each platform you touched before you say you are done. Say what you could not check without a device.",
+        "agents": ["builder", "reviewer"]
+      }
+    ]
+  }
+]
