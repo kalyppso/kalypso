@@ -310,6 +310,7 @@ pub async fn boot(dir: &std::path::Path) -> std::result::Result<AppState, Box<dy
     // The master agent manages the others through the gateway.
     gw.set_agents(agents.clone());
     gw.set_board(board.clone());
+    board.set_gateway(&gw);
     // Store upkeep (#130): a daily backup and the retention clean-up, checked hourly.
     {
         let db = db.clone();

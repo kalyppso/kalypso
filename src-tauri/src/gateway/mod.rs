@@ -10,6 +10,7 @@
 //! any other OpenAI-compatible provider needs `<PROVIDER>_BASE_URL` set.
 
 pub mod pricing;
+pub mod router;
 pub mod usage;
 
 use std::net::SocketAddr;
@@ -1023,6 +1024,17 @@ async fn policy_check(State(gw): State<Arc<Gateway>>, headers: HeaderMap, body: 
             tokio::spawn(async move { sup.pause_key(&ns, &key_id, &why).await });
         }
         return axum::Json(PolicyDecision { decision: "deny".into(), policy: None, reason: Some(why), warnings: vec![] }).into_response();
+    }
+    // Loops the fixed rule misses (#132): the cheap model reads the last steps, off the call's path.
+    if let (Some(steps), Some(sup)) = (gw.loops.window(&key_id, &raw), gw.agents.get().cloned()) {
+        let (gw, ns, key_id) = (gw.clone(), ns.clone(), key_id.clone());
+        tokio::spawn(async move {
+            if let Some(by) = router::stuck(&gw, &ns, &key_id, &steps).await {
+                let why = loops::no_progress(&by);
+                tracing::warn!(ns = %ns, "{why}");
+                sup.pause_key(&ns, &key_id, &why).await;
+            }
+        });
     }
     match decide(&gw, &key_id, &ns, &source, &call, None).await {
         Ok(warnings) => axum::Json(PolicyDecision { decision: "allow".into(), policy: None, reason: None, warnings }).into_response(),

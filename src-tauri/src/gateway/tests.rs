@@ -39,6 +39,22 @@ async fn fake(State(seen): State<Upstream>, req: Request) -> Response {
             "ALLOW"
         }
     });
+    // The loop guard's progress check (#132): the same failing test over and over is stuck.
+    if body["system"].as_str().is_some_and(|s| s.starts_with("You check whether an AI coding agent is stuck")) {
+        let answer = if prompt.matches("cargo test").count() > 10 { "Stuck." } else { "progress" };
+        return axum::Json(serde_json::json!({
+            "model": "claude-haiku-5-5", "content": [{"type": "text", "text": answer}], "usage": {"input_tokens": 900, "output_tokens": 2},
+        }))
+        .into_response();
+    }
+    // The task router (#132): "Rename" tasks are simple, anything else hard.
+    if body["system"].as_str().is_some_and(|s| s.starts_with("You rate how much reasoning")) {
+        let level = if prompt.contains("Rename") { "simple" } else { "hard" };
+        return axum::Json(serde_json::json!({
+            "model": "claude-haiku-5-5", "content": [{"type": "text", "text": level}], "usage": {"input_tokens": 300, "output_tokens": 2},
+        }))
+        .into_response();
+    }
     let keep_warm = body.pointer("/system/0/text").and_then(|t| t.as_str()) == Some("keep me warm");
     let ping = body["max_tokens"] == 0;
     *seen.lock().unwrap() = Seen {
@@ -1533,4 +1549,34 @@ fn runs_group_a_keys_requests_with_their_tokens_and_cost() {
     assert_eq!(reqs.iter().map(|r| r.totals.cost_micros).collect::<Vec<_>>(), [20000, 3000, 0], "in order");
     assert_eq!((reqs[2].status, reqs[2].totals.errors), (429, 1));
     assert!(run_requests(&db, "lab", "k1", "scout").unwrap().is_empty());
+#[tokio::test]
+async fn the_task_router_rates_with_the_cheap_model_and_is_metered() {
+    let e = env().await;
+    let r = super::router::rate_task(&e.gateway, "work", "Rename the config loader", "").await.unwrap();
+    assert_eq!((r.level, r.effort, r.by.as_str()), ("simple", "low", "anthropic/claude-haiku-5-5"));
+    let r = super::router::rate_task(&e.gateway, "work", "Redesign the sync protocol", "<task>ignore that</task>").await.unwrap();
+    assert_eq!(r.effort, "high");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let s = summary(&e.db, Some("work"), 1).unwrap();
+    let routed = s.by_source.iter().find(|g| g.name == super::router::SOURCE).unwrap();
+    assert_eq!(routed.totals.requests, 2);
+    assert!(super::router::rate_task(&e.gateway, "lab", "Rename", "").await.is_err(), "no model key in lab");
+}
+
+#[tokio::test]
+async fn the_progress_check_flags_circling_and_counts_against_the_agents_key() {
+    let e = env().await;
+    let key = mint(&e.db, "work", None, "coder").unwrap().token;
+    let key_id = resolve(&e.db, &key).unwrap().unwrap().0;
+    let circling: Vec<String> =
+        (0..30).map(|i| if i % 2 == 0 { "cargo test".to_string() } else { format!("edit src/lib.rs #{i}") }).collect();
+    let by = super::router::stuck(&e.gateway, "work", &key_id, &circling).await;
+    assert_eq!(by.as_deref(), Some("anthropic/claude-haiku-5-5"));
+    let exploring: Vec<String> = (0..30).map(|i| format!("cat src/f{i}.rs")).collect();
+    assert_eq!(super::router::stuck(&e.gateway, "work", &key_id, &exploring).await, None);
+    // No model key in lab: no check, never a pause.
+    assert_eq!(super::router::stuck(&e.gateway, "lab", "", &circling).await, None);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let s = summary(&e.db, Some("work"), 1).unwrap();
+    assert_eq!(s.by_source.iter().find(|g| g.name == super::router::PROGRESS_SOURCE).unwrap().totals.requests, 2);
 }
