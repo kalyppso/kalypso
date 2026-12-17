@@ -65,6 +65,8 @@ export interface Agent {
   repo?: string | null;
   repoAccount?: string | null;
   branch?: string | null;
+  /** The agent it was forked from (#102), while that one exists. */
+  forkedFrom?: string | null;
 }
 
 export type SandboxStatus = "running" | "paused" | "stopped";

@@ -441,6 +441,33 @@ pub async fn exec(rt: &Runtime, ns: &str, id: &str, cmd: &[&str], detach: bool) 
     rt.default_provider()?.exec(ns, id, cmd, detach).await
 }
 
+/// Copy files from one sandbox's `/work` into another's (see [`SandboxProvider::copy_work`]).
+pub async fn copy_work(db: &Db, rt: &Runtime, ns: &str, from: &str, to: &str, paths: &[String]) -> Result<()> {
+    let rec = get(db, ns, from)?;
+    get(db, ns, to)?;
+    provider_for(rt, &rec)?.copy_work(ns, from, to, paths).await
+}
+
+/// Every regular file in the sandbox's `/work` and its sha256, but KALYPSO's own `.kalypso` folder.
+pub async fn work_files(rt: &Runtime, ns: &str, id: &str) -> Result<std::collections::BTreeMap<String, String>> {
+    let script = "cd /work && find . -path ./.kalypso -prune -o -type f -print0 | xargs -0 -r sha256sum";
+    let (code, out) = exec(rt, ns, id, &["sh", "-c", script], false).await?;
+    if code != 0 {
+        return Err(KalypsoError::Runtime(format!("could not list /work: {}", out.trim())));
+    }
+    Ok(parse_sums(&out))
+}
+
+/// `sha256sum` lines ("<hash>  ./<path>") as path → hash. Names it had to escape are skipped.
+fn parse_sums(out: &str) -> std::collections::BTreeMap<String, String> {
+    out.lines()
+        .filter_map(|l| {
+            let (hash, path) = l.split_once("  ./")?;
+            (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then(|| (path.to_string(), hash.to_string()))
+        })
+        .collect()
+}
+
 pub const SECRETS_DIR: &str = "/run/kalypso/secrets";
 
 /// Write the namespace's secrets into the sandbox's in-memory secrets folder,
@@ -552,6 +579,14 @@ pub fn apply_event(db: &Db, ev: &SandboxStatusEvent) -> Result<bool> {
 pub(crate) mod tests {
     use super::*;
     use bollard::container::{InspectContainerOptions, StartContainerOptions};
+
+    #[test]
+    fn sums_parse_into_paths() {
+        let h = "a".repeat(64);
+        let out = format!("{h}  ./src/main.rs\n\\{h}  ./odd\\nname\n{h}  ./two  spaces\nsha256sum: x: Permission denied\n");
+        let m = parse_sums(&out);
+        assert_eq!(m.keys().map(String::as_str).collect::<Vec<_>>(), ["src/main.rs", "two  spaces"]);
+    }
 
     fn spec(name: &str) -> NewSandbox {
         NewSandbox {

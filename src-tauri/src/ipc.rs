@@ -1141,6 +1141,48 @@ pub async fn agent_continue_from(s: Core<'_>, ns: String, id: String, from: Stri
     agent::continue_from(&s.db, &s.rt, &s.agents, &ns, &id, &from).await
 }
 
+/// Stop the turn an agent is working on; it stays running for the next message.
+#[tauri::command]
+pub async fn agent_interrupt(s: Core<'_>, ns: String, id: String) -> Result<()> {
+    ensure_ns(&s, &ns)?;
+    s.agents.interrupt(&ns, &id).await
+}
+
+/// The user messages in the agent's current conversation: the points it can be forked at.
+#[tauri::command]
+pub fn agent_session_turns(s: Core<'_>, ns: String, id: String) -> Result<Vec<agent::session::ForkPoint>> {
+    ensure_ns(&s, &ns)?;
+    agent::session::turns(&s.db, &ns, &id)
+}
+
+/// Fork an agent (#102): a copy with its settings and conversation, in a sandbox of its own.
+#[tauri::command]
+pub async fn agent_fork(s: Core<'_>, ns: String, id: String, fork: agent::fork::NewFork) -> Result<AgentRecord> {
+    ensure_ns(&s, &ns)?;
+    agent::fork::fork(&s.db, &s.rt, &ns, &id, fork).await
+}
+
+/// The files a fork changed in its /work since it was made.
+#[tauri::command]
+pub async fn agent_fork_changes(s: Core<'_>, ns: String, id: String) -> Result<Vec<agent::fork::ForkChange>> {
+    ensure_ns(&s, &ns)?;
+    agent::fork::changes(&s.db, &s.rt, &ns, &id).await
+}
+
+/// One of a fork's changed files, as a diff from its parent's version.
+#[tauri::command]
+pub async fn agent_fork_diff(s: Core<'_>, ns: String, id: String, path: String) -> Result<String> {
+    ensure_ns(&s, &ns)?;
+    agent::fork::diff(&s.db, &s.rt, &ns, &id, &path).await
+}
+
+/// Copy the changes the user picked from a fork into its parent's /work.
+#[tauri::command]
+pub async fn agent_fork_apply(s: Core<'_>, ns: String, id: String, paths: Vec<String>) -> Result<usize> {
+    ensure_ns(&s, &ns)?;
+    agent::fork::apply(&s.db, &s.rt, &ns, &id, &paths).await
+}
+
 // ---------- kalypso's changes (#146) ----------
 
 /// What kalypso changed with `kx` since `since` (UTC; "" for all), oldest first.

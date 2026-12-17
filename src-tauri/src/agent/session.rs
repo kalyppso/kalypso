@@ -340,6 +340,66 @@ pub fn continue_from(db: &Db, ns: &str, agent_id: &str, from_agent: &str) -> Res
     Ok(id)
 }
 
+/// A user message in the agent's current session: a point a fork can start from (#102).
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export)]
+pub struct ForkPoint {
+    #[ts(type = "number")]
+    pub seq: i64,
+    /// The message, clipped for a list.
+    pub text: String,
+    pub ts: String,
+}
+
+/// The user messages in the agent's current session, oldest first.
+pub fn turns(db: &Db, ns: &str, agent_id: &str) -> Result<Vec<ForkPoint>> {
+    let session = current(db, ns, agent_id)?;
+    db.with(|c| {
+        let mut st =
+            c.prepare("SELECT seq, substr(text, 1, 200), ts FROM agent_messages WHERE session_id = ?1 AND role = 'user' ORDER BY seq")?;
+        let rows = st.query_map([&session], |r| Ok(ForkPoint { seq: r.get(0)?, text: r.get(1)?, ts: r.get(2)? }))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    })
+}
+
+/// Fork (#102): give `to_agent` a new session holding `from_agent`'s current one up to the end of
+/// the turn its user message `at` starts (the whole of it when `at` is None). The parent's session
+/// isn't touched. Returns the last sequence number copied (0 when there was nothing to copy).
+pub fn fork(db: &Db, ns: &str, from_agent: &str, to_agent: &str, at: Option<i64>) -> Result<i64> {
+    let source = current(db, ns, from_agent)?;
+    let id = start_new(db, ns, to_agent)?;
+    db.with(|c| {
+        let tx = c.unchecked_transaction()?;
+        // The turn ends where the next user message starts.
+        let cut: i64 = match at {
+            Some(at) => {
+                let user: bool = tx
+                    .query_row("SELECT 1 FROM agent_messages WHERE session_id = ?1 AND seq = ?2 AND role = 'user'", (&source, at), |_| Ok(true))
+                    .optional()?
+                    .unwrap_or(false);
+                if !user {
+                    return Err(KalypsoError::Invalid(format!("message {at} isn't one of your messages in this conversation")));
+                }
+                tx.query_row(
+                    "SELECT COALESCE((SELECT MIN(seq) FROM agent_messages WHERE session_id = ?1 AND role = 'user' AND seq > ?2) - 1,
+                                     (SELECT MAX(seq) FROM agent_messages WHERE session_id = ?1))",
+                    (&source, at),
+                    |r| r.get(0),
+                )?
+            }
+            None => tx.query_row("SELECT COALESCE(MAX(seq), 0) FROM agent_messages WHERE session_id = ?1", [&source], |r| r.get(0))?,
+        };
+        tx.execute("UPDATE agent_sessions SET parent_id = ?2 WHERE id = ?1", (&id, &source))?;
+        // Same sequence numbers, so a checkpoint still covers what it summarised.
+        tx.execute(
+            &format!("INSERT INTO agent_messages (session_id, {MSG_COLS}) SELECT ?1, {MSG_COLS} FROM agent_messages WHERE session_id = ?2 AND seq <= ?3"),
+            (&id, &source, cut),
+        )?;
+        tx.commit()?;
+        Ok(cut)
+    })
+}
+
 /// The agent's current session, if it has one, for the agent page.
 pub fn info(db: &Db, ns: &str, agent_id: &str) -> Result<Option<AgentSession>> {
     super::get(db, ns, agent_id)?;
@@ -463,6 +523,28 @@ mod tests {
         assert_eq!(texts, ["Summary of m1 to m4", "m5", "m6", "m8"]);
         let i = info(&db, "work", &a).unwrap().unwrap();
         assert_eq!((i.messages, i.checkpoints), (7, 1));
+    }
+
+    #[test]
+    fn a_fork_ends_at_the_chosen_turn_and_leaves_the_parent_alone() {
+        let (db, a, b) = setup();
+        let s = current(&db, "work", &a).unwrap();
+        let msgs: Vec<Message> = (1..=6).map(|i| msg(i, if i % 2 == 1 { "user" } else { "assistant" }, &format!("m{i}"))).collect();
+        append(&db, "work", &a, &Append { session: s.clone(), messages: msgs, native_id: Some("sdk-a".into()), ..Default::default() })
+            .unwrap();
+        assert_eq!(turns(&db, "work", &a).unwrap().iter().map(|t| t.seq).collect::<Vec<_>>(), [1, 3, 5]);
+
+        // Turn 2 starts at m3: the fork gets m1 to m4, and none of the parent's native session.
+        assert_eq!(fork(&db, "work", &a, &b, Some(3)).unwrap(), 4);
+        let v = view(&db, "work", &b).unwrap();
+        assert_eq!(v.messages.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["m1", "m2", "m3", "m4"]);
+        assert_eq!((v.next_seq, v.native_id.as_str()), (5, ""));
+        // Only user messages are fork points.
+        assert!(fork(&db, "work", &a, &b, Some(2)).is_err());
+        // The whole conversation by default; the parent's session is the same one, unchanged.
+        assert_eq!(fork(&db, "work", &a, &b, None).unwrap(), 6);
+        let p = view(&db, "work", &a).unwrap();
+        assert_eq!((p.session, p.messages.len(), p.native_id.as_str()), (s, 6, "sdk-a"));
     }
 
     #[test]

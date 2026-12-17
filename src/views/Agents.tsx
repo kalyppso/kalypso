@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { ArrowLeft, Bot, ChevronRight, GitBranchPlus, MessageSquarePlus, Pause, Pencil, Play, Plus, Square, Trash2 } from "lucide-react";
+import { ArrowLeft, Bot, ChevronRight, GitBranchPlus, GitFork, MessageSquarePlus, Pause, Pencil, Play, Plus, Square, Trash2 } from "lucide-react";
 import { api, errorMessage, isLive, syncNamespace, toAgent } from "../backend";
 import { uid, useNamespaced, useStore, useToast, useCompose, useFocus } from "../store";
 import { Composer, Conversation, fileToBase64, useAgentConversation, useAgentGate, useOrbState } from "../components/Conversation";
@@ -11,6 +11,9 @@ import { providerModels, useModelChoices, useProviders } from "../components/Pro
 import { Pecten } from "../components/Pecten";
 import { AgentGear } from "../components/AgentGear";
 import { FailureCard, explainFailure } from "../components/Failure";
+import { ChatApprovals } from "../components/ChatApprovals";
+import type { ForkChange } from "../bindings/ForkChange";
+import type { ForkPoint } from "../bindings/ForkPoint";
 import { Logo } from "../components/Logo";
 import type { AgentPatch } from "../bindings/AgentPatch";
 import { engineDown, useEngine } from "../engine";
@@ -31,7 +34,7 @@ export function Agents() {
 
   const form = creating && (isLive() ? <NewLiveAgent onClose={() => setCreating(false)} /> : <NewAgent onClose={() => setCreating(false)} />);
   // "New agent" from the palette also works while an agent is open.
-  if (open) return <>{isLive() ? <LiveAgentDetail agent={open} onBack={() => setOpenId(null)} /> : <AgentDetail agent={open} onBack={() => setOpenId(null)} />}{form}</>;
+  if (open) return <>{isLive() ? <LiveAgentDetail agent={open} onBack={() => setOpenId(null)} onOpen={setOpenId} /> : <AgentDetail agent={open} onBack={() => setOpenId(null)} />}{form}</>;
 
   return (
     <>
@@ -47,14 +50,14 @@ export function Agents() {
       )}
 
       <div className="agent-list">
-        {agents.map((a) => {
+        {lineage(agents).map(([a, depth]) => {
           const sb = sandboxes.find((s) => s.id === a.sandboxId);
           return (
-            <button key={a.id} className="agent-row" onClick={() => setOpenId(a.id)}>
+            <button key={a.id} className="agent-row" style={depth ? { marginLeft: depth * 28, width: `calc(100% - ${depth * 28}px)` } : undefined} onClick={() => setOpenId(a.id)}>
               <AgentMark agent={a} size={24} active={a.status === "running"} />
               <span className="agent-main">
                 <span className="agent-name">{a.name}</span>
-                <span className="faint small clip">{a.role}</span>
+                <span className="faint small clip">{depth ? `Fork of ${agents.find((p) => p.id === a.forkedFrom)?.name}` : a.role}</span>
               </span>
               <span className="agent-meta mono small dim clip">{a.runtime ? a.runtime : a.model}</span>
               <span className="agent-meta small faint clip">{sb ? sb.name : "No sandbox"}</span>
@@ -69,6 +72,17 @@ export function Agents() {
       {form}
     </>
   );
+}
+
+/** Agents in list order, each fork right under its parent, with how deep it sits. */
+export function lineage(agents: Agent[]): [Agent, number][] {
+  const parentOf = (a: Agent) => (a.forkedFrom && agents.some((p) => p.id === a.forkedFrom) ? a.forkedFrom : null);
+  const under = (parent: string | null, depth: number, seen: Set<string>): [Agent, number][] =>
+    agents.filter((a) => parentOf(a) === parent && !seen.has(a.id)).flatMap((a) => {
+      seen.add(a.id);
+      return [[a, depth] as [Agent, number], ...under(a.id, depth + 1, seen)];
+    });
+  return under(null, 0, new Set());
 }
 
 function AgentDetail({ agent: a, onBack }: { agent: Agent; onBack: () => void }) {
@@ -279,13 +293,16 @@ function NewAgent({ onClose }: { onClose: () => void }) {
 }
 
 /** An agent run by the core's supervisor: real controls, run history and a live transcript. */
-function LiveAgentDetail({ agent: a, onBack }: { agent: Agent; onBack: () => void }) {
+function LiveAgentDetail({ agent: a, onBack, onOpen }: { agent: Agent; onBack: () => void; onOpen: (id: string) => void }) {
   const { state, dispatch } = useStore();
   const toast = useToast();
   const { sandboxes, agents } = useNamespaced();
   const sb = sandboxes.find((s) => s.id === a.sandboxId);
   const [busy, setBusy] = useState(false);
   const [handOff, setHandOff] = useState(false);
+  const [forking, setForking] = useState(false);
+  const [reviewing, setReviewing] = useState(false);
+  const parent = agents.find((x) => x.id === a.forkedFrom);
   // The conversation KALYPSO keeps for it (#128): how long, and how full the model's context was.
   const [session, setSession] = useState<Awaited<ReturnType<typeof api.agentSession>>>(null);
   useEffect(() => { api.agentSession(state.ns, a.id).then(setSession).catch(() => setSession(null)); }, [state.ns, a.id, a.status]);
@@ -335,6 +352,8 @@ function LiveAgentDetail({ agent: a, onBack }: { agent: Agent; onBack: () => voi
             <ContinueFrom agent={a} others={agents.filter((x) => x.id !== a.id && !x.master)} onClose={() => setHandOff(false)}
               onPick={(from) => { setHandOff(false); act(`${a.name} carries on from ${from.name}'s conversation with your next message.`, () => api.agentContinueFrom(state.ns, a.id, from.id)); }} />
           )}
+          {!a.master && <button className="btn" disabled={busy || !sb} title={sb ? "A copy of this agent and its conversation, in a sandbox of its own" : "Assign a sandbox first"} onClick={() => setForking(true)}><GitFork size={13} /> Fork</button>}
+          {forking && <ForkAgent agent={a} onClose={() => setForking(false)} onForked={(id) => { setForking(false); onOpen(id); }} />}
           {a.status === "running" && <button className="btn" disabled={busy} onClick={() => act(`${a.name} paused`, () => api.agentPause(state.ns, a.id))}><Pause size={13} /> Pause</button>}
           {a.status === "paused" && <button className="btn" disabled={busy} onClick={() => act(`${a.name} resumed`, () => api.agentResume(state.ns, a.id))}><Play size={13} /> Resume</button>}
           {active ? (
@@ -375,6 +394,12 @@ function LiveAgentDetail({ agent: a, onBack }: { agent: Agent; onBack: () => voi
             onShowEarlier={convo.hasEarlier ? convo.showEarlier : undefined}
             empty={<div className="chat-crew-empty">{!a.master && <Pecten size={88} active={gate.working} pulse={received} />}<span>No runs yet. Start {a.name}, or send it a message, and what it does shows up here.</span></div>}
           />
+          {sb && <ChatApprovals ns={state.ns} source={sb.name} />}
+          {gate.working && a.runtime === "claude-sdk" && a.status === "running" && (
+            <div className="row" style={{ justifyContent: "center" }}>
+              <button className="btn sm" onClick={() => api.agentInterrupt(state.ns, a.id).catch((e) => toast(errorMessage(e), "err"))} title={`Ends this turn. ${a.name} keeps running for your next message.`}><Square size={12} /> Stop turn</button>
+            </div>
+          )}
           <Composer onSend={convo.send} placeholder={`Message ${a.name}`} blocked={gate.blocked}
             attach={a.sandboxId ? async (f) => api.agentAttach(state.ns, a.id, f.name, await fileToBase64(f)) : undefined} />
         </>
@@ -392,6 +417,13 @@ function LiveAgentDetail({ agent: a, onBack }: { agent: Agent; onBack: () => voi
             ]}
           />
           <button className="btn sm" style={{ alignSelf: "flex-start" }} onClick={() => setEditing(true)}><Pencil size={12} /> Edit settings</button>
+          {parent && (
+            <Section title="Fork">
+              <p className="small" style={{ margin: "0 0 8px" }}>Forked from <button className="link" onClick={() => onOpen(parent.id)}>{parent.name}</button>.</p>
+              <button className="btn sm" onClick={() => setReviewing(true)}>Review changes</button>
+              {reviewing && <ForkChanges agent={a} parent={parent} onClose={() => setReviewing(false)} />}
+            </Section>
+          )}
           <AgentGear agent={a} />
           <RepoSection agent={a} />
           <Section title={runner ? "First task" : "Command"}>
@@ -796,6 +828,169 @@ function ContinueFrom({ agent, others, onClose, onPick }: { agent: Agent; others
         </select>
       </Field>
       <ModalActions onCancel={onClose} onConfirm={() => pick && onPick(pick)} confirm="Continue from it" />
+    </Modal>
+  );
+}
+
+/** Fork (#102): a copy of the agent, from a point in its conversation, in a sandbox of its own. */
+function ForkAgent({ agent: a, onClose, onForked }: { agent: Agent; onClose: () => void; onForked: (id: string) => void }) {
+  const { state, dispatch } = useStore();
+  const toast = useToast();
+  const { agents } = useNamespaced();
+  const { errors, check, clear } = useErrors();
+  const runner = a.runtime !== "command";
+  const [name, setName] = useState(`${a.name}-fork`);
+  const [turns, setTurns] = useState<ForkPoint[]>([]);
+  const [at, setAt] = useState("");
+  const [workspace, setWorkspace] = useState("copy");
+  const [role, setRole] = useState(a.role ?? "");
+  const [model, setModel] = useState(a.model ?? "");
+  const [restart, setRestart] = useState(a.restart ?? "on-failure");
+  const [maxRestarts, setMaxRestarts] = useState(String(a.maxRestarts ?? 3));
+  const [maxTurns, setMaxTurns] = useState(String(a.maxTurns ?? 0));
+  const [saving, setSaving] = useState(false);
+  const { connected } = useProviders();
+  const choices = useModelChoices(connected);
+  const known = choices.some((c) => c.models.some((m) => m.id === model));
+  useEffect(() => { if (runner) api.agentSessionTurns(state.ns, a.id).then(setTurns).catch(() => setTurns([])); }, [state.ns, a.id]);
+
+  const fork = async () => {
+    const n = name.trim();
+    const ok = check({
+      name: !n ? "Give the fork a name."
+        : !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(n) ? "Use letters, digits, - and _, starting with a letter or digit."
+        : agents.some((x) => x.name.toLowerCase() === n.toLowerCase()) ? `An agent called ${n} already exists here.`
+        : undefined,
+    });
+    if (!ok) return;
+    const settings: AgentPatch = {};
+    if (role.trim() !== (a.role ?? "")) settings.role = role.trim();
+    if (runner && model && model !== a.model) settings.model = model;
+    if (restart !== a.restart) settings.restart = restart;
+    if ((+maxRestarts || 0) !== a.maxRestarts) settings.max_restarts = Math.max(0, +maxRestarts || 0);
+    if ((+maxTurns || 0) !== a.maxTurns) settings.max_turns = Math.max(0, +maxTurns || 0);
+    setSaving(true);
+    try {
+      const rec = await api.agentFork(state.ns, a.id, { name: n, at: at ? +at : undefined, workspace, settings: Object.keys(settings).length ? settings : undefined });
+      await syncNamespace(state.ns, dispatch);
+      toast(`${n} forked from ${a.name}`);
+      onForked(rec.id);
+    } catch (e) {
+      toast(errorMessage(e), "err");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Modal title={`Fork ${a.name}`} subtitle={`${a.name} keeps working undisturbed. The fork gets its own sandbox and gateway key, and none of its secret grants.`} onClose={onClose}>
+      <div className="field-row">
+        <Field label="Name" error={errors.name}>
+          <input className="input" autoFocus value={name} onChange={(e) => { setName(e.target.value); clear("name"); }} />
+        </Field>
+        <label className="field">Workspace
+          <select className="select" value={workspace} onChange={(e) => setWorkspace(e.target.value)}>
+            <option value="copy">Copy of /work</option>
+            <option value="fresh">Fresh sandbox</option>
+          </select>
+        </label>
+      </div>
+      {runner && (
+        <Field label="Conversation" hint={turns.length ? "The fork's conversation ends with the reply to this message." : "No messages yet: the fork starts with an empty conversation."}>
+          <select className="select" value={at} onChange={(e) => setAt(e.target.value)} disabled={!turns.length}>
+            <option value="">All of it</option>
+            {[...turns].reverse().map((t) => <option key={t.seq} value={t.seq}>Up to: {t.text.split("\n")[0].slice(0, 80)}</option>)}
+          </select>
+        </Field>
+      )}
+      <label className="field">Role<input className="input" value={role} onChange={(e) => setRole(e.target.value)} /></label>
+      {runner && (
+        <label className="field">Model
+          <select className="select" value={model} onChange={(e) => setModel(e.target.value)}>
+            {!known && model && <option value={model}>{model}</option>}
+            {choices.map((c) => (
+              <optgroup key={c.provider.id} label={c.provider.name}>
+                {c.models.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+              </optgroup>
+            ))}
+          </select>
+        </label>
+      )}
+      <div className="field-row">
+        <label className="field">If it stops
+          <select className="select" value={restart} onChange={(e) => setRestart(e.target.value)}>
+            <option value="on-failure">Restart after a crash</option>
+            <option value="always">Always restart</option>
+            <option value="never">Leave it stopped</option>
+          </select>
+        </label>
+        <label className="field">Restarts, at most
+          <input className="input mono" type="number" min={0} max={100} value={maxRestarts} disabled={restart === "never"} onChange={(e) => setMaxRestarts(e.target.value)} />
+        </label>
+        <label className="field">{runner ? "Turns per task" : "Turns per run"}
+          <input className="input mono" type="number" min={0} value={maxTurns} onChange={(e) => setMaxTurns(e.target.value)} />
+        </label>
+      </div>
+      <ModalActions onCancel={onClose} onConfirm={fork} confirm={saving ? "Forking…" : "Fork"} />
+    </Modal>
+  );
+}
+
+const CHANGE_LABEL: Record<string, string> = { added: "new", modified: "changed", deleted: "deleted" };
+
+/** What a fork changed in its /work, each file's diff, and bringing the chosen ones back to its parent. */
+function ForkChanges({ agent: a, parent, onClose }: { agent: Agent; parent: Agent; onClose: () => void }) {
+  const { state } = useStore();
+  const toast = useToast();
+  const [changes, setChanges] = useState<ForkChange[] | null>(null);
+  const [error, setError] = useState("");
+  const [picked, setPicked] = useState<string[]>([]);
+  const [open, setOpen] = useState<string | null>(null);
+  const [diff, setDiff] = useState("");
+  const [applying, setApplying] = useState(false);
+  const load = () => api.agentForkChanges(state.ns, a.id).then((c) => { setChanges(c); setPicked([]); }).catch((e) => setError(errorMessage(e)));
+  useEffect(() => { void load(); }, [state.ns, a.id]);
+  const show = (path: string) => {
+    if (open === path) return setOpen(null);
+    setOpen(path);
+    setDiff("Loading the diff…");
+    api.agentForkDiff(state.ns, a.id, path).then(setDiff).catch((e) => setDiff(errorMessage(e)));
+  };
+  const apply = async () => {
+    if (!confirm(`Copy ${picked.length} file${picked.length === 1 ? "" : "s"} from ${a.name} into ${parent.name}'s /work?`)) return;
+    setApplying(true);
+    try {
+      const n = await api.agentForkApply(state.ns, a.id, picked);
+      toast(`${n} file${n === 1 ? "" : "s"} applied to ${parent.name}`);
+      await load();
+    } catch (e) {
+      toast(errorMessage(e), "err");
+    } finally {
+      setApplying(false);
+    }
+  };
+
+  return (
+    <Modal title={`Changes in ${a.name}`} subtitle={`Files ${a.name} changed in its /work since it was forked. Pick the ones to copy into ${parent.name}'s.`} onClose={onClose}>
+      {error && <p className="agent-reason bad" role="status" style={{ margin: 0 }}>{error}</p>}
+      {!error && !changes && <Skeleton rows={3} />}
+      {changes && changes.length === 0 && <p className="faint" style={{ margin: 0 }}>No changes yet.</p>}
+      {changes && changes.length > 0 && (
+        <ul className="fork-changes">
+          {changes.map((c) => (
+            <li key={c.path}>
+              <div className="row" style={{ gap: 8 }}>
+                <input type="checkbox" aria-label={`Apply ${c.path}`} checked={picked.includes(c.path)} onChange={(e) => setPicked(e.target.checked ? [...picked, c.path] : picked.filter((p) => p !== c.path))} />
+                <button className="link mono small clip" onClick={() => show(c.path)} aria-expanded={open === c.path}>{c.path}</button>
+                <span className="badge">{CHANGE_LABEL[c.status] ?? c.status}</span>
+                {c.conflict && <span className="small" style={{ color: "var(--err)" }} title={`${parent.name} changed this file too since the fork. Applying replaces its version.`}>{parent.name} changed it too</span>}
+              </div>
+              {open === c.path && <pre className="fork-diff mono small">{diff}</pre>}
+            </li>
+          ))}
+        </ul>
+      )}
+      <ModalActions onCancel={onClose} onConfirm={() => picked.length && !applying && void apply()} confirm={applying ? "Applying…" : `Apply ${picked.length || ""} to ${parent.name}`.replace("  ", " ")} />
     </Modal>
   );
 }
