@@ -539,7 +539,7 @@ function TokenCells({ t, parts }: { t: UsageTotals; parts: InputParts }) {
   const split = ([["system", parts.system], ["tools", parts.tools], ["history", parts.history], ["tool results", parts.tool_results]] as const)
     .filter(([, n]) => n > 0).map(([k, n]) => `${k} ${tokens(n)}`).join(" · ");
   // Writing nearly the whole input on every request means something early in it keeps changing.
-  const rewritten = t.requests >= 3 && t.cache_write >= input * 0.8;
+  const rewritten = t.requests >= 3 && t.cache_write > 0 && t.cache_write >= input * 0.8;
   return (
     <>
       <td className="mono">{tokens(input)}<div className="faint small">{share(t.cache_read, input)}% cached{t.cache_write ? ` · ${tokens(t.cache_write)} written` : ""}</div>
