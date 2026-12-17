@@ -156,3 +156,7 @@
 .kx-change-list li:first-child { border-top: 0; }
 .kx-change-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
 .kx-change-list li.undone .kx-change-text { color: var(--text-3); text-decoration: line-through; }
+
+/* Fork review (#102): changed files, each with its diff under it. */
+.fork-changes { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; max-height: 50vh; overflow: auto; }
+.fork-diff { margin: 6px 0 0; padding: 10px 12px; border-radius: 8px; background: var(--card-2); max-height: 320px; overflow: auto; white-space: pre; }

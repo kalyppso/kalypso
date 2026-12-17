@@ -114,6 +114,12 @@ pub trait SandboxProvider: Send + Sync + 'static {
         Err(KalypsoError::Invalid("this sandbox provider can't run commands as another user".into()))
     }
 
+    /// Copy files from one sandbox's `/work` into another's, streamed, as each one's own user (#102).
+    /// `paths` are relative to `/work`; none copies all of it but the agents' private state.
+    async fn copy_work(&self, _ns: &str, _from: &str, _to: &str, _paths: &[String]) -> Result<()> {
+        Err(KalypsoError::Invalid(format!("{} sandboxes can't copy files between them yet", self.info().label)))
+    }
+
     /// The exit code of a process from [`Self::open_process`] or [`Self::open_tty`],
     /// or `None` while it is still running.
     async fn exit_code(&self, _handle: &str) -> Result<Option<i64>> {

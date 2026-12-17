@@ -6,6 +6,7 @@
 //! pauses them when the gateway refuses their sandbox for budget. Every start is a
 //! run with its own transcript.
 
+pub mod fork;
 pub mod master;
 pub mod runtime;
 pub mod session;
@@ -61,6 +62,8 @@ pub struct AgentRecord {
     pub secrets: Vec<String>,
     /// "user" (made in the app) or "kalypso" (made by the master agent), like `Task::created_by`.
     pub created_by: String,
+    /// The agent it was forked from (#102), while that one exists.
+    pub forked_from: Option<String>,
     /// Its first task (`command`, on the model runtimes) has been delivered in this conversation.
     #[serde(skip)]
     #[ts(skip)]
@@ -172,7 +175,7 @@ pub struct AgentEvent {
 const RUNTIMES: &[&str] = &["command", "claude-sdk", "claude-code", "openai-compat"];
 const RESTARTS: &[&str] = &["never", "on-failure", "always"];
 const COLS: &str =
-    "id, ns, name, role, runtime, model, sandbox_id, command, max_turns, restart, max_restarts, status, status_reason, created_at, repo, repo_account, branch, master, effort,\n     (SELECT group_concat(secret_id) FROM agent_secrets WHERE agent_id = agents.id), created_by, task_sent, effort_now";
+    "id, ns, name, role, runtime, model, sandbox_id, command, max_turns, restart, max_restarts, status, status_reason, created_at, repo, repo_account, branch, master, effort,\n     (SELECT group_concat(secret_id) FROM agent_secrets WHERE agent_id = agents.id), created_by, task_sent, effort_now,\n     (SELECT parent_id FROM agent_forks WHERE agent_id = agents.id)";
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<AgentRecord> {
     Ok(AgentRecord {
@@ -199,6 +202,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<AgentRecord> {
         created_by: r.get(20)?,
         task_sent: r.get(21)?,
         effort_now: r.get(22)?,
+        forked_from: r.get(23)?,
     })
 }
 

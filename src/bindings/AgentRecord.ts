@@ -60,4 +60,8 @@ secrets: Array<string>,
 /**
  * "user" (made in the app) or "kalypso" (made by the master agent), like `Task::created_by`.
  */
-created_by: string, };
+created_by: string, 
+/**
+ * The agent it was forked from (#102), while that one exists.
+ */
+forked_from: string | null, };

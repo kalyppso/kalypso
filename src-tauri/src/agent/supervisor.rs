@@ -454,6 +454,21 @@ impl Supervisor {
         super::get(&self.db, ns, id)
     }
 
+    /// Stop the turn the agent is working on, keeping it running for the next message (#102).
+    /// Only the Claude Agent SDK runner can end a turn on its own.
+    pub async fn interrupt(&self, ns: &str, id: &str) -> Result<()> {
+        let agent = super::get(&self.db, ns, id)?;
+        if agent.runtime != "claude-sdk" {
+            return Err(KalypsoError::Invalid(format!("{} can't stop a turn on its own; stop the agent instead", agent.name)));
+        }
+        let live = self.get_live(id).ok_or_else(|| KalypsoError::Invalid(format!("{} isn't running", agent.name)))?;
+        let mut input = live.input.lock().await;
+        let w = input.as_mut().ok_or_else(|| KalypsoError::Invalid(format!("{} is between runs", agent.name)))?;
+        w.write_all(b"{\"type\":\"interrupt\"}\n").await?;
+        w.flush().await?;
+        Ok(())
+    }
+
     /// Give the agent a message. Past `max_turns` the run ends instead.
     pub async fn send(&self, ns: &str, id: &str, message: &str) -> Result<()> {
         self.send_tracked(ns, id, message).await.map(|_| ())

@@ -161,6 +161,8 @@ const preToolUse = async (input) => {
   return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } };
 };
 
+/** The running query, once started: what an interrupt stops. */
+let current = null;
 // Messages: the agent's task first, then whatever arrives on stdin, until stdin closes.
 const queue = [];
 let wake = null;
@@ -176,6 +178,8 @@ const push = (text) => {
     try {
       const m = JSON.parse(line);
       if (m.type === "message" && typeof m.text === "string" && m.text.trim()) push(m.text);
+      // Stop (#102): end the turn in progress; the conversation stays open for the next message.
+      else if (m.type === "interrupt") void current?.interrupt().catch(() => {});
     } catch {
       push(line); // a plain line is a message too
     }
@@ -322,6 +326,7 @@ const options = {
 let watching = false;
 try {
   const run = query({ prompt: messages(), options });
+  current = run;
   for await (const m of run) {
     if (m.type === "system" && m.subtype === "api_retry") {
       // Say so at once instead of retrying in silence for minutes. A refused key won't fix itself.

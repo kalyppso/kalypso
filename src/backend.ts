@@ -77,6 +77,9 @@ import type { SecretMeta } from "./bindings/SecretMeta";
 import type { Action } from "./store";
 import type { Agent, Namespace, Policy, Sandbox, Secret } from "./types";
 import type { AgentSession } from "./bindings/AgentSession";
+import type { ForkPoint } from "./bindings/ForkPoint";
+import type { NewFork } from "./bindings/NewFork";
+import type { ForkChange } from "./bindings/ForkChange";
 import type { MetricsRange } from "./bindings/MetricsRange";
 import type { MetricsTick } from "./bindings/MetricsTick";
 import type { CleanupReport } from "./bindings/CleanupReport";
@@ -239,6 +242,14 @@ export const api = {
   agentNewConversation: (ns: string, id: string) => invoke<AgentRecord>("agent_new_conversation", { ns, id }),
   agentSession: (ns: string, id: string) => invoke<AgentSession | null>("agent_session", { ns, id }),
   agentContinueFrom: (ns: string, id: string, from: string) => invoke<AgentRecord>("agent_continue_from", { ns, id, from }),
+  /** Stop the turn the agent is working on; it keeps running for the next message. */
+  agentInterrupt: (ns: string, id: string) => invoke<void>("agent_interrupt", { ns, id }),
+  /** Your messages in the agent's conversation: the points it can be forked at (#102). */
+  agentSessionTurns: (ns: string, id: string) => invoke<ForkPoint[]>("agent_session_turns", { ns, id }),
+  agentFork: (ns: string, id: string, fork: NewFork) => invoke<AgentRecord>("agent_fork", { ns, id, fork }),
+  agentForkChanges: (ns: string, id: string) => invoke<ForkChange[]>("agent_fork_changes", { ns, id }),
+  agentForkDiff: (ns: string, id: string, path: string) => invoke<string>("agent_fork_diff", { ns, id, path }),
+  agentForkApply: (ns: string, id: string, paths: string[]) => invoke<number>("agent_fork_apply", { ns, id, paths }),
   agentRuns: (ns: string, id: string, limit = 50) => invoke<AgentRun[]>("agent_runs", { ns, id, limit }),
   agentEvents: (ns: string, runId: string, after = 0) => invoke<AgentEvent[]>("agent_events", { ns, runId, after }),
   usageSummary: (ns: string | null, days: number) => invoke<UsageSummary>("usage_summary", { ns, days }),
@@ -305,7 +316,7 @@ export const toAgent = (a: AgentRecord): Agent => ({
   id: a.id, ns: a.ns, name: a.name, role: a.role, model: a.model, status: a.status as Agent["status"], sandboxId: a.sandbox_id,
   skills: [], mcps: [], secrets: a.secrets, statusReason: a.status_reason, runtime: a.runtime, command: a.command,
   restart: a.restart, maxRestarts: a.max_restarts, maxTurns: a.max_turns, effort: a.effort, effortNow: a.effort_now,
-  repo: a.repo, repoAccount: a.repo_account, branch: a.branch, master: a.master,
+  repo: a.repo, repoAccount: a.repo_account, branch: a.branch, master: a.master, forkedFrom: a.forked_from,
   config: [`# ${a.name} (${a.runtime})`, `command: ${a.command}`, `restart: ${a.restart}`, `max_restarts: ${a.max_restarts}`, `max_turns: ${a.max_turns || "no limit"}`].join("\n"),
 });
 

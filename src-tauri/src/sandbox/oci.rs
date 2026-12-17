@@ -839,6 +839,86 @@ impl SandboxProvider for OciProvider {
         self.attach(ns, id, cmd, cwd, env, user, false).await
     }
 
+    async fn copy_work(&self, ns: &str, from: &str, to: &str, paths: &[String]) -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let (src, dst) = (container_name(ns, from), container_name(ns, to));
+        let mut pack = vec!["tar", "-C", "/work", "-cf", "-"];
+        if paths.is_empty() {
+            pack.extend(["--exclude=./.kalypso/agents", "."]);
+        } else {
+            pack.push("--");
+            pack.extend(paths.iter().map(String::as_str));
+        }
+        let pack: Vec<String> = pack.into_iter().map(String::from).collect();
+        let unpack: Vec<String> = ["tar", "-C", "/work", "-xf", "-"].into_iter().map(String::from).collect();
+        let (src_user, dst_user) = (self.user_of(&src).await, self.user_of(&dst).await);
+        let create = |container: &str, cmd: &[String], user: &str, stdin: bool| {
+            let options = CreateExecOptions {
+                cmd: Some(cmd.to_vec()),
+                user: Some(user.to_string()),
+                attach_stdin: Some(stdin),
+                attach_stdout: Some(true),
+                attach_stderr: Some(true),
+                ..Default::default()
+            };
+            let (docker, container) = (self.docker.clone(), container.to_string());
+            async move { docker.create_exec(&container, options).await.map_err(rt_err) }
+        };
+        let reader = create(&src, &pack, src_user, false).await?;
+        let writer = create(&dst, &unpack, dst_user, true).await?;
+        let StartExecResults::Attached { output: mut w_out, input: mut w_in } =
+            self.docker.start_exec(&writer.id, None).await.map_err(rt_err)?
+        else {
+            return Err(KalypsoError::Runtime("exec unexpectedly detached".into()));
+        };
+        let StartExecResults::Attached { output: mut r_out, .. } = self.docker.start_exec(&reader.id, None).await.map_err(rt_err)? else {
+            return Err(KalypsoError::Runtime("exec unexpectedly detached".into()));
+        };
+        // Bytes go straight from one tar to the other; the writer's messages are drained alongside.
+        // Picked files come from a sandbox whose agent controls its tar: they are held and
+        // checked before the other side unpacks them (see `super::archive`).
+        let checked = !paths.is_empty();
+        let forward = async {
+            let mut err = String::new();
+            let mut held = Vec::new();
+            while let Some(chunk) = r_out.next().await {
+                match chunk.map_err(rt_err)? {
+                    LogOutput::StdOut { message } if checked => {
+                        if held.len() + message.len() > super::archive::MAX_BYTES {
+                            return Err(KalypsoError::Invalid("the picked files are over 512 MB; copy them another way".into()));
+                        }
+                        held.extend_from_slice(&message);
+                    }
+                    LogOutput::StdOut { message } => w_in.write_all(&message).await?,
+                    other => err.push_str(&other.to_string()),
+                }
+            }
+            if checked {
+                super::archive::check(&held, paths)?;
+                w_in.write_all(&held).await?;
+            }
+            w_in.shutdown().await?;
+            Ok::<_, KalypsoError>(err)
+        };
+        let drain = async {
+            let mut out = String::new();
+            while let Some(chunk) = w_out.next().await {
+                out.push_str(&chunk.map_err(rt_err)?.to_string());
+            }
+            Ok::<_, KalypsoError>(out)
+        };
+        let (read_err, write_out) = tokio::try_join!(forward, drain)?;
+        let code = |id: String| async move { self.docker.inspect_exec(&id).await.map_err(rt_err).map(|e| e.exit_code.unwrap_or(-1)) };
+        // tar exits 1 when a file changed while it was read: still a copy.
+        if !matches!(code(reader.id).await?, 0 | 1) {
+            return Err(KalypsoError::Runtime(format!("could not read /work: {}", read_err.trim())));
+        }
+        if code(writer.id).await? != 0 {
+            return Err(KalypsoError::Runtime(format!("could not write /work: {}", write_out.trim())));
+        }
+        Ok(())
+    }
+
     async fn exit_code(&self, handle: &str) -> Result<Option<i64>> {
         let info = self.docker.inspect_exec(handle).await.map_err(rt_err)?;
         Ok(if info.running == Some(true) { None } else { info.exit_code })

@@ -61,6 +61,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0039_task_tiering.sql"),
     include_str!("migrations/0046_input_parts.sql"),
     include_str!("migrations/0040_memory_vectors.sql"),
+    include_str!("migrations/0041_agent_forks.sql"),
 ];
 
 #[derive(Debug, Clone, Serialize, TS)]
