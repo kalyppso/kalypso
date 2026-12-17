@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Check, ChevronLeft, ChevronRight, Loader2, X } from "lucide-react";
 import { api, errorMessage, isLive, syncNamespace } from "../backend";
 import { useNamespaced, useStore } from "../store";
@@ -69,8 +69,11 @@ function Interview({ start, onClose }: { start: Profile; onClose: (mark: "done" 
   const [step, setStep] = useState<StepId>("you");
   const { providers, connected, reload } = useProviders();
   const at = STEPS.findIndex((s) => s.id === step);
+  // Suggest caps once, and only for a fresh profile: 0 is an answer ("leave the cap off") and must stick.
+  const suggested = useRef(JSON.stringify(start) !== JSON.stringify(emptyProfile()));
   const go = (id: StepId) => {
-    if (id === "budget" && !p.daily && !p.monthly) set(suggestCaps(connected.map((c) => c.id), p.localOnly));
+    if (id === "budget" && !suggested.current && !p.daily && !p.monthly) set(suggestCaps(connected.map((c) => c.id), p.localOnly));
+    if (id === "budget") suggested.current = true;
     setStep(id);
   };
   const next = () => go(STEPS[at + 1]?.id ?? "done");
@@ -220,7 +223,8 @@ function Review({ profile, onApplied, onEmpty }: { profile: Profile; onApplied: 
   const [results, setResults] = useState<Outcome[] | null>(null);
   const [engineOk, setEngineOk] = useState(true);
   useEffect(() => { api.setupEngine().then((e) => setEngineOk(e.connected !== "none")).catch(() => setEngineOk(false)); }, []);
-  const on = (id: string) => !off.has(id);
+  // Only parts the review shows can apply: no caps or memory note when the profile has none.
+  const on = (id: string) => items.some((i) => i.id === id) && !off.has(id);
   const wantsCrew = items.some((i) => i.id.startsWith("agent:") && on(i.id));
 
   const apply = async () => {
