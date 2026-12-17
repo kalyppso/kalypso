@@ -389,7 +389,8 @@ pub fn approve(db: &Db, ns: &str, source: &str, content: &str) -> Result<Playboo
 }
 
 fn valid_repo(repo: &str) -> bool {
-    let ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    let ok =
+        |s: &str| !s.is_empty() && s != "." && s != ".." && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
     matches!(repo.split_once('/'), Some((o, n)) if ok(o) && ok(n))
 }
 
@@ -915,13 +916,20 @@ fn step(db: &Db, run: &PlaybookRun) -> Result<bool> {
     };
     if !answer.iter().all(|a| says_yes(a)) {
         let notes = answer.iter().filter(|a| !says_yes(a)).map(|a| clip(a, MAX_CARRIED)).collect::<Vec<_>>().join("\n\n");
+        // Passes through this phase so far, counted from its rounds: moving on to the next phase
+        // resets `loops`, so it can't bound a gate that sends the work back to an earlier phase.
+        let passes = all
+            .iter()
+            .filter(|(k, _)| !k.contains('/') && phase_of(k) == ph.id)
+            .map(|(k, _)| round_of(k))
+            .collect::<std::collections::BTreeSet<_>>()
+            .len() as u32;
         if let Some(back) = &ph.on_fail {
-            if run.loops + 1 < ph.attempts() {
-                go_to(db, run, back, run.loops + 1, &notes)?;
+            if passes < ph.attempts() {
+                go_to(db, run, back, passes, &notes)?;
                 return Ok(true);
             }
         }
-        let passes = run.loops + 1;
         return set(
             db,
             run,
@@ -1643,6 +1651,34 @@ mod tests {
         finish(&db, t.last().unwrap(), "done", "NO\nstill no test");
         let (r, _) = current(&db, &r);
         assert_eq!(r.status, "waiting");
+    }
+
+    #[test]
+    fn a_gate_that_sends_work_to_an_earlier_phase_stops_after_max_attempts() {
+        let db = db();
+        crew(&db);
+        let pb = "---\nname: t\nroles:\n  coder: {}\n  reviewer: {}\nphases:\n  - id: build\n    role: coder\n  - id: check\n    role: reviewer\n    gate: { decide: ready? }\n    on_fail: build\n    max_attempts: 2\n---\n";
+        let r = run(&db, pb, SOURCE_NAMESPACE);
+        for pass in 1..=2 {
+            let (_, t) = current(&db, &r);
+            finish(&db, &t[0], "done", "built");
+            let (r2, t) = current(&db, &r);
+            assert_eq!(r2.phase, "check");
+            finish(&db, &t[0], "done", "NO\nnot yet");
+            let (r2, _) = current(&db, &r);
+            if pass == 1 {
+                assert_eq!((r2.phase.as_str(), r2.status.as_str()), ("build", "running"));
+            } else {
+                assert_eq!((r2.phase.as_str(), r2.status.as_str()), ("check", "waiting"), "{}", r2.note);
+                assert!(r2.note.contains("after 2 passes"), "{}", r2.note);
+            }
+        }
+    }
+
+    #[test]
+    fn repository_names_cannot_climb_out_of_the_api_path() {
+        assert!(valid_repo("acme/api"));
+        assert!(!valid_repo("../api") && !valid_repo("acme/..") && !valid_repo("acme/."));
     }
 
     #[test]
