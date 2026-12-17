@@ -946,15 +946,17 @@ function ForkChanges({ agent: a, parent, onClose }: { agent: Agent; parent: Agen
   const [error, setError] = useState("");
   const [picked, setPicked] = useState<string[]>([]);
   const [open, setOpen] = useState<string | null>(null);
-  const [diff, setDiff] = useState("");
+  const [diff, setDiff] = useState({ path: "", text: "" });
   const [applying, setApplying] = useState(false);
   const load = () => api.agentForkChanges(state.ns, a.id).then((c) => { setChanges(c); setPicked([]); }).catch((e) => setError(errorMessage(e)));
   useEffect(() => { void load(); }, [state.ns, a.id]);
   const show = (path: string) => {
     if (open === path) return setOpen(null);
     setOpen(path);
-    setDiff("Loading the diff…");
-    api.agentForkDiff(state.ns, a.id, path).then(setDiff).catch((e) => setDiff(errorMessage(e)));
+    setDiff({ path, text: "Loading the diff…" });
+    // Keyed by path: a slow answer for a file closed since doesn't land under another one.
+    const set = (text: string) => setDiff((d) => (d.path === path ? { path, text } : d));
+    api.agentForkDiff(state.ns, a.id, path).then(set).catch((e) => set(errorMessage(e)));
   };
   const apply = async () => {
     if (!confirm(`Copy ${picked.length} file${picked.length === 1 ? "" : "s"} from ${a.name} into ${parent.name}'s /work?`)) return;
@@ -985,7 +987,7 @@ function ForkChanges({ agent: a, parent, onClose }: { agent: Agent; parent: Agen
                 <span className="badge">{CHANGE_LABEL[c.status] ?? c.status}</span>
                 {c.conflict && <span className="small" style={{ color: "var(--err)" }} title={`${parent.name} changed this file too since the fork. Applying replaces its version.`}>{parent.name} changed it too</span>}
               </div>
-              {open === c.path && <pre className="fork-diff mono small">{diff}</pre>}
+              {open === c.path && <pre className="fork-diff mono small">{diff.text}</pre>}
             </li>
           ))}
         </ul>
