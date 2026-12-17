@@ -6,6 +6,7 @@ pub mod budget;
 pub mod changes;
 pub mod chats;
 pub mod egress;
+pub mod embed;
 pub mod error;
 pub mod events;
 pub mod forward;
