@@ -59,14 +59,14 @@ jobs:
         run: cargo fmt --check
       - name: Lint
         working-directory: src-tauri
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --features server -- -D warnings
       - name: Agent runner image, for the Claude Agent SDK end-to-end test
         run: docker build -t ghcr.io/kalyppso/agent-runner:dev -f runner/agent-sdk/Containerfile runner/agent-sdk
       - name: Test (including a real container lifecycle on the runner's Docker)
         working-directory: src-tauri
         env:
           KALYPSO_TEST_RUNTIME: "1"
-        run: cargo test
+        run: cargo test --features server
       - name: Generated TypeScript bindings are committed
         run: git diff --exit-code -- src/bindings
 
@@ -94,10 +94,10 @@ jobs:
           workspaces: src-tauri
       - name: Lint
         working-directory: src-tauri
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --features server -- -D warnings
       - name: Test (no container engine on these runners)
         working-directory: src-tauri
-        run: cargo test
+        run: cargo test --features server
 
   bundle:
     name: Bundle (${{ matrix.os }})

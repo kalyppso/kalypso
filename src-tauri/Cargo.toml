@@ -6,6 +6,17 @@ edition = "2021"
 # `kalypso` is the desktop app (`cargo tauri dev`); `kalypso-server` is the headless one.
 default-run = "kalypso"
 
+# The headless server (Dockerfile). Behind a feature so desktop bundles, which take every
+# binary they're given, don't try to ship it (the universal macOS build has no copy of it).
+[[bin]]
+name = "kalypso-server"
+path = "src/bin/kalypso-server.rs"
+required-features = ["server"]
+
+[[bin]]
+name = "kalypso"
+path = "src/main.rs"
+
 [lib]
 name = "kalypso_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
@@ -58,3 +69,7 @@ libc = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 tauri = { version = "2", features = ["test"] }
 tempfile = "3.27.0"
+
+[features]
+# Builds the headless server binary (kalypso-server).
+server = []
