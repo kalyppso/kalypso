@@ -23,7 +23,7 @@ COPY --from=ui /src/dist ./dist
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/src-tauri/target \
     cd src-tauri \
-    && cargo build --release --locked --bin kalypso-server \
+    && cargo build --release --locked --features server --bin kalypso-server \
     && cp target/release/kalypso-server /usr/local/bin/
 
 FROM docker.io/library/debian:trixie-slim
