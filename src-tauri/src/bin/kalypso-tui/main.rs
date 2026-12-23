@@ -157,6 +157,8 @@ struct App {
     hist: usize,
     plugins: Vec<String>,
     namespaces: Vec<String>,
+    /// The agent the model picker is choosing for.
+    model_for: Option<String>,
     /// `g` pressed once: a second `g` goes to the top.
     pending_g: bool,
     /// The highlighted suggestion under the `:` line.
@@ -198,6 +200,7 @@ impl App {
             history: Vec::new(),
             hist: 0,
             namespaces: Vec::new(),
+            model_for: None,
             pending_g: false,
             csel: 0,
             frame: 0,
@@ -449,6 +452,7 @@ impl App {
                     Ask::RunPlaybook { name, .. } => format!("Run {name}: what should it do?"),
                     Ask::ProviderKey { name, .. } => format!("{name}: paste the API key (kept in the vault)"),
                     Ask::Budget => "Monthly budget in dollars (0 for no limit)".to_string(),
+                    Ask::AgentModel { name, .. } => format!("{name}'s model, as provider/model (groq/llama-3.3-70b-versatile)"),
                 };
                 // A key shows as dots.
                 let text = if matches!(ask, Ask::ProviderKey { .. }) { "•".repeat(text.chars().count()) } else { text.clone() };
@@ -584,7 +588,7 @@ impl App {
         }
         let mut k = match self.page {
             0 => vec![("i", "write"), ("j/k", "scroll"), ("G", "latest")],
-            1 => vec![("j/k", "pick"), ("s", "start/stop"), ("p", "pause"), ("t", "task")],
+            1 => vec![("j/k", "pick"), ("s", "start/stop"), ("p", "pause"), ("t", "task"), ("m", "model")],
             2 => self.board.hints(),
             3 => vec![("j/k", "pick"), ("r", "run"), ("A", "approve"), ("x", "stop")],
             4 => vec![("j/k", "pick"), ("y/n", "approve/deny"), ("m", "read")],
@@ -608,7 +612,7 @@ fn help(f: &mut ratatui::Frame, plugins: &[String]) {
         ("!", "shell command in the terminal box · ctrl-t shows it"),
         ("ctrl-y ctrl-n", "approve / deny the oldest waiting call"),
         ("ctrl-p", "switch namespace"),
-        ("ctrl-c ctrl-d", "stop the running command, or leave (asks first)"),
+        ("ctrl-c ctrl-d", "ctrl-c stops what runs (a command, kalypso); then either leaves, after asking"),
     ];
     for (k, v) in keys_list {
         lines.push(Line::from(vec![Span::from(format!("{k:<16}")).bold(), dim(v.to_string())]));
@@ -789,9 +793,24 @@ async fn run(
 fn key(app: &mut App, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) -> bool {
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
     match k.code {
-        // Leaving takes ctrl-c or ctrl-d, then a yes (or the same key again).
+        // ctrl-c first stops what's running (the terminal box's command, then kalypso's work);
+        // after that, ctrl-c or ctrl-d asks before leaving, and the same key again leaves.
         KeyCode::Char('c' | 'd') if ctrl => {
-            if k.code == KeyCode::Char('c') && app.shell.kill() {
+            let quitting = matches!(app.overlay, Some(Overlay::Quit));
+            if k.code == KeyCode::Char('c') && !quitting && app.shell.kill() {
+                return false;
+            }
+            if k.code == KeyCode::Char('c') && !quitting && app.chat.busy {
+                if let Some(id) = app.chat.master.clone() {
+                    let (st, ns, tx) = (app.state.clone(), app.ns.clone(), tx.clone());
+                    tokio::spawn(async move {
+                        if let Err(e) = ipc::agent_interrupt(Core(&st), ns, id).await {
+                            let _ = tx.send(Msg::Toast(e.to_string(), true));
+                        }
+                    });
+                }
+                (app.chat.busy, app.chat.since) = (false, None);
+                app.toast("Stopped kalypso. ctrl-c again to leave.".into(), false);
                 return false;
             }
             if matches!(app.overlay, Some(Overlay::Quit)) || !settings::on(&settings::ASK_TO_LEAVE) {
@@ -971,6 +990,7 @@ fn overlay_key(app: &mut App, overlay: Overlay, k: KeyEvent, tx: &mpsc::Unbounde
                     Ask::SendBack { id } => Op::TaskReview { id, approve: false, note: text },
                     Ask::RunPlaybook { source, name } => Op::PlaybookStart { source, name, request: text },
                     Ask::ProviderKey { id, .. } => Op::ProviderKey { id, key: text.trim().to_string() },
+                    Ask::AgentModel { id, .. } => Op::UseModel { agent: Some(id), model: text.trim().to_string() },
                     Ask::Budget => {
                         match settings::set_budget(app, &text) {
                             Ok(m) => app.toast(m, false),
@@ -1176,6 +1196,7 @@ fn pick(app: &mut App, cmd: &str) {
         "theme" => ("theme", THEMES.iter().map(|t| t.name.to_string()).collect(), th().name.into()),
         "ns" => ("ns", app.namespaces.clone(), app.ns.clone()),
         "model" => ("model", app.models.names(), app.models.current.clone()),
+        "agent-model" => ("agent-model", app.models.names(), String::new()),
         _ => ("run", app.books.names(), String::new()),
     };
     let sel = items.iter().position(|i| *i == now).unwrap_or(0);
@@ -1256,6 +1277,14 @@ fn act(app: &mut App, out: Out, tx: &mpsc::UnboundedSender<Msg>) {
         Out::Ask(ask) => app.overlay = Some(Overlay::Prompt(ask, String::new())),
         Out::Decide { id, approve, remember } => decide(app, id, approve, remember),
         Out::Toast(t) => app.toast(t, false),
+        // Pick from the listed models, or type one (`groq/llama-3.3-70b-versatile`).
+        Out::AgentModel(id, name) if app.models.names().is_empty() => {
+            app.overlay = Some(Overlay::Prompt(Ask::AgentModel { id, name }, String::new()))
+        }
+        Out::AgentModel(id, _) => {
+            app.model_for = Some(id);
+            pick(app, "agent-model");
+        }
         Out::Models(id) => {
             app.busy_ops += 1;
             let (st, ns, tx) = (app.state.clone(), app.ns.clone(), tx.clone());
@@ -1300,7 +1329,11 @@ fn command(app: &mut App, line: &str, tx: &mpsc::UnboundedSender<Msg>) -> bool {
             app.page = MODELS;
             app.toast("Pick a provider, press enter to list its models, then u to use one.".into(), false);
         }
-        "model" => spawn_op(app, Op::UseModel { model: rest.to_string() }, tx),
+        "model" => spawn_op(app, Op::UseModel { agent: None, model: rest.to_string() }, tx),
+        "agent-model" if !rest.is_empty() => {
+            let agent = app.model_for.take();
+            spawn_op(app, Op::UseModel { agent, model: rest.to_string() }, tx)
+        }
         "export" => {
             let path = app.dir.join("exports").join(format!("chat-{}.md", chrono::Local::now().format("%Y%m%d-%H%M%S")));
             let mut md = String::new();
@@ -1461,11 +1494,14 @@ fn spawn_op(app: &mut App, op: Op, tx: &mpsc::UnboundedSender<Msg>) {
                     ipc::provider_remove(c(), ns, id.clone())?;
                     format!("{id}: removed")
                 }
-                Op::UseModel { model } => {
-                    let m = ipc::master_ensure(c(), ns.clone(), None).await?;
+                Op::UseModel { agent, model } => {
+                    let (id, who) = match agent {
+                        Some(id) => (id, "The agent"),
+                        None => (ipc::master_ensure(c(), ns.clone(), None).await?.id, "kalypso"),
+                    };
                     let patch = kalypso_lib::agent::AgentPatch { model: Some(model.clone()), ..Default::default() };
-                    ipc::agent_update(c(), ns, m.id, patch).await?;
-                    format!("kalypso now uses {model}")
+                    let a = ipc::agent_update(c(), ns, id, patch).await?;
+                    format!("{} now uses {model}", if who == "kalypso" { who } else { a.name.as_str() })
                 }
             })
         }

@@ -34,18 +34,48 @@ pub enum Out {
     Toast(String),
     /// List a provider's models.
     Models(String),
+    /// Pick a model for this agent (id, name).
+    AgentModel(String, String),
 }
 
 pub enum Op {
-    Agent { id: String, action: &'static str },
-    Sandbox { id: String, start: bool },
-    TaskCreate { agent: String, title: String },
-    TaskReview { id: String, approve: bool, note: String },
-    PlaybookStart { source: String, name: String, request: String },
-    PlaybookStop { id: String },
-    ProviderKey { id: String, key: String },
-    ProviderRemove { id: String },
-    UseModel { model: String },
+    Agent {
+        id: String,
+        action: &'static str,
+    },
+    Sandbox {
+        id: String,
+        start: bool,
+    },
+    TaskCreate {
+        agent: String,
+        title: String,
+    },
+    TaskReview {
+        id: String,
+        approve: bool,
+        note: String,
+    },
+    PlaybookStart {
+        source: String,
+        name: String,
+        request: String,
+    },
+    PlaybookStop {
+        id: String,
+    },
+    ProviderKey {
+        id: String,
+        key: String,
+    },
+    ProviderRemove {
+        id: String,
+    },
+    /// Set an agent's model; kalypso's when `agent` is None.
+    UseModel {
+        agent: Option<String>,
+        model: String,
+    },
 }
 
 pub enum Ask {
@@ -54,6 +84,7 @@ pub enum Ask {
     RunPlaybook { source: String, name: String },
     ProviderKey { id: String, name: String },
     Budget,
+    AgentModel { id: String, name: String },
 }
 
 fn up_down(k: &KeyEvent, sel: &mut usize, len: usize) -> bool {
@@ -130,6 +161,7 @@ impl Crew {
             KeyCode::Char('p') if a.status == "paused" => "resume",
             KeyCode::Char('p') if live => "pause",
             KeyCode::Char('t') if !a.master => return Out::Ask(Ask::NewTask { agent: a.id.clone() }),
+            KeyCode::Char('m') => return Out::AgentModel(a.id.clone(), a.name.clone()),
             _ => return Out::None,
         };
         Out::Op(Op::Agent { id: a.id.clone(), action })
@@ -893,7 +925,7 @@ impl Models {
                     Out::None
                 }
                 KeyCode::Char('u') | KeyCode::Enter => match models.get(self.msel) {
-                    Some(m) => Out::Op(Op::UseModel { model: full_name(&p.id, m) }),
+                    Some(m) => Out::Op(Op::UseModel { agent: None, model: full_name(&p.id, m) }),
                     None => Out::None,
                 },
                 _ => Out::None,
