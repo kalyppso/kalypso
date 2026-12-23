@@ -1,17 +1,23 @@
 //! kalypso-tui: KALYPSO in a terminal. It runs the core itself, like kalypso-server, so it
 //! works on a machine with no desktop (over SSH, say): chat with kalypso, the crew, the Board,
-//! the inbox and approvals, sandboxes and spend.
+//! playbooks, the inbox and approvals, sandboxes and spend, and a terminal box for shell
+//! commands and plugins.
+//!
+//! Vim-style: Normal mode moves and acts, `i` writes to kalypso, `:` runs a command
+//! (`:help` lists them), `!cmd` runs a shell command.
 //!
 //! Settings, from the environment:
-//! - `KALYPSO_DATA_DIR`: the store, vault key and logs (default `~/.local/share/kalypso-tui`).
-//!   Not the desktop app's folder while the app runs: both would use one database.
-//! - `KALYPSO_NS`: the namespace to open (default the first one; Ctrl-P switches)
+//! - `KALYPSO_DATA_DIR`: the store, vault key, logs, theme and plugins (default
+//!   `~/.local/share/kalypso-tui`). Not the desktop app's folder while the app runs: both
+//!   would use one database.
+//! - `KALYPSO_NS`: the namespace to open (default the first one)
 //! - `ANTHROPIC_API_KEY`: connects Anthropic if it isn't yet
-//!
-//! Tab and Shift-Tab change page, `?` shows every key.
 
 mod chat;
+mod commands;
 mod pages;
+mod shell;
+mod status;
 mod theme;
 
 use std::path::{Path, PathBuf};
@@ -24,7 +30,7 @@ use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, Ke
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Clear, Paragraph, Wrap};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -32,9 +38,11 @@ use chat::{s, Chat, STARTERS};
 use pages::{Ask, Op, Out};
 use theme::*;
 
-const PAGES: [&str; 6] = ["Chat", "Crew", "Board", "Inbox", "Sandboxes", "Spend"];
+pub const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const PAGES: [&str; 7] = ["Chat", "Crew", "Board", "Playbooks", "Inbox", "Sandboxes", "Spend"];
+const INBOX: usize = 4;
 
-enum Msg {
+pub enum Msg {
     Key(KeyEvent),
     Redraw,
     Tick,
@@ -43,6 +51,17 @@ enum Msg {
     /// The master agent's id, once it exists.
     Master(String),
     Toast(String, bool),
+    ShellLine(String, bool),
+    ShellDone(Option<i32>),
+    /// Load the namespace again (a new conversation started).
+    Reopen,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Mode {
+    Normal,
+    Insert,
+    Command,
 }
 
 enum Overlay {
@@ -55,44 +74,70 @@ enum Overlay {
 
 struct App {
     state: Arc<AppState>,
+    dir: PathBuf,
     ns: String,
     engine: String,
     page: usize,
+    mode: Mode,
     chat: Chat,
     crew: pages::Crew,
     board: pages::Board,
+    books: pages::Playbooks,
     inbox: pages::Inbox,
     boxes: pages::Sandboxes,
     spend: pages::Spend,
+    shell: shell::Shell,
+    stats: status::Stats,
     /// Pages whose data changed since they last loaded.
-    stale: [bool; 6],
+    stale: [bool; 7],
     /// Calls waiting for the user, oldest first: `ApprovalRequest`s as JSON.
     approvals: Vec<Value>,
     overlay: Option<Overlay>,
     toast: Option<(String, bool, Instant)>,
+    /// The `:` line, what was run before, and where Up/Down is in it.
+    cmdline: String,
+    history: Vec<String>,
+    hist: usize,
+    plugins: Vec<String>,
+    namespaces: Vec<String>,
+    /// `g` pressed once: a second `g` goes to the top.
+    pending_g: bool,
     frame: usize,
     busy_ops: usize,
+    started: Instant,
 }
 
 impl App {
-    fn new(state: Arc<AppState>, ns: String) -> Self {
+    fn new(state: Arc<AppState>, dir: PathBuf, ns: String) -> Self {
         Self {
             engine: state.rt.kind().to_string(),
+            plugins: commands::plugins(&dir.join("plugins")),
             state,
+            dir,
             ns,
             page: 0,
+            mode: Mode::Insert,
             chat: Chat::default(),
             crew: Default::default(),
             board: Default::default(),
+            books: Default::default(),
             inbox: Default::default(),
             boxes: Default::default(),
             spend: Default::default(),
-            stale: [true; 6],
+            shell: Default::default(),
+            stats: Default::default(),
+            stale: [true; 7],
             approvals: Vec::new(),
             overlay: None,
             toast: None,
+            cmdline: String::new(),
+            history: Vec::new(),
+            hist: 0,
+            namespaces: Vec::new(),
+            pending_g: false,
             frame: 0,
             busy_ops: 0,
+            started: Instant::now(),
         }
     }
 
@@ -101,7 +146,8 @@ impl App {
         let st = self.state.clone();
         self.ns = ns.clone();
         self.chat = Chat::default();
-        self.stale = [true; 6];
+        self.stale = [true; 7];
+        self.stats.stale = true;
         if let Some(m) = kalypso_lib::agent::master::get(&st.db, &ns)? {
             self.chat.status = m.status.clone();
             if let Some(run) = ipc::agent_runs(Core(&st), ns.clone(), m.id.clone(), Some(1))?.into_iter().next() {
@@ -113,6 +159,7 @@ impl App {
             self.chat.master = Some(m.id);
         }
         self.approvals = ipc::policy_pending(Core(&st), ns)?.into_iter().filter_map(|a| serde_json::to_value(a).ok()).collect();
+        self.namespaces = ipc::ns_list(Core(&st))?.into_iter().map(|n| n.id).collect();
         Ok(())
     }
 
@@ -135,16 +182,19 @@ impl App {
             events::AGENT_UPDATE | events::AGENT_DELTA => {
                 self.chat.apply(frame);
                 if p["status"].is_string() {
-                    self.stale[1] = true;
-                    self.stale[2] = true;
+                    (self.stale[1], self.stale[2], self.stale[3]) = (true, true, true);
+                    self.stats.stale = true;
                 } else if self.crew.selected().is_some_and(|a| a.id == s(p, "agent_id")) && p["event"].is_object() {
                     self.stale[1] = true;
                 }
             }
-            events::TASK_CHANGED => self.stale[2] = true,
-            events::INBOX => self.stale[3] = true,
-            events::SANDBOX_STATUS => self.stale[4] = true,
-            events::USAGE | events::BUDGET_ALERT => self.stale[5] = true,
+            events::TASK_CHANGED => (self.stale[2], self.stale[3]) = (true, true),
+            events::INBOX => self.stale[INBOX] = true,
+            events::SANDBOX_STATUS => self.stale[5] = true,
+            events::USAGE | events::BUDGET_ALERT => {
+                self.stale[6] = true;
+                self.stats.stale = true;
+            }
             _ => {}
         }
     }
@@ -153,19 +203,21 @@ impl App {
         self.toast = Some((text, error, Instant::now()));
     }
 
-    /// Reload the open page if its data changed.
+    /// Reload the open page if its data changed, and the status line's numbers.
     fn refresh(&mut self) {
+        let (st, ns) = (self.state.clone(), self.ns.clone());
+        self.stats.refresh(&st, &ns);
         if !self.stale[self.page] {
             return;
         }
         self.stale[self.page] = false;
-        let (st, ns) = (self.state.clone(), self.ns.clone());
         let loaded = match self.page {
             1 => self.crew.load(&st, &ns),
             2 => self.board.load(&st, &ns),
-            3 => self.inbox.load(&st, &ns),
-            4 => self.boxes.load(&st, &ns),
-            5 => self.spend.load(&st, &ns),
+            3 => self.books.load(&st, &ns),
+            4 => self.inbox.load(&st, &ns),
+            5 => self.boxes.load(&st, &ns),
+            6 => self.spend.load(&st, &ns),
             _ => Ok(()),
         };
         if let Err(e) = loaded {
@@ -173,8 +225,24 @@ impl App {
         }
     }
 
+    fn mode_name(&self) -> &'static str {
+        match self.mode {
+            Mode::Normal => "NORMAL",
+            Mode::Insert => "INSERT",
+            Mode::Command => "COMMAND",
+        }
+    }
+
     fn draw(&self, f: &mut ratatui::Frame) {
-        let [header, body, footer] = Layout::vertical([Constraint::Length(2), Constraint::Min(5), Constraint::Length(1)]).areas(f.area());
+        let term = if self.shell.open { (f.area().height / 3).clamp(6, 14) } else { 0 };
+        let [header, body, shell, status, line] = Layout::vertical([
+            Constraint::Length(2),
+            Constraint::Min(5),
+            Constraint::Length(term),
+            Constraint::Length(2),
+            Constraint::Length(1),
+        ])
+        .areas(f.area());
         self.header(f, header);
         let body = Rect { x: body.x + 1, width: body.width.saturating_sub(2), ..body };
         match self.page {
@@ -182,30 +250,37 @@ impl App {
                 let asks = self.approvals.len().min(2) as u16;
                 let [chat, waiting] =
                     Layout::vertical([Constraint::Min(5), Constraint::Length(if asks == 0 { 0 } else { asks * 2 + 2 })]).areas(body);
-                self.chat.draw(f, chat, self.frame, false);
+                self.chat.draw(f, chat, self.frame, self.mode == Mode::Insert && self.overlay.is_none());
                 if asks > 0 {
                     self.waiting(f, waiting);
                 }
             }
             1 => self.crew.draw(f, body),
             2 => self.board.draw(f, body),
-            3 => self.inbox.draw(f, body, &self.approvals),
-            4 => self.boxes.draw(f, body),
+            3 => self.books.draw(f, body),
+            4 => self.inbox.draw(f, body, &self.approvals),
+            5 => self.boxes.draw(f, body),
             _ => self.spend.draw(f, body),
         }
-        f.render_widget(Paragraph::new(keys(&self.hints())), footer);
-        if let Some((text, error, _)) = &self.toast {
-            let color = if *error { RED } else { ACCENT };
-            let line =
-                Line::from(vec![Span::styled(" ● ", Style::new().fg(color)), Span::from(format!("{text} "))]).alignment(Alignment::Right);
-            f.render_widget(Paragraph::new(line), footer);
-        } else if self.busy_ops > 0 {
-            let line = Line::from(vec![Span::styled(SPIN[self.frame % SPIN.len()], Style::new().fg(ACCENT)), dim(" working ")])
-                .alignment(Alignment::Right);
-            f.render_widget(Paragraph::new(line), footer);
+        if self.shell.open {
+            self.shell.draw(f, Rect { x: shell.x + 1, width: shell.width.saturating_sub(2), ..shell }, self.frame);
+        }
+        let here = status::Here {
+            mode: self.mode_name(),
+            ns: &self.ns,
+            engine: &self.engine,
+            running: self.crew.agents.iter().filter(|a| a.status == "running").count(),
+            waiting: self.approvals.len(),
+            up: self.started.elapsed(),
+        };
+        self.stats.draw(f, status, &here);
+        self.bottom_line(f, line);
+
+        if self.mode == Mode::Command {
+            self.suggestions(f, body);
         }
         match &self.overlay {
-            Some(Overlay::Help) => help(f),
+            Some(Overlay::Help) => help(f, &self.plugins),
             Some(Overlay::Spaces(list, sel)) => {
                 let area = centered(f.area(), 44, list.len() as u16 + 2);
                 f.render_widget(Clear, area);
@@ -216,7 +291,7 @@ impl App {
                         let picked = i == *sel;
                         let mark = if *n == self.ns { dim("  open") } else { Span::from("") };
                         Line::from(vec![
-                            Span::styled(if picked { "▌ " } else { "  " }, Style::new().fg(ACCENT)),
+                            Span::styled(if picked { "▌ " } else { "  " }, Style::new().fg(th().accent)),
                             if picked { Span::from(n.clone()).bold() } else { Span::from(n.clone()) },
                             mark,
                         ])
@@ -226,13 +301,14 @@ impl App {
             }
             Some(Overlay::Prompt(ask, text)) => {
                 let title = match ask {
-                    Ask::NewTask { .. } => "New task",
-                    Ask::SendBack { .. } => "Send back: what should change?",
+                    Ask::NewTask { .. } => "New task".to_string(),
+                    Ask::SendBack { .. } => "Send back: what should change?".to_string(),
+                    Ask::RunPlaybook { name, .. } => format!("Run {name}: what should it do?"),
                 };
-                let area = centered(f.area(), 70, 3);
+                let area = centered(f.area(), 72, 3);
                 f.render_widget(Clear, area);
-                let line = Line::from(vec![Span::styled("› ", Style::new().fg(ACCENT)), Span::from(text.clone())]);
-                f.render_widget(Paragraph::new(line).block(panel(title, true)), area);
+                let line = Line::from(vec![Span::styled("› ", Style::new().fg(th().accent)), Span::from(text.clone())]);
+                f.render_widget(Paragraph::new(line).block(panel(&title, true)), area);
                 f.set_cursor_position((area.x + 4 + text.chars().count() as u16, area.y + 1));
             }
             None => {}
@@ -240,32 +316,31 @@ impl App {
     }
 
     fn header(&self, f: &mut ratatui::Frame, area: Rect) {
-        let mut tabs = vec![Span::styled(" kalypso ", Style::new().fg(Color::Black).bg(ACCENT).bold()), Span::from("  ")];
-        for (i, name) in PAGES.iter().enumerate() {
-            let badge = match i {
-                3 if !self.approvals.is_empty() => format!(" {}", self.approvals.len()),
-                _ => String::new(),
-            };
+        let [tabs_area, rule_area] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
+        let name = " ✻ kalypso ";
+        let n = name.chars().count() as f64;
+        let mut tabs: Vec<Span> = name
+            .chars()
+            .enumerate()
+            .map(|(i, c)| Span::styled(c.to_string(), Style::new().fg(Color::Black).bg(along(i as f64 / n)).bold()))
+            .collect();
+        tabs.push(Span::from("  "));
+        for (i, page) in PAGES.iter().enumerate() {
+            let badge = if i == INBOX && !self.approvals.is_empty() { format!(" {}", self.approvals.len()) } else { String::new() };
+            let num = format!("{}", i + 1);
             if i == self.page {
-                tabs.push(Span::styled(format!(" {name}{badge} "), Style::new().fg(ACCENT).bg(Color::Rgb(40, 36, 56)).bold()));
-            } else if !badge.is_empty() {
-                tabs.push(Span::from(format!(" {name}")));
-                tabs.push(Span::styled(format!("{badge} "), Style::new().fg(YELLOW).bold()));
+                tabs.push(Span::styled(format!(" {num} {page}"), Style::new().fg(th().accent).bg(th().raised).bold()));
+                tabs.push(Span::styled(format!("{badge} "), Style::new().fg(th().yellow).bg(th().raised).bold()));
             } else {
-                tabs.push(Span::styled(format!(" {name} "), Style::new().fg(DIM)));
+                tabs.push(Span::styled(format!(" {num} "), Style::new().fg(th().faint)));
+                tabs.push(Span::styled(page.to_string(), Style::new().fg(th().dim)));
+                tabs.push(Span::styled(format!("{badge} "), Style::new().fg(th().yellow).bold()));
             }
-            tabs.push(Span::from(" "));
         }
-        let running = self.crew.agents.iter().filter(|a| a.status == "running").count();
-        let right = Line::from(vec![
-            Span::from(self.ns.clone()).bold(),
-            dim(format!("  ·  {}", self.engine)),
-            if running > 0 { dim(format!("  ·  {running} running ")) } else { Span::from(" ") },
-        ])
-        .alignment(Alignment::Right);
-        let rule = Block::new().borders(Borders::BOTTOM).border_style(Style::new().fg(FAINT));
-        f.render_widget(Paragraph::new(Line::from(tabs)).block(rule.clone()), area);
-        f.render_widget(Paragraph::new(right).block(rule), area);
+        f.render_widget(Paragraph::new(Line::from(tabs)), tabs_area);
+        let plugins = if self.plugins.is_empty() { String::new() } else { format!("{} plugins  ", self.plugins.len()) };
+        f.render_widget(Paragraph::new(Line::from(dim(format!("{plugins}? help  ")))).alignment(Alignment::Right), tabs_area);
+        f.render_widget(Paragraph::new(rule(rule_area.width)), rule_area);
     }
 
     fn waiting(&self, f: &mut ratatui::Frame, area: Rect) {
@@ -275,56 +350,103 @@ impl App {
             lines.push(Line::from(dim(format!("{} · {}", s(a, "policy"), s(a, "reason")))));
         }
         let block = panel(&format!("{} waiting for you · ctrl-y approve · ctrl-n deny", self.approvals.len()), true)
-            .border_style(Style::new().fg(YELLOW));
+            .border_style(Style::new().fg(th().yellow));
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }).block(block), area);
     }
 
+    /// The `:` line while typing a command; otherwise a toast, or the keys for this page.
+    fn bottom_line(&self, f: &mut ratatui::Frame, area: Rect) {
+        if self.mode == Mode::Command {
+            let line = Line::from(vec![Span::styled(":", Style::new().fg(th().yellow).bold()), Span::from(self.cmdline.clone())]);
+            f.render_widget(Paragraph::new(line), area);
+            f.set_cursor_position((area.x + 1 + self.cmdline.chars().count() as u16, area.y));
+            return;
+        }
+        f.render_widget(Paragraph::new(keys(&self.hints())), area);
+        if let Some((text, error, _)) = &self.toast {
+            let color = if *error { th().red } else { th().accent };
+            let line =
+                Line::from(vec![Span::styled(" ● ", Style::new().fg(color)), Span::from(format!("{text} "))]).alignment(Alignment::Right);
+            f.render_widget(Clear, Rect { x: area.x + area.width / 3, width: area.width - area.width / 3, ..area });
+            f.render_widget(Paragraph::new(line), area);
+        } else if self.busy_ops > 0 {
+            let line = Line::from(vec![Span::styled(SPIN[self.frame % SPIN.len()], Style::new().fg(th().accent)), dim(" working ")])
+                .alignment(Alignment::Right);
+            f.render_widget(Paragraph::new(line), area);
+        }
+    }
+
+    fn suggestions(&self, f: &mut ratatui::Frame, body: Rect) {
+        let list = commands::suggest(self.cmdline.trim_start_matches(':'), &self.plugins, &self.books.names(), &self.namespaces);
+        if list.is_empty() || self.cmdline.starts_with('!') {
+            return;
+        }
+        let rows = list.len().min(9) as u16;
+        let area = Rect { x: body.x, y: body.bottom().saturating_sub(rows + 2), width: body.width.min(76), height: rows + 2 };
+        f.render_widget(Clear, area);
+        let lines: Vec<Line> = list
+            .iter()
+            .take(9)
+            .enumerate()
+            .map(|(i, (cmd, note))| {
+                let style = if i == 0 { Style::new().fg(th().accent).bold() } else { Style::new() };
+                Line::from(vec![Span::styled(format!(":{cmd:<22}"), style), dim(note.clone())])
+            })
+            .collect();
+        f.render_widget(Paragraph::new(lines).block(panel("tab completes", false)), area);
+    }
+
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        if self.mode == Mode::Insert {
+            return vec![("enter", "send"), ("esc", "normal mode"), ("ctrl-w", "delete word")];
+        }
         let mut k = match self.page {
-            0 => vec![("enter", "send"), ("pgup/pgdn", "scroll")],
-            1 => vec![("↑↓", "pick"), ("s", "start/stop"), ("p", "pause"), ("t", "new task")],
+            0 => vec![("i", "write"), ("j/k", "scroll"), ("G", "latest")],
+            1 => vec![("j/k", "pick"), ("s", "start/stop"), ("p", "pause"), ("t", "task")],
             2 => self.board.hints(),
-            3 => vec![("↑↓", "pick"), ("y/n", "approve/deny"), ("m", "mark read")],
-            4 => vec![("↑↓", "pick"), ("s", "start/stop")],
+            3 => vec![("j/k", "pick"), ("r", "run"), ("A", "approve"), ("x", "stop")],
+            4 => vec![("j/k", "pick"), ("y/n", "approve/deny"), ("m", "read")],
+            5 => vec![("j/k", "pick"), ("s", "start/stop")],
             _ => vec![],
         };
-        k.extend([("tab", "page"), ("ctrl-p", "namespace"), ("?", "keys")]);
+        k.extend([("H/L", "page"), (":", "command"), ("!", "shell"), ("ctrl-t", "terminal")]);
         k
     }
 }
 
-fn help(f: &mut ratatui::Frame) {
-    let rows: &[(&str, &str)] = &[
-        ("tab / shift-tab", "next / previous page"),
-        ("alt-1 … alt-6", "go to a page"),
+fn help(f: &mut ratatui::Frame, plugins: &[String]) {
+    let mut lines: Vec<Line> = vec![Line::from(accent("Keys"))];
+    let keys_list: &[(&str, &str)] = &[
+        ("i  a  enter", "write to kalypso (Chat) · esc back to normal"),
+        ("H L  tab", "previous / next page · 1 … 7 go to a page"),
+        ("j k  g G", "move or scroll · top / bottom · ctrl-d ctrl-u half a page"),
+        (":", "command line · tab completes · ↑↓ history"),
+        ("!", "shell command in the terminal box · ctrl-t shows it"),
+        ("ctrl-y ctrl-n", "approve / deny the oldest waiting call"),
         ("ctrl-p", "switch namespace"),
-        ("ctrl-y / ctrl-n", "approve / deny the oldest waiting call"),
-        ("", ""),
-        ("Chat", ""),
-        ("enter", "send to kalypso"),
-        ("1 … 4", "use a starter (empty chat)"),
-        ("pgup / pgdn", "scroll"),
-        ("", ""),
-        ("Crew", "s start/stop · p pause/resume · t new task"),
-        ("Board", "←→↑↓ move · n new task · a approve · r send back"),
-        ("Inbox", "y approve · Y approve for this run · n deny · m mark all read"),
-        ("Sandboxes", "s start/stop"),
-        ("", ""),
-        ("esc", "close this · ctrl-c quits, q too outside Chat"),
+        ("ctrl-c", "stop the running command, or quit · q quits in normal mode"),
     ];
-    let lines: Vec<Line> = rows
-        .iter()
-        .map(|(k, v)| {
-            if v.is_empty() && !k.is_empty() {
-                Line::from(accent(k.to_string()))
-            } else {
-                Line::from(vec![Span::from(format!("{k:<18}")).bold(), dim(v.to_string())])
-            }
-        })
-        .collect();
-    let area = centered(f.area(), 90, lines.len() as u16 + 4);
+    for (k, v) in keys_list {
+        lines.push(Line::from(vec![Span::from(format!("{k:<16}")).bold(), dim(v.to_string())]));
+    }
+    lines.push(Line::default());
+    lines.push(Line::from(accent("Commands")));
+    for c in commands::COMMANDS {
+        lines.push(Line::from(vec![
+            Span::from(format!(":{:<10}", c.name)).bold(),
+            Span::styled(format!("{:<22}", c.args), Style::new().fg(th().accent2)),
+            dim(c.help),
+        ]));
+    }
+    lines.push(Line::default());
+    let p = if plugins.is_empty() { "none yet: :plugins says how to add one".to_string() } else { plugins.join("  ") };
+    lines.push(Line::from(vec![accent("Plugins  "), dim(p)]));
+    let area = centered(f.area(), 92, lines.len() as u16 + 3);
     f.render_widget(Clear, area);
-    f.render_widget(Paragraph::new(lines).block(panel("Keys", true).padding(ratatui::widgets::Padding::new(2, 2, 1, 0))), area);
+    f.render_widget(
+        Paragraph::new(lines).block(panel("help · esc closes", true).padding(ratatui::widgets::Padding::new(2, 2, 1, 0))),
+        area,
+    );
 }
 
 #[tokio::main]
@@ -337,6 +459,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let hub = server::Hub::new(state.clone());
     events::spawn_forwarders(hub.clone());
     events::spawn_watchers(hub.clone());
+    if let Ok(name) = std::fs::read_to_string(dir.join("tui-theme")) {
+        set_theme(name.trim());
+    }
+    let _ = std::fs::create_dir_all(dir.join("plugins"));
 
     let ns = match env("KALYPSO_NS") {
         Some(ns) => ns,
@@ -348,7 +474,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ipc::provider_save(Core(&state), ns.clone(), input)?;
         }
     }
-    let mut app = App::new(state.clone(), ns.clone());
+    let mut app = App::new(state.clone(), dir, ns.clone());
     app.open(ns)?;
 
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -395,6 +521,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut term = ratatui::init();
     let result = run(&mut term, &mut app, &tx, &mut rx).await;
+    app.shell.kill();
     ratatui::restore();
     result
 }
@@ -413,9 +540,10 @@ async fn run(
             Msg::Redraw => {}
             Msg::Tick => {
                 let expired = app.toast.as_ref().is_some_and(|t| t.2.elapsed() > Duration::from_secs(4));
+                let moving = app.chat.busy || app.busy_ops > 0 || app.shell.busy() || (app.page == 0 && app.chat.lines.is_empty());
                 if expired {
                     app.toast = None;
-                } else if !app.chat.busy && app.busy_ops == 0 {
+                } else if !moving {
                     continue; // Nothing moves: skip the redraw.
                 }
                 app.frame += 1;
@@ -427,8 +555,19 @@ async fn run(
                 if error {
                     app.chat.busy = false;
                 }
-                app.stale = [true; 6];
+                app.stale = [true; 7];
                 app.toast(text, error);
+            }
+            Msg::ShellLine(l, err) => app.shell.push(l, err),
+            Msg::ShellDone(code) => {
+                app.shell.done(code);
+                app.plugins = commands::plugins(&app.dir.join("plugins"));
+            }
+            Msg::Reopen => {
+                let ns = app.ns.clone();
+                if let Err(e) = app.open(ns) {
+                    app.toast(e.to_string(), true);
+                }
             }
             Msg::Key(k) => {
                 if key(app, k, tx) {
@@ -442,109 +581,141 @@ async fn run(
 /// Handle a key; true quits.
 fn key(app: &mut App, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) -> bool {
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-    if ctrl && k.code == KeyCode::Char('c') {
-        return true;
+    match k.code {
+        KeyCode::Char('c') if ctrl => {
+            if app.shell.kill() {
+                return false;
+            }
+            return true;
+        }
+        KeyCode::Char('t') if ctrl => {
+            app.shell.open = !app.shell.open;
+            return false;
+        }
+        _ => {}
     }
 
     // An overlay takes every key until it closes.
     if let Some(overlay) = app.overlay.take() {
-        match overlay {
-            Overlay::Help => {}
-            Overlay::Spaces(list, mut sel) => match k.code {
-                KeyCode::Up | KeyCode::Char('k') => app.overlay = Some(Overlay::Spaces(list, sel.saturating_sub(1))),
-                KeyCode::Down | KeyCode::Char('j') => {
-                    sel = (sel + 1).min(list.len().saturating_sub(1));
-                    app.overlay = Some(Overlay::Spaces(list, sel));
-                }
-                KeyCode::Enter => {
-                    if let Err(e) = app.open(list[sel].clone()) {
-                        app.toast(e.to_string(), true);
-                    }
-                }
-                KeyCode::Esc => {}
-                _ => app.overlay = Some(Overlay::Spaces(list, sel)),
-            },
-            Overlay::Prompt(ask, mut text) => match k.code {
-                KeyCode::Esc => {}
-                KeyCode::Enter if !text.trim().is_empty() => {
-                    let op = match ask {
-                        Ask::NewTask { agent } => Op::TaskCreate { agent, title: text },
-                        Ask::SendBack { id } => Op::TaskReview { id, approve: false, note: text },
-                    };
-                    spawn_op(app, op, tx);
-                }
-                KeyCode::Backspace => {
-                    text.pop();
-                    app.overlay = Some(Overlay::Prompt(ask, text));
-                }
-                KeyCode::Char(c) if !ctrl => {
-                    text.push(c);
-                    app.overlay = Some(Overlay::Prompt(ask, text));
-                }
-                _ => app.overlay = Some(Overlay::Prompt(ask, text)),
-            },
-        }
+        overlay_key(app, overlay, k, tx);
         return false;
     }
 
-    let alt = k.modifiers.contains(KeyModifiers::ALT);
-    let chat_typing = app.page == 0;
     match k.code {
-        KeyCode::Tab => app.page = (app.page + 1) % PAGES.len(),
-        KeyCode::BackTab => app.page = (app.page + PAGES.len() - 1) % PAGES.len(),
-        KeyCode::Char(c @ '1'..='6') if alt || !chat_typing => app.page = c as usize - '1' as usize,
-        KeyCode::Char('p') if ctrl => match ipc::ns_list(Core(&app.state)) {
-            Ok(list) => {
-                let ids: Vec<String> = list.into_iter().map(|n| n.id).collect();
-                let sel = ids.iter().position(|n| *n == app.ns).unwrap_or(0);
-                app.overlay = Some(Overlay::Spaces(ids, sel));
-            }
-            Err(e) => app.toast(e.to_string(), true),
-        },
+        KeyCode::Char('p') if ctrl => {
+            let sel = app.namespaces.iter().position(|n| *n == app.ns).unwrap_or(0);
+            app.overlay = Some(Overlay::Spaces(app.namespaces.clone(), sel));
+            return false;
+        }
         KeyCode::Char(c @ ('y' | 'n')) if ctrl => {
             if let Some(a) = app.approvals.first() {
                 let id = s(a, "id").to_string();
                 decide(app, id, c == 'y', false);
             }
+            return false;
         }
-        KeyCode::Char('?') if !chat_typing || app.chat.input.is_empty() => app.overlay = Some(Overlay::Help),
-        KeyCode::Char('q') if !chat_typing => return true,
-        _ if chat_typing => chat_key(app, k, tx),
-        _ => {
-            let (st, ns) = (app.state.clone(), app.ns.clone());
-            let out = match app.page {
-                1 => app.crew.key(&k, &st, &ns),
-                2 => {
-                    let worker = app.crew.agents.iter().find(|a| !a.master).map(|a| a.id.clone()).or_else(|| {
-                        ipc::agent_list(Core(&st), ns.clone()).ok().and_then(|l| l.into_iter().find(|a| !a.master).map(|a| a.id))
-                    });
-                    app.board.key(&k, worker)
+        _ => {}
+    }
+
+    match app.mode {
+        Mode::Command => command_key(app, k, tx),
+        Mode::Insert => insert_key(app, k, tx),
+        Mode::Normal => normal_key(app, k, tx),
+    }
+}
+
+fn overlay_key(app: &mut App, overlay: Overlay, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) {
+    let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+    match overlay {
+        Overlay::Help => {}
+        Overlay::Spaces(list, mut sel) => match k.code {
+            KeyCode::Up | KeyCode::Char('k') => app.overlay = Some(Overlay::Spaces(list, sel.saturating_sub(1))),
+            KeyCode::Down | KeyCode::Char('j') => {
+                sel = (sel + 1).min(list.len().saturating_sub(1));
+                app.overlay = Some(Overlay::Spaces(list, sel));
+            }
+            KeyCode::Enter => {
+                if let Some(ns) = list.get(sel) {
+                    if let Err(e) = app.open(ns.clone()) {
+                        app.toast(e.to_string(), true);
+                    }
                 }
-                3 => app.inbox.key(&k, &app.approvals, &st, &ns),
-                4 => app.boxes.key(&k),
-                _ => Out::None,
-            };
-            match out {
-                Out::None => {}
-                Out::Op(op) => spawn_op(app, op, tx),
-                Out::Ask(ask) => app.overlay = Some(Overlay::Prompt(ask, String::new())),
-                Out::Decide { id, approve, remember } => decide(app, id, approve, remember),
-                Out::Toast(t) => app.toast(t, false),
+            }
+            KeyCode::Esc => {}
+            _ => app.overlay = Some(Overlay::Spaces(list, sel)),
+        },
+        Overlay::Prompt(ask, mut text) => match k.code {
+            KeyCode::Esc => {}
+            KeyCode::Enter if !text.trim().is_empty() => {
+                let op = match ask {
+                    Ask::NewTask { agent } => Op::TaskCreate { agent, title: text },
+                    Ask::SendBack { id } => Op::TaskReview { id, approve: false, note: text },
+                    Ask::RunPlaybook { source, name } => Op::PlaybookStart { source, name, request: text },
+                };
+                spawn_op(app, op, tx);
+            }
+            KeyCode::Backspace => {
+                text.pop();
+                app.overlay = Some(Overlay::Prompt(ask, text));
+            }
+            KeyCode::Char(c) if !ctrl => {
+                text.push(c);
+                app.overlay = Some(Overlay::Prompt(ask, text));
+            }
+            _ => app.overlay = Some(Overlay::Prompt(ask, text)),
+        },
+    }
+}
+
+fn command_key(app: &mut App, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) -> bool {
+    match k.code {
+        KeyCode::Esc => app.mode = Mode::Normal,
+        KeyCode::Enter => {
+            app.mode = Mode::Normal;
+            let line = std::mem::take(&mut app.cmdline);
+            if !line.trim().is_empty() {
+                app.history.retain(|h| *h != line);
+                app.history.push(line.clone());
+                app.hist = app.history.len();
+                return command(app, line.trim(), tx);
             }
         }
+        KeyCode::Tab => {
+            let list = commands::suggest(&app.cmdline, &app.plugins, &app.books.names(), &app.namespaces);
+            if let Some((cmd, _)) = list.first() {
+                app.cmdline = format!("{cmd} ");
+            }
+        }
+        KeyCode::Up if app.hist > 0 => {
+            app.hist -= 1;
+            app.cmdline = app.history[app.hist].clone();
+        }
+        KeyCode::Down => {
+            app.hist = (app.hist + 1).min(app.history.len());
+            app.cmdline = app.history.get(app.hist).cloned().unwrap_or_default();
+        }
+        KeyCode::Backspace => {
+            if app.cmdline.pop().is_none() {
+                app.mode = Mode::Normal;
+            }
+        }
+        KeyCode::Char('w') if k.modifiers.contains(KeyModifiers::CONTROL) => delete_word(&mut app.cmdline),
+        KeyCode::Char(c) => app.cmdline.push(c),
+        _ => {}
     }
     false
 }
 
-fn chat_key(app: &mut App, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) {
+fn insert_key(app: &mut App, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) -> bool {
+    let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
     let c = &mut app.chat;
     match k.code {
-        KeyCode::Esc => c.input.clear(),
-        KeyCode::PageUp => c.back = c.back.saturating_add(10),
-        KeyCode::PageDown => c.back = c.back.saturating_sub(10),
+        KeyCode::Esc => app.mode = Mode::Normal,
         KeyCode::Backspace => {
             c.input.pop();
         }
+        KeyCode::Char('w') if ctrl => delete_word(&mut c.input),
+        KeyCode::Char('u') if ctrl => c.input.clear(),
         KeyCode::Enter if !c.input.trim().is_empty() => {
             let text = std::mem::take(&mut c.input);
             (c.back, c.busy, c.pending) = (0, true, Some(text.clone()));
@@ -558,9 +729,183 @@ fn chat_key(app: &mut App, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) {
         KeyCode::Char(n @ '1'..='4') if c.input.is_empty() && c.lines.is_empty() && c.pending.is_none() => {
             c.input = STARTERS[n as usize - '1' as usize].to_string();
         }
-        KeyCode::Char(ch) if !k.modifiers.contains(KeyModifiers::CONTROL) => c.input.push(ch),
+        KeyCode::Char(ch) if !ctrl => c.input.push(ch),
         _ => {}
     }
+    false
+}
+
+fn normal_key(app: &mut App, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) -> bool {
+    let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+    let g = std::mem::take(&mut app.pending_g);
+    match k.code {
+        KeyCode::Char(':') => {
+            app.mode = Mode::Command;
+            app.cmdline.clear();
+        }
+        KeyCode::Char('!') => {
+            app.mode = Mode::Command;
+            app.cmdline = "!".into();
+        }
+        KeyCode::Char('?') => app.overlay = Some(Overlay::Help),
+        KeyCode::Char('q') => return true,
+        KeyCode::Tab | KeyCode::Char('L') => app.page = (app.page + 1) % PAGES.len(),
+        KeyCode::BackTab | KeyCode::Char('H') => app.page = (app.page + PAGES.len() - 1) % PAGES.len(),
+        KeyCode::Char(c @ '1'..='7') => app.page = c as usize - '1' as usize,
+        KeyCode::Char('i' | 'a') | KeyCode::Enter if app.page == 0 => app.mode = Mode::Insert,
+        _ if app.page == 0 => {
+            let c = &mut app.chat;
+            match k.code {
+                KeyCode::Char('j') | KeyCode::Down => c.back = c.back.saturating_sub(1),
+                KeyCode::Char('k') | KeyCode::Up => c.back = c.back.saturating_add(1),
+                KeyCode::Char('d') if ctrl => c.back = c.back.saturating_sub(12),
+                KeyCode::Char('u') if ctrl => c.back = c.back.saturating_add(12),
+                KeyCode::PageDown => c.back = c.back.saturating_sub(24),
+                KeyCode::PageUp => c.back = c.back.saturating_add(24),
+                KeyCode::Char('G') => c.back = 0,
+                KeyCode::Char('g') if g => c.back = u16::MAX,
+                KeyCode::Char('g') => app.pending_g = true,
+                _ => {}
+            }
+        }
+        _ => {
+            let (st, ns) = (app.state.clone(), app.ns.clone());
+            let out = match app.page {
+                1 => app.crew.key(&k, &st, &ns),
+                2 => app.board.key(&k, first_worker(app)),
+                3 => app.books.key(&k, &st, &ns),
+                4 => app.inbox.key(&k, &app.approvals, &st, &ns),
+                5 => app.boxes.key(&k),
+                _ => Out::None,
+            };
+            act(app, out, tx);
+        }
+    }
+    false
+}
+
+fn act(app: &mut App, out: Out, tx: &mpsc::UnboundedSender<Msg>) {
+    match out {
+        Out::None => {}
+        Out::Op(op) => spawn_op(app, op, tx),
+        Out::Ask(ask) => app.overlay = Some(Overlay::Prompt(ask, String::new())),
+        Out::Decide { id, approve, remember } => decide(app, id, approve, remember),
+        Out::Toast(t) => app.toast(t, false),
+    }
+}
+
+/// The crew member new tasks go to: the one picked on Crew, else the first one.
+fn first_worker(app: &App) -> Option<String> {
+    if let Some(a) = app.crew.selected().filter(|a| !a.master) {
+        return Some(a.id.clone());
+    }
+    ipc::agent_list(Core(&app.state), app.ns.clone()).ok()?.into_iter().find(|a| !a.master).map(|a| a.id)
+}
+
+/// Run a `:` command; true quits.
+fn command(app: &mut App, line: &str, tx: &mpsc::UnboundedSender<Msg>) -> bool {
+    if let Some(sh) = line.strip_prefix('!') {
+        app.shell.sh(sh.trim(), tx);
+        return false;
+    }
+    let (head, rest) = line.split_once(' ').map(|(h, r)| (h, r.trim())).unwrap_or((line, ""));
+    if let Some(i) = PAGES.iter().position(|p| p.eq_ignore_ascii_case(head)) {
+        app.page = i;
+        return false;
+    }
+    match head {
+        "q" | "q!" | "qa" | "quit" | "wq" => return true,
+        "help" | "h" | "keys" => app.overlay = Some(Overlay::Help),
+        "new" => {
+            let (st, ns, tx) = (app.state.clone(), app.ns.clone(), tx.clone());
+            app.busy_ops += 1;
+            tokio::spawn(async move {
+                let msg = match ipc::master_new_chat(Core(&st), ns).await {
+                    Ok(_) => {
+                        let _ = tx.send(Msg::Reopen);
+                        Msg::Toast("New conversation".into(), false)
+                    }
+                    Err(e) => Msg::Toast(e.to_string(), true),
+                };
+                let _ = tx.send(msg);
+            });
+            app.page = 0;
+        }
+        "task" if !rest.is_empty() => match first_worker(app) {
+            Some(agent) => spawn_op(app, Op::TaskCreate { agent, title: rest.into() }, tx),
+            None => app.toast("Add an agent first: tasks go to a crew member.".into(), true),
+        },
+        "run" if !rest.is_empty() => {
+            if app.books.names().is_empty() {
+                let _ = app.books.load(&app.state.clone(), &app.ns.clone());
+            }
+            let (name, request) = rest.split_once(' ').unwrap_or((rest, ""));
+            match app.books.find(name) {
+                Some((source, name)) if request.is_empty() => {
+                    app.overlay = Some(Overlay::Prompt(Ask::RunPlaybook { source, name }, String::new()))
+                }
+                Some((source, name)) => spawn_op(app, Op::PlaybookStart { source, name, request: request.into() }, tx),
+                None => app.toast(format!("No playbook called {name}"), true),
+            }
+        }
+        "approve" | "deny" => {
+            let ids: Vec<String> =
+                app.approvals.iter().take(if rest == "all" { usize::MAX } else { 1 }).map(|a| s(a, "id").to_string()).collect();
+            if ids.is_empty() {
+                app.toast("Nothing is waiting.".into(), false);
+            }
+            for id in ids {
+                decide(app, id, head == "approve", false);
+            }
+        }
+        "ns" if !rest.is_empty() => {
+            if let Err(e) = app.open(rest.into()) {
+                app.toast(e.to_string(), true);
+            }
+        }
+        "theme" => {
+            if set_theme(rest) {
+                let _ = std::fs::write(app.dir.join("tui-theme"), rest);
+                app.toast(format!("Theme: {rest}"), false);
+            } else {
+                let names: Vec<&str> = THEMES.iter().map(|t| t.name).collect();
+                app.toast(format!("Themes: {}", names.join(", ")), false);
+            }
+        }
+        "sh" if !rest.is_empty() => app.shell.sh(rest, tx),
+        "term" => app.shell.open = !app.shell.open,
+        "kill" => {
+            if !app.shell.kill() {
+                app.toast("Nothing is running.".into(), false);
+            }
+        }
+        "clear" => app.shell.clear(),
+        "plugins" => {
+            let dir = app.dir.join("plugins");
+            app.plugins = commands::plugins(&dir);
+            app.shell.open = true;
+            app.shell.push(format!("Plugins live in {}", dir.display()), false);
+            app.shell.push("Any executable file there is a command: `:name args` runs it here, with KALYPSO_NS, KALYPSO_DATA_DIR and KALYPSO_PAGE set.".into(), false);
+            app.shell.push(if app.plugins.is_empty() { "None yet.".into() } else { format!("Found: {}", app.plugins.join(", ")) }, false);
+        }
+        _ if app.plugins.iter().any(|p| p == head) => {
+            let mut cmd = tokio::process::Command::new(app.dir.join("plugins").join(head));
+            cmd.args(rest.split_whitespace())
+                .env("KALYPSO_NS", &app.ns)
+                .env("KALYPSO_DATA_DIR", &app.dir)
+                .env("KALYPSO_PAGE", PAGES[app.page].to_lowercase());
+            app.shell.run(line.to_string(), cmd, tx);
+        }
+        _ => app.toast(format!("Not a command: {head} (:help lists them)"), true),
+    }
+    false
+}
+
+fn delete_word(s: &mut String) {
+    let trimmed = s.trim_end().len();
+    s.truncate(trimmed);
+    let cut = s.rfind(' ').map(|i| i + 1).unwrap_or(0);
+    s.truncate(cut);
 }
 
 fn decide(app: &mut App, id: String, approve: bool, remember: bool) {
@@ -600,6 +945,11 @@ fn spawn_op(app: &mut App, op: Op, tx: &mpsc::UnboundedSender<Msg>) {
                     let t = ipc::task_review(c(), ns, id, approve, note).await?;
                     format!("{}: {}", t.title, if approve { "approved" } else { "sent back" })
                 }
+                Op::PlaybookStart { source, name, request } => {
+                    let r = ipc::playbook_start(c(), ns, source, name, request, None).await?;
+                    format!("{}: started", r.name)
+                }
+                Op::PlaybookStop { id } => format!("{}: stopped", ipc::playbook_stop(c(), ns, id).await?.name),
             })
         }
         .await;
@@ -677,15 +1027,28 @@ mod tests {
     #[test]
     fn renders_a_little_markdown() {
         let mut out = Vec::new();
-        chat::message(&mut out, "kalypso", ACCENT, "# Plan\n- one\n```\nlet x = 1;\n```\ndone");
+        chat::message(&mut out, "kalypso", th().accent, "# Plan\n- one\n```\nlet x = 1;\n```\ndone");
         let text: Vec<String> = out.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
         assert_eq!(text, [" kalypso", " ▎ Plan", " ▎ • one", " ▎   let x = 1;", " ▎ done", ""]);
     }
 
     #[test]
-    fn money_and_tokens_read_well() {
+    fn numbers_and_words_read_well() {
         assert_eq!((money(0), money(4_000), money(1_234_567)), ("$0.00".into(), "<$0.01".into(), "$1.23".into()));
         assert_eq!((tokens(950), tokens(12_300), tokens(4_500_000)), ("950".into(), "12.3k".into(), "4.5M".into()));
         assert_eq!(short("abcdef\nnext", 4), "abc…");
+        let mut line = "run the tests  ".to_string();
+        delete_word(&mut line);
+        assert_eq!(line, "run the ");
+    }
+
+    #[test]
+    fn the_gradient_runs_between_the_theme_colours() {
+        assert!(set_theme("ocean"));
+        assert_eq!(along(0.0), th().accent);
+        assert_eq!(along(1.0), th().accent2);
+        assert_eq!(mix(Color::Rgb(0, 0, 0), Color::Rgb(200, 100, 50), 0.5), Color::Rgb(100, 50, 25));
+        assert!(!set_theme("nope"));
+        set_theme("kalypso");
     }
 }

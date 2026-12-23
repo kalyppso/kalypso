@@ -80,12 +80,12 @@ impl Chat {
         for (kind, text) in &self.lines {
             match kind.as_str() {
                 "input" => message(&mut out, "you", Color::White, text),
-                "text" | "result" => message(&mut out, "kalypso", ACCENT, text),
-                "error" => message(&mut out, "error", RED, text),
+                "text" | "result" => message(&mut out, "kalypso", th().accent, text),
+                "error" => message(&mut out, "error", th().red, text),
                 // Tool calls and the like: one quiet line each.
                 _ => out.push(Line::from(vec![
-                    Span::styled("   › ", Style::new().fg(FAINT)),
-                    Span::styled(format!("{kind}  "), Style::new().fg(DIM).italic()),
+                    Span::styled("   › ", Style::new().fg(th().faint)),
+                    Span::styled(format!("{kind}  "), Style::new().fg(th().dim).italic()),
                     dim(short(text, 200)),
                 ])),
             }
@@ -94,57 +94,64 @@ impl Chat {
             message(&mut out, "you", Color::White, p);
         }
         if !self.partial.is_empty() {
-            message(&mut out, "kalypso", ACCENT, &self.partial);
+            message(&mut out, "kalypso", th().accent, &self.partial);
         } else if self.busy {
             let what = match self.status.as_str() {
                 "" | "created" | "stopped" | "starting" => "Starting kalypso",
                 _ => "Thinking",
             };
-            out.push(Line::from(vec![Span::styled(format!("   {} ", SPIN[frame % SPIN.len()]), Style::new().fg(ACCENT)), dim(what)]));
+            out.push(Line::from(vec![
+                Span::styled(format!("   {} ", crate::SPIN[frame % crate::SPIN.len()]), Style::new().fg(th().accent)),
+                dim(what),
+            ]));
         }
         out
     }
 
-    pub fn draw(&self, f: &mut ratatui::Frame, area: Rect, frame: usize, approvals_open: bool) {
+    pub fn draw(&self, f: &mut ratatui::Frame, area: Rect, frame: usize, insert: bool) {
         let [chat, input] = Layout::vertical([Constraint::Min(3), Constraint::Length(3)]).areas(area);
         if self.lines.is_empty() && self.pending.is_none() && !self.busy {
-            welcome(f, chat);
+            welcome(f, chat, frame);
         } else {
             let text = Paragraph::new(self.transcript(frame))
                 .wrap(Wrap { trim: false })
                 .block(ratatui::widgets::Block::new().padding(Padding::horizontal(1)));
             let total = text.line_count(chat.width.saturating_sub(2)) as u16;
             let bottom = total.saturating_sub(chat.height);
-            f.render_widget(text.scroll((bottom.saturating_sub(self.back), 0)), chat);
+            f.render_widget(text.scroll((bottom.saturating_sub(self.back.min(bottom)), 0)), chat);
         }
-        let prompt = if self.input.is_empty() {
-            Line::from(vec![Span::styled("› ", Style::new().fg(ACCENT)), dim("Ask kalypso…")])
+        let mut prompt = vec![Span::styled("› ", Style::new().fg(th().accent))];
+        if self.input.is_empty() {
+            prompt.push(dim(if insert { "Ask kalypso…" } else { "Press i to write to kalypso, : for commands" }));
         } else {
-            Line::from(vec![Span::styled("› ", Style::new().fg(ACCENT)), Span::from(self.input.as_str())])
-        };
-        f.render_widget(Paragraph::new(prompt).block(panel("", !approvals_open)), input);
-        if !approvals_open {
+            prompt.push(Span::from(self.input.as_str()));
+        }
+        f.render_widget(Paragraph::new(Line::from(prompt)).block(panel("", insert)), input);
+        if insert {
             f.set_cursor_position((input.x + 4 + self.input.chars().count() as u16, input.y + 1));
         }
     }
 }
 
-fn welcome(f: &mut ratatui::Frame, area: Rect) {
-    let mut lines = vec![
-        Line::from(accent("kalypso")),
-        Line::from(dim("Ask for something. It plans, starts agents and reports back.")),
-        Line::default(),
-    ];
+fn welcome(f: &mut ratatui::Frame, area: Rect, frame: usize) {
+    let mut lines = figure(frame);
+    lines.push(Line::default());
+    lines.push(Line::from(gradient("kalypso", true)));
+    lines.push(Line::from(dim("Ask for something. It plans, starts agents and reports back.")));
+    lines.push(Line::default());
     for (i, s) in STARTERS.iter().enumerate() {
         lines.push(Line::from(vec![
-            Span::styled(format!(" {} ", i + 1), Style::new().fg(Color::Black).bg(ACCENT).bold()),
+            Span::styled(format!(" {} ", i + 1), Style::new().fg(Color::Black).bg(along(i as f64 / 3.0)).bold()),
             Span::from(format!("  {s}")),
         ]));
-        lines.push(Line::default());
     }
-    lines.push(Line::from(dim("Press a number to use one, or type your own.")));
+    lines.push(Line::default());
+    lines.push(Line::from(dim("Press a number to use one, type your own, or : for commands.")));
     let h = lines.len() as u16;
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), centered(area, 78, h));
+    // The figure and title centred; the starters line up on the left.
+    let n = lines.len();
+    let lines: Vec<Line> = lines.into_iter().enumerate().map(|(i, l)| if i < 10 || i == n - 1 { l.centered() } else { l }).collect();
+    f.render_widget(Paragraph::new(lines), centered(area, 80, h));
 }
 
 /// One message: a coloured name, then its text with a little Markdown (headings, bullets, code).

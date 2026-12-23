@@ -39,11 +39,14 @@ pub enum Op {
     Sandbox { id: String, start: bool },
     TaskCreate { agent: String, title: String },
     TaskReview { id: String, approve: bool, note: String },
+    PlaybookStart { source: String, name: String, request: String },
+    PlaybookStop { id: String },
 }
 
 pub enum Ask {
     NewTask { agent: String },
     SendBack { id: String },
+    RunPlaybook { source: String, name: String },
 }
 
 fn up_down(k: &KeyEvent, sel: &mut usize, len: usize) -> bool {
@@ -126,7 +129,7 @@ impl Crew {
         let rows = self.agents.iter().enumerate().map(|(i, a)| {
             let picked = i == self.sel;
             let name = if a.master { format!("{} ★", a.name) } else { a.name.clone() };
-            let mut line = vec![Span::styled(if picked { "▌ " } else { "  " }, Style::new().fg(ACCENT))];
+            let mut line = vec![Span::styled(if picked { "▌ " } else { "  " }, Style::new().fg(th().accent))];
             line.push(if picked { Span::from(name).bold() } else { Span::from(name) });
             Row::new(vec![Cell::from(Line::from(line)), Cell::from(Line::from(status(&a.status)))])
         });
@@ -158,9 +161,9 @@ impl Crew {
         }
         for (kind, text) in self.recent.iter().take(30) {
             let color = match kind.as_str() {
-                "error" => RED,
+                "error" => th().red,
                 "text" | "result" => ratatui::style::Color::White,
-                _ => DIM,
+                _ => th().dim,
             };
             lines.push(Line::from(vec![dim(format!("{kind:<8} ")), Span::styled(short(text, 160), Style::new().fg(color))]));
         }
@@ -237,7 +240,7 @@ impl Board {
             for (r, t) in tasks.iter().enumerate() {
                 let picked = c == self.col && r == self.row;
                 let w = areas[c].width.saturating_sub(6) as usize;
-                let bar = Span::styled(if picked { "▌ " } else { "  " }, Style::new().fg(ACCENT));
+                let bar = Span::styled(if picked { "▌ " } else { "  " }, Style::new().fg(th().accent));
                 // Titles get two lines; the second is cut.
                 let style = if picked { Style::new().bold() } else { Style::new() };
                 let (first, rest) = split_at_word(&t.title, w);
@@ -251,7 +254,7 @@ impl Board {
                 lines.push(Line::default());
             }
             if tasks.is_empty() {
-                lines.push(Line::from(Span::styled("  —", Style::new().fg(FAINT))));
+                lines.push(Line::from(Span::styled("  —", Style::new().fg(th().faint))));
             }
             let title = format!("{name} {}", tasks.len());
             f.render_widget(Paragraph::new(lines).block(panel(&title, c == self.col)), areas[c]);
@@ -294,6 +297,127 @@ fn split_at_word(s: &str, w: usize) -> (String, String) {
     match cut.rfind(' ') {
         Some(i) if i > 0 => (s[..i].to_string(), s[i + 1..].to_string()),
         _ => (cut.clone(), s[cut.len()..].to_string()),
+    }
+}
+
+// ---------- Playbooks (workflows) ----------
+
+#[derive(Default)]
+pub struct Playbooks {
+    books: Vec<kalypso_lib::playbook::PlaybookInfo>,
+    runs: Vec<kalypso_lib::playbook::PlaybookRun>,
+    sel: usize,
+}
+
+impl Playbooks {
+    pub fn load(&mut self, st: &AppState, ns: &str) -> Res<()> {
+        self.books = ipc::playbook_list(Core(st), ns.into())?;
+        self.runs = ipc::playbook_runs(Core(st), ns.into())?;
+        Ok(())
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        self.books.iter().map(|b| b.name.clone()).collect()
+    }
+
+    /// The playbook called `name`, as (source, name).
+    pub fn find(&self, name: &str) -> Option<(String, String)> {
+        self.books.iter().find(|b| b.name == name).map(|b| (b.source.clone(), b.name.clone()))
+    }
+
+    pub fn key(&mut self, k: &KeyEvent, st: &AppState, ns: &str) -> Out {
+        if up_down(k, &mut self.sel, self.books.len()) {
+            return Out::None;
+        }
+        let Some(b) = self.books.get(self.sel) else { return Out::None };
+        match k.code {
+            KeyCode::Enter | KeyCode::Char('r') if !b.error.is_empty() => {
+                Out::Toast(format!("{} can't run: {}", b.name, short(&b.error, 80)))
+            }
+            KeyCode::Enter | KeyCode::Char('r') if !b.approved => Out::Toast("Read it, then press A to approve this version first.".into()),
+            KeyCode::Enter | KeyCode::Char('r') => Out::Ask(Ask::RunPlaybook { source: b.source.clone(), name: b.name.clone() }),
+            KeyCode::Char('A') => match ipc::playbook_approve(Core(st), ns.into(), b.source.clone(), b.content.clone()) {
+                Ok(p) => {
+                    let name = p.name.clone();
+                    self.books[self.sel] = p;
+                    Out::Toast(format!("{name}: approved"))
+                }
+                Err(e) => Out::Toast(e.to_string()),
+            },
+            KeyCode::Char('x') => match self.runs.iter().find(|r| r.name == b.name && r.status == "running") {
+                Some(r) => Out::Op(Op::PlaybookStop { id: r.id.clone() }),
+                None => Out::Toast("No run of it is going.".into()),
+            },
+            _ => Out::None,
+        }
+    }
+
+    pub fn draw(&self, f: &mut ratatui::Frame, area: Rect) {
+        if self.books.is_empty() {
+            return empty(f, area, "No playbooks", "Add one in the desktop app, or in a repository's .kalypso/playbooks/.");
+        }
+        let [list, detail] = Layout::horizontal([Constraint::Length(40), Constraint::Min(30)]).spacing(1).areas(area);
+        let lines: Vec<Line> = self
+            .books
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let picked = i == self.sel;
+                let mark = if !b.error.is_empty() {
+                    Span::styled("  ✗", Style::new().fg(th().red))
+                } else if !b.approved {
+                    Span::styled("  needs approval", Style::new().fg(th().yellow))
+                } else {
+                    Span::from("")
+                };
+                Line::from(vec![
+                    Span::styled(if picked { "▌ " } else { "  " }, Style::new().fg(th().accent)),
+                    if picked { Span::from(b.name.clone()).bold() } else { Span::from(b.name.clone()) },
+                    mark,
+                ])
+            })
+            .collect();
+        f.render_widget(Paragraph::new(lines).block(panel(&format!("Playbooks · {}", self.books.len()), true)), list);
+
+        let Some(b) = self.books.get(self.sel) else { return };
+        let mut lines =
+            vec![Line::from(vec![accent(b.name.clone()), dim(format!("  {} · {}", b.source, b.version.get(..8).unwrap_or(&b.version)))])];
+        if !b.description.is_empty() {
+            lines.push(Line::from(b.description.clone()));
+        }
+        if !b.error.is_empty() {
+            lines.push(Line::from(Span::styled(b.error.clone(), Style::new().fg(th().red))));
+        }
+        lines.push(Line::default());
+        lines.push(Line::from(Span::from("Phases").bold()));
+        let n = b.phases.len().max(1);
+        for (i, ph) in b.phases.iter().enumerate() {
+            let gate = if ph.gate.is_empty() { String::new() } else { format!("  ⟶ {}", ph.gate) };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!(" {:>2} ", i + 1),
+                    Style::new().fg(ratatui::style::Color::Black).bg(along(i as f64 / n as f64)).bold(),
+                ),
+                Span::from(format!("  {} ", ph.id)).bold(),
+                dim(format!("by {}{gate}", ph.role)),
+            ]));
+        }
+        let runs: Vec<_> = self.runs.iter().filter(|r| r.name == b.name).take(8).collect();
+        lines.push(Line::default());
+        lines.push(Line::from(Span::from("Runs").bold()));
+        if runs.is_empty() {
+            lines.push(Line::from(dim("Not run yet. Press r to start one.")));
+        }
+        for r in runs {
+            let mut l = status(&r.status);
+            l.push(dim(format!("  {}  ", r.phase)));
+            l.push(Span::from(short(&r.request, 60)));
+            if !r.note.is_empty() {
+                l.push(dim(format!("  · {}", short(&r.note, 50))));
+            }
+            lines.push(Line::from(l));
+        }
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }).block(panel("", false)), detail);
     }
 }
 
@@ -343,8 +467,8 @@ impl Inbox {
         for (i, a) in approvals.iter().enumerate() {
             let picked = i == sel;
             lines.push(Line::from(vec![
-                Span::styled(if picked { "▌ " } else { "  " }, Style::new().fg(ACCENT)),
-                Span::styled("● ", Style::new().fg(YELLOW)),
+                Span::styled(if picked { "▌ " } else { "  " }, Style::new().fg(th().accent)),
+                Span::styled("● ", Style::new().fg(th().yellow)),
                 Span::styled(
                     short(&format!("{}  {}", s(a, "source"), s(a, "action")), w),
                     if picked { Style::new().bold() } else { Style::new() },
@@ -353,16 +477,16 @@ impl Inbox {
         }
         for (j, n) in self.notes.iter().enumerate() {
             let picked = approvals.len() + j == sel;
-            let dot = if n.read { Span::styled("  ", Style::new()) } else { Span::styled("● ", Style::new().fg(ACCENT)) };
+            let dot = if n.read { Span::styled("  ", Style::new()) } else { Span::styled("● ", Style::new().fg(th().accent)) };
             let style = if picked {
                 Style::new().bold()
             } else if n.read {
-                Style::new().fg(DIM)
+                Style::new().fg(th().dim)
             } else {
                 Style::new()
             };
             lines.push(Line::from(vec![
-                Span::styled(if picked { "▌ " } else { "  " }, Style::new().fg(ACCENT)),
+                Span::styled(if picked { "▌ " } else { "  " }, Style::new().fg(th().accent)),
                 dot,
                 Span::styled(short(&n.title, w), style),
             ]));
@@ -371,7 +495,7 @@ impl Inbox {
 
         let lines: Vec<Line> = if let Some(a) = approvals.get(sel) {
             let mut l = vec![
-                Line::from(vec![Span::styled("Needs your approval", Style::new().fg(YELLOW).bold())]),
+                Line::from(vec![Span::styled("Needs your approval", Style::new().fg(th().yellow).bold())]),
                 Line::default(),
                 Line::from(vec![dim("from      "), Span::from(s(a, "source").to_string()).bold()]),
                 Line::from(vec![dim("policy    "), Span::from(s(a, "policy").to_string())]),
@@ -428,7 +552,7 @@ impl Sandboxes {
             let picked = i == self.sel;
             let name = if picked { Span::from(b.name.clone()).bold() } else { Span::from(b.name.clone()) };
             Row::new(vec![
-                Cell::from(Span::styled(if picked { "▌" } else { " " }, Style::new().fg(ACCENT))),
+                Cell::from(Span::styled(if picked { "▌" } else { " " }, Style::new().fg(th().accent))),
                 Cell::from(name),
                 Cell::from(Line::from(status(&b.status))),
                 Cell::from(b.runtime.clone()),
@@ -486,8 +610,8 @@ impl Spend {
         let gauge = LineGauge::default()
             .ratio(ratio)
             .label(Span::from(label).bold())
-            .filled_style(Style::new().fg(if over { YELLOW } else { ACCENT }))
-            .unfilled_style(Style::new().fg(FAINT))
+            .filled_style(Style::new().fg(if over { th().yellow } else { th().accent }))
+            .unfilled_style(Style::new().fg(th().faint))
             .line_set(symbols::line::THICK);
         let inner = panel("This month", true);
         let at = inner.inner(month);
@@ -524,9 +648,9 @@ impl Spend {
                 .data(BarGroup::default().bars(&bars))
                 .bar_width(width)
                 .bar_gap(1)
-                .bar_style(Style::new().fg(ACCENT))
-                .value_style(Style::new().fg(ratatui::style::Color::Black).bg(ACCENT))
-                .label_style(Style::new().fg(DIM))
+                .bar_style(Style::new().fg(th().accent))
+                .value_style(Style::new().fg(ratatui::style::Color::Black).bg(th().accent))
+                .label_style(Style::new().fg(th().dim))
                 .block(block);
             f.render_widget(chart_w, chart);
         }
@@ -538,7 +662,7 @@ impl Spend {
             let n = ((g.totals.cost_micros as f64 / top_cost as f64) * 20.0).round() as usize;
             Row::new(vec![
                 Cell::from(g.name.clone()),
-                Cell::from(Span::styled("━".repeat(n.max(1)), Style::new().fg(ACCENT))),
+                Cell::from(Span::styled("━".repeat(n.max(1)), Style::new().fg(th().accent))),
                 Cell::from(Line::from(money(g.totals.cost_micros)).right_aligned()),
                 Cell::from(Line::from(dim(format!("{} calls", g.totals.requests))).right_aligned()),
             ])
