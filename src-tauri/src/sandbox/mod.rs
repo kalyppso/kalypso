@@ -1014,6 +1014,10 @@ pub(crate) mod tests {
         assert_eq!(set_network(&db, &rt, "lab", &b.id, "internet").await.unwrap_err().code(), "invalid");
         assert_eq!(get(&db, "lab", &b.id).unwrap().network, "isolated");
 
+        // The store takes an open network (the CHECK was widened in 0050).
+        db.with(|c| Ok(c.execute("UPDATE sandboxes SET network = 'open' WHERE id = ?1", [&b.id])?)).unwrap();
+        assert_eq!(get(&db, "lab", &b.id).unwrap().network, "open");
+
         // A failed remake leaves the sandbox made again as it was, not gone.
         db.with(|c| Ok(c.execute("UPDATE sandboxes SET image = 'x/unpullable' WHERE id = ?1", [&b.id])?)).unwrap();
         fake.boxes.lock().unwrap().clear();
