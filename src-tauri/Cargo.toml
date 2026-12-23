@@ -15,7 +15,7 @@ required-features = ["server"]
 
 [[bin]]
 name = "kalypso-tui"
-path = "src/bin/kalypso-tui.rs"
+path = "src/bin/kalypso-tui/main.rs"
 required-features = ["tui"]
 
 [[bin]]

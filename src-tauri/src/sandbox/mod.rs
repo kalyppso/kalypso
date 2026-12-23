@@ -366,13 +366,18 @@ pub fn validate(spec: &NewSandbox) -> Result<()> {
 }
 
 /// Create a sandbox with the requested (or default) provider. It is created stopped.
-pub async fn create(db: &Db, rt: &Runtime, ns: &str, spec: NewSandbox) -> Result<SandboxRecord> {
+pub async fn create(db: &Db, rt: &Runtime, ns: &str, mut spec: NewSandbox) -> Result<SandboxRecord> {
     validate(&spec)?;
     let provider = match &spec.provider {
         Some(kind) => rt.provider(kind)?,
         None => rt.default_provider()?,
     };
     let info = provider.info();
+    // "namespace" is the default for agents' sandboxes. A provider without a shared network
+    // (microsandbox) gives them "isolated": stricter, and the gateway is still reachable.
+    if spec.network == "namespace" && !info.network_modes.contains(&spec.network) && info.network_modes.iter().any(|m| m == "isolated") {
+        spec.network = "isolated".into();
+    }
     if !info.network_modes.contains(&spec.network) {
         return Err(KalypsoError::Invalid(format!("{} sandboxes don't support the {} network mode", info.label, spec.network)));
     }
@@ -813,9 +818,13 @@ pub(crate) mod tests {
         let db = Db::open_in_memory().unwrap();
         db.with(|c| Ok(c.execute("INSERT INTO namespaces (id, name) VALUES ('lab','lab')", [])?)).unwrap();
 
-        // The provider's capabilities are enforced: no namespace network here.
-        let err = create(&db, &rt, "lab", spec("vm")).await.unwrap_err();
+        // The provider's capabilities are enforced: no internet here.
+        let err = create(&db, &rt, "lab", NewSandbox { network: "internet".into(), ..spec("vm") }).await.unwrap_err();
         assert_eq!(err.code(), "invalid");
+        // The default, a namespace network, becomes isolated where there's none.
+        let agent_box = create(&db, &rt, "lab", spec("agent")).await.unwrap();
+        assert_eq!(agent_box.network, "isolated");
+        remove(&db, &rt, "lab", &agent_box.id).await.unwrap();
 
         let isolated = NewSandbox { network: "isolated".into(), ..spec("vm") };
         let sb = create(&db, &rt, "lab", isolated).await.unwrap();

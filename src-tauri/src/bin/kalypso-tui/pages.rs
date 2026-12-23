@@ -1,0 +1,559 @@
+//! The pages besides chat: Crew, Board, Inbox, Sandboxes and Spend. Each loads what it shows
+//! from the core, draws it, and turns keys into an [`Out`] for the main loop to carry out.
+
+use kalypso_lib::agent::AgentRecord;
+use kalypso_lib::inbox::Notification;
+use kalypso_lib::ipc::{self, AppState, Core};
+use kalypso_lib::sandbox::SandboxRecord;
+use kalypso_lib::task::Task;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Style, Stylize};
+use ratatui::symbols;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Bar, BarChart, BarGroup, Cell, LineGauge, Paragraph, Row, Table, Wrap};
+use serde_json::Value;
+
+use crate::chat::s;
+use crate::theme::*;
+
+type Res<T> = kalypso_lib::error::Result<T>;
+
+/// What a key asks the main loop to do.
+pub enum Out {
+    None,
+    /// Work that waits on the core; the result comes back as a toast.
+    Op(Op),
+    /// Ask the user for a line of text first.
+    Ask(Ask),
+    Decide {
+        id: String,
+        approve: bool,
+        remember: bool,
+    },
+    Toast(String),
+}
+
+pub enum Op {
+    Agent { id: String, action: &'static str },
+    Sandbox { id: String, start: bool },
+    TaskCreate { agent: String, title: String },
+    TaskReview { id: String, approve: bool, note: String },
+}
+
+pub enum Ask {
+    NewTask { agent: String },
+    SendBack { id: String },
+}
+
+fn up_down(k: &KeyEvent, sel: &mut usize, len: usize) -> bool {
+    match k.code {
+        KeyCode::Up | KeyCode::Char('k') => *sel = sel.saturating_sub(1),
+        KeyCode::Down | KeyCode::Char('j') => *sel = (*sel + 1).min(len.saturating_sub(1)),
+        KeyCode::Home | KeyCode::Char('g') => *sel = 0,
+        KeyCode::End | KeyCode::Char('G') => *sel = len.saturating_sub(1),
+        _ => return false,
+    }
+    true
+}
+
+fn empty(f: &mut ratatui::Frame, area: Rect, title: &str, what: &str) {
+    let lines = vec![Line::from(Span::from(title.to_string()).bold()), Line::from(dim(what.to_string()))];
+    f.render_widget(Paragraph::new(lines).centered(), centered(area, 70, 2));
+}
+
+// ---------- Crew ----------
+
+#[derive(Default)]
+pub struct Crew {
+    pub agents: Vec<AgentRecord>,
+    sel: usize,
+    recent: Vec<(String, String)>,
+    recent_for: String,
+}
+
+impl Crew {
+    pub fn load(&mut self, st: &AppState, ns: &str) -> Res<()> {
+        self.agents = ipc::agent_list(Core(st), ns.into())?;
+        self.agents.sort_by_key(|a| !a.master);
+        self.sel = self.sel.min(self.agents.len().saturating_sub(1));
+        self.recent_for.clear();
+        self.load_recent(st, ns)
+    }
+
+    /// The selected agent's latest run, last lines first.
+    fn load_recent(&mut self, st: &AppState, ns: &str) -> Res<()> {
+        let Some(a) = self.agents.get(self.sel) else { return Ok(()) };
+        if self.recent_for == a.id {
+            return Ok(());
+        }
+        self.recent_for = a.id.clone();
+        self.recent.clear();
+        if let Some(run) = ipc::agent_runs(Core(st), ns.into(), a.id.clone(), Some(1))?.into_iter().next() {
+            let events = ipc::agent_events(Core(st), ns.into(), run.id, None)?;
+            self.recent = events.into_iter().rev().take(40).map(|e| (e.kind, e.text)).collect();
+        }
+        Ok(())
+    }
+
+    pub fn selected(&self) -> Option<&AgentRecord> {
+        self.agents.get(self.sel)
+    }
+
+    pub fn key(&mut self, k: &KeyEvent, st: &AppState, ns: &str) -> Out {
+        if up_down(k, &mut self.sel, self.agents.len()) {
+            let _ = self.load_recent(st, ns);
+            return Out::None;
+        }
+        let Some(a) = self.agents.get(self.sel) else { return Out::None };
+        let live = matches!(a.status.as_str(), "running" | "starting" | "restarting");
+        let action = match k.code {
+            KeyCode::Char('s') if live => "stop",
+            KeyCode::Char('s') => "start",
+            KeyCode::Char('p') if a.status == "paused" => "resume",
+            KeyCode::Char('p') if live => "pause",
+            KeyCode::Char('t') if !a.master => return Out::Ask(Ask::NewTask { agent: a.id.clone() }),
+            _ => return Out::None,
+        };
+        Out::Op(Op::Agent { id: a.id.clone(), action })
+    }
+
+    pub fn draw(&self, f: &mut ratatui::Frame, area: Rect) {
+        if self.agents.is_empty() {
+            return empty(f, area, "No agents yet", "Ask kalypso in Chat to set some up, or add them in the desktop app.");
+        }
+        let [list, detail] = Layout::horizontal([Constraint::Length(42), Constraint::Min(30)]).spacing(1).areas(area);
+        let rows = self.agents.iter().enumerate().map(|(i, a)| {
+            let picked = i == self.sel;
+            let name = if a.master { format!("{} ★", a.name) } else { a.name.clone() };
+            let mut line = vec![Span::styled(if picked { "▌ " } else { "  " }, Style::new().fg(ACCENT))];
+            line.push(if picked { Span::from(name).bold() } else { Span::from(name) });
+            Row::new(vec![Cell::from(Line::from(line)), Cell::from(Line::from(status(&a.status)))])
+        });
+        let table =
+            Table::new(rows, [Constraint::Min(18), Constraint::Length(14)]).block(panel(&format!("Crew · {}", self.agents.len()), true));
+        f.render_widget(table, list);
+
+        let Some(a) = self.selected() else { return };
+        let field = |k: &str, v: String| Line::from(vec![dim(format!("{k:<10}")), Span::from(v)]);
+        let mut lines = vec![Line::from(vec![accent(a.name.clone()), dim(format!("  {}", a.role))]), Line::from(status(&a.status))];
+        if !a.status_reason.is_empty() {
+            lines.push(Line::from(dim(short(&a.status_reason, 120))));
+        }
+        lines.push(Line::default());
+        lines.push(field("model", if a.model.is_empty() { a.runtime.clone() } else { a.model.clone() }));
+        lines
+            .push(field("effort", if a.effort_now.is_empty() { a.effort.clone() } else { format!("{} ({} now)", a.effort, a.effort_now) }));
+        if let Some(repo) = &a.repo {
+            lines.push(field("repo", format!("{repo}{}", a.branch.as_deref().map(|b| format!(" @ {b}")).unwrap_or_default())));
+        }
+        lines.push(field("restart", a.restart.clone()));
+        if let Some(from) = &a.forked_from {
+            lines.push(field("fork of", from.clone()));
+        }
+        lines.push(Line::default());
+        lines.push(Line::from(Span::from("Latest run").bold()));
+        if self.recent.is_empty() {
+            lines.push(Line::from(dim("Nothing yet.")));
+        }
+        for (kind, text) in self.recent.iter().take(30) {
+            let color = match kind.as_str() {
+                "error" => RED,
+                "text" | "result" => ratatui::style::Color::White,
+                _ => DIM,
+            };
+            lines.push(Line::from(vec![dim(format!("{kind:<8} ")), Span::styled(short(text, 160), Style::new().fg(color))]));
+        }
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }).block(panel("", false)), detail);
+    }
+}
+
+// ---------- Board ----------
+
+const COLUMNS: [&str; 5] = ["queued", "running", "review", "done", "failed"];
+
+#[derive(Default)]
+pub struct Board {
+    tasks: Vec<Task>,
+    names: std::collections::HashMap<String, String>,
+    col: usize,
+    row: usize,
+}
+
+impl Board {
+    pub fn load(&mut self, st: &AppState, ns: &str) -> Res<()> {
+        self.tasks = ipc::task_list(Core(st), ns.into())?;
+        self.names = ipc::agent_list(Core(st), ns.into())?.into_iter().map(|a| (a.id, a.name)).collect();
+        Ok(())
+    }
+
+    fn column(&self, c: usize) -> Vec<&Task> {
+        self.tasks.iter().filter(|t| t.status == COLUMNS[c]).collect()
+    }
+
+    fn selected(&self) -> Option<&Task> {
+        self.column(self.col).get(self.row).copied()
+    }
+
+    pub fn key(&mut self, k: &KeyEvent, first_worker: Option<String>) -> Out {
+        match k.code {
+            KeyCode::Left | KeyCode::Char('h') => self.col = self.col.saturating_sub(1),
+            KeyCode::Right | KeyCode::Char('l') => self.col = (self.col + 1).min(COLUMNS.len() - 1),
+            KeyCode::Char('n') => {
+                return match first_worker {
+                    Some(agent) => Out::Ask(Ask::NewTask { agent }),
+                    None => Out::Toast("Add an agent first: tasks go to a crew member.".into()),
+                }
+            }
+            KeyCode::Char('a') => {
+                if let Some(t) = self.selected().filter(|t| t.status == "review") {
+                    return Out::Op(Op::TaskReview { id: t.id.clone(), approve: true, note: String::new() });
+                }
+            }
+            KeyCode::Char('r') => {
+                if let Some(t) = self.selected().filter(|t| t.status == "review") {
+                    return Out::Ask(Ask::SendBack { id: t.id.clone() });
+                }
+            }
+            _ => {
+                let len = self.column(self.col).len();
+                up_down(k, &mut self.row, len);
+                return Out::None;
+            }
+        }
+        self.row = self.row.min(self.column(self.col).len().saturating_sub(1));
+        Out::None
+    }
+
+    pub fn draw(&self, f: &mut ratatui::Frame, area: Rect) {
+        if self.tasks.is_empty() {
+            return empty(f, area, "The Board is empty", "Press n to add a task, or ask kalypso to plan one in Chat.");
+        }
+        let [cols, detail] = Layout::vertical([Constraint::Min(6), Constraint::Length(8)]).areas(area);
+        let areas = Layout::horizontal([Constraint::Fill(1); 5]).spacing(1).split(cols);
+        for (c, name) in COLUMNS.iter().enumerate() {
+            let tasks = self.column(c);
+            let mut lines = Vec::new();
+            for (r, t) in tasks.iter().enumerate() {
+                let picked = c == self.col && r == self.row;
+                let w = areas[c].width.saturating_sub(6) as usize;
+                let bar = Span::styled(if picked { "▌ " } else { "  " }, Style::new().fg(ACCENT));
+                // Titles get two lines; the second is cut.
+                let style = if picked { Style::new().bold() } else { Style::new() };
+                let (first, rest) = split_at_word(&t.title, w);
+                lines.push(Line::from(vec![bar.clone(), Span::styled(first, style)]));
+                if !rest.is_empty() {
+                    lines.push(Line::from(vec![bar.clone(), Span::styled(short(&rest, w), style)]));
+                }
+                let who = self.names.get(&t.agent_id).cloned().unwrap_or_default();
+                let cost = if t.cost_usd > 0.0 { format!(" · ${:.2}", t.cost_usd) } else { String::new() };
+                lines.push(Line::from(vec![Span::from("  "), dim(short(&format!("{who}{cost}"), w))]));
+                lines.push(Line::default());
+            }
+            if tasks.is_empty() {
+                lines.push(Line::from(Span::styled("  —", Style::new().fg(FAINT))));
+            }
+            let title = format!("{name} {}", tasks.len());
+            f.render_widget(Paragraph::new(lines).block(panel(&title, c == self.col)), areas[c]);
+        }
+
+        let mut lines = Vec::new();
+        match self.selected() {
+            Some(t) => {
+                let mut head = vec![Span::from(t.title.clone()).bold(), Span::from("  ")];
+                head.extend(status(&t.status));
+                lines.push(Line::from(head));
+                for (label, text) in
+                    [("note", &t.status_note), ("review", &t.review_note), ("asked", &t.description), ("result", &t.result)]
+                {
+                    if !text.is_empty() {
+                        lines.push(Line::from(vec![dim(format!("{label:<8}")), Span::from(short(text, 300))]));
+                    }
+                }
+            }
+            None => lines.push(Line::from(dim("No task here."))),
+        }
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }).block(panel("Task", false)), detail);
+    }
+
+    pub fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        let mut k = vec![("←→↑↓", "move"), ("n", "new task")];
+        if self.selected().is_some_and(|t| t.status == "review") {
+            k.extend([("a", "approve"), ("r", "send back")]);
+        }
+        k
+    }
+}
+
+/// The words of `s` that fit in `w` characters, and the rest.
+fn split_at_word(s: &str, w: usize) -> (String, String) {
+    if s.chars().count() <= w {
+        return (s.to_string(), String::new());
+    }
+    let cut: String = s.chars().take(w).collect();
+    match cut.rfind(' ') {
+        Some(i) if i > 0 => (s[..i].to_string(), s[i + 1..].to_string()),
+        _ => (cut.clone(), s[cut.len()..].to_string()),
+    }
+}
+
+// ---------- Inbox ----------
+
+#[derive(Default)]
+pub struct Inbox {
+    notes: Vec<Notification>,
+    sel: usize,
+}
+
+impl Inbox {
+    pub fn load(&mut self, st: &AppState, ns: &str) -> Res<()> {
+        self.notes = ipc::inbox_list(Core(st), ns.into())?.into_iter().filter(|n| n.kind != "approval").collect();
+        Ok(())
+    }
+
+    pub fn key(&mut self, k: &KeyEvent, approvals: &[Value], st: &AppState, ns: &str) -> Out {
+        let len = approvals.len() + self.notes.len();
+        if up_down(k, &mut self.sel, len) {
+            return Out::None;
+        }
+        let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+        match (k.code, approvals.get(self.sel)) {
+            (KeyCode::Char('y'), Some(a)) => Out::Decide { id: s(a, "id").into(), approve: true, remember: false },
+            (KeyCode::Char('Y'), Some(a)) => Out::Decide { id: s(a, "id").into(), approve: true, remember: true },
+            (KeyCode::Char('n'), Some(a)) if !shift => Out::Decide { id: s(a, "id").into(), approve: false, remember: false },
+            (KeyCode::Char('m'), _) => match ipc::inbox_mark(Core(st), ns.into(), None, true) {
+                Ok(()) => {
+                    self.notes.iter_mut().for_each(|n| n.read = true);
+                    Out::Toast("All read".into())
+                }
+                Err(e) => Out::Toast(e.to_string()),
+            },
+            _ => Out::None,
+        }
+    }
+
+    pub fn draw(&self, f: &mut ratatui::Frame, area: Rect, approvals: &[Value]) {
+        if approvals.is_empty() && self.notes.is_empty() {
+            return empty(f, area, "All clear", "Approvals and news from the crew show up here.");
+        }
+        let [list, detail] = Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)]).spacing(1).areas(area);
+        let sel = self.sel.min((approvals.len() + self.notes.len()).saturating_sub(1));
+        let mut lines = Vec::new();
+        let w = list.width.saturating_sub(8) as usize;
+        for (i, a) in approvals.iter().enumerate() {
+            let picked = i == sel;
+            lines.push(Line::from(vec![
+                Span::styled(if picked { "▌ " } else { "  " }, Style::new().fg(ACCENT)),
+                Span::styled("● ", Style::new().fg(YELLOW)),
+                Span::styled(
+                    short(&format!("{}  {}", s(a, "source"), s(a, "action")), w),
+                    if picked { Style::new().bold() } else { Style::new() },
+                ),
+            ]));
+        }
+        for (j, n) in self.notes.iter().enumerate() {
+            let picked = approvals.len() + j == sel;
+            let dot = if n.read { Span::styled("  ", Style::new()) } else { Span::styled("● ", Style::new().fg(ACCENT)) };
+            let style = if picked {
+                Style::new().bold()
+            } else if n.read {
+                Style::new().fg(DIM)
+            } else {
+                Style::new()
+            };
+            lines.push(Line::from(vec![
+                Span::styled(if picked { "▌ " } else { "  " }, Style::new().fg(ACCENT)),
+                dot,
+                Span::styled(short(&n.title, w), style),
+            ]));
+        }
+        f.render_widget(Paragraph::new(lines).block(panel(&format!("Inbox · {} waiting", approvals.len()), true)), list);
+
+        let lines: Vec<Line> = if let Some(a) = approvals.get(sel) {
+            let mut l = vec![
+                Line::from(vec![Span::styled("Needs your approval", Style::new().fg(YELLOW).bold())]),
+                Line::default(),
+                Line::from(vec![dim("from      "), Span::from(s(a, "source").to_string()).bold()]),
+                Line::from(vec![dim("policy    "), Span::from(s(a, "policy").to_string())]),
+                Line::from(vec![dim("why       "), Span::from(s(a, "reason").to_string())]),
+                Line::default(),
+            ];
+            l.extend(s(a, "detail").lines().map(|x| Line::from(Span::styled(x.to_string(), Style::new().fg(ratatui::style::Color::Gray)))));
+            l.push(Line::default());
+            l.push(keys(&[("y", "approve"), ("Y", "approve for this run"), ("n", "deny")]));
+            l
+        } else if let Some(n) = self.notes.get(sel - approvals.len()) {
+            let mut l =
+                vec![Line::from(Span::from(n.title.clone()).bold()), Line::from(dim(format!("{} · {}", n.kind, n.ts))), Line::default()];
+            l.extend(n.body.lines().map(|x| Line::from(x.to_string())));
+            l
+        } else {
+            vec![]
+        };
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(panel("", false)), detail);
+    }
+}
+
+// ---------- Sandboxes ----------
+
+#[derive(Default)]
+pub struct Sandboxes {
+    list: Vec<SandboxRecord>,
+    sel: usize,
+}
+
+impl Sandboxes {
+    pub fn load(&mut self, st: &AppState, ns: &str) -> Res<()> {
+        self.list = ipc::sandbox_list(Core(st), ns.into())?;
+        Ok(())
+    }
+
+    pub fn key(&mut self, k: &KeyEvent) -> Out {
+        if up_down(k, &mut self.sel, self.list.len()) {
+            return Out::None;
+        }
+        match (k.code, self.list.get(self.sel)) {
+            (KeyCode::Char('s'), Some(b)) => Out::Op(Op::Sandbox { id: b.id.clone(), start: b.status != "running" }),
+            _ => Out::None,
+        }
+    }
+
+    pub fn draw(&self, f: &mut ratatui::Frame, area: Rect) {
+        if self.list.is_empty() {
+            return empty(f, area, "No sandboxes", "Agents get one when they start.");
+        }
+        let head =
+            Row::new(["", "name", "status", "provider", "network", "cpu · memory", "image"].map(|h| Cell::from(dim(h)))).bottom_margin(1);
+        let rows = self.list.iter().enumerate().map(|(i, b)| {
+            let picked = i == self.sel;
+            let name = if picked { Span::from(b.name.clone()).bold() } else { Span::from(b.name.clone()) };
+            Row::new(vec![
+                Cell::from(Span::styled(if picked { "▌" } else { " " }, Style::new().fg(ACCENT))),
+                Cell::from(name),
+                Cell::from(Line::from(status(&b.status))),
+                Cell::from(b.runtime.clone()),
+                Cell::from(b.network.clone()),
+                Cell::from(format!("{} · {} MB", b.cpu, b.mem_mb)),
+                Cell::from(dim(b.image.clone())),
+            ])
+        });
+        let widths = [
+            Constraint::Length(1),
+            Constraint::Min(16),
+            Constraint::Length(13),
+            Constraint::Length(14),
+            Constraint::Length(10),
+            Constraint::Length(14),
+            Constraint::Min(20),
+        ];
+        f.render_widget(
+            Table::new(rows, widths).header(head).column_spacing(2).block(panel(&format!("Sandboxes · {}", self.list.len()), true)),
+            area,
+        );
+    }
+}
+
+// ---------- Spend ----------
+
+#[derive(Default)]
+pub struct Spend {
+    overview: Option<kalypso_lib::budget::BudgetOverview>,
+    summary: Option<kalypso_lib::gateway::UsageSummary>,
+}
+
+impl Spend {
+    pub fn load(&mut self, st: &AppState, ns: &str) -> Res<()> {
+        self.overview = Some(ipc::budget_overview(Core(st), ns.into())?);
+        self.summary = Some(ipc::usage_summary(Core(st), Some(ns.into()), Some(14))?);
+        Ok(())
+    }
+
+    pub fn draw(&self, f: &mut ratatui::Frame, area: Rect) {
+        let (Some(o), Some(u)) = (&self.overview, &self.summary) else { return };
+        let quiet = u.totals.requests == 0;
+        let [top, chart, models] =
+            Layout::vertical([Constraint::Length(6), Constraint::Min(8), Constraint::Length(if quiet { 0 } else { 9 })]).areas(area);
+
+        let [month, totals] = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).spacing(1).areas(top);
+        let limit = o.budget.monthly_limit;
+        let ratio = if limit > 0 { (o.month_spent as f64 / limit as f64).clamp(0.0, 1.0) } else { 0.0 };
+        let over = limit > 0 && ratio >= o.budget.alert_at;
+        let label = if limit > 0 {
+            format!("{} of {}  ·  {:.0}%", money(o.month_spent), money(limit), ratio * 100.0)
+        } else {
+            format!("{} · no monthly limit", money(o.month_spent))
+        };
+        let gauge = LineGauge::default()
+            .ratio(ratio)
+            .label(Span::from(label).bold())
+            .filled_style(Style::new().fg(if over { YELLOW } else { ACCENT }))
+            .unfilled_style(Style::new().fg(FAINT))
+            .line_set(symbols::line::THICK);
+        let inner = panel("This month", true);
+        let at = inner.inner(month);
+        f.render_widget(inner, month);
+        f.render_widget(gauge, Rect { y: at.y + 1, height: 1, ..at });
+
+        let t = &u.totals;
+        let stat = |v: String, what: &str| Line::from(vec![Span::from(format!("{v:>9}")).bold(), dim(format!("  {what}"))]);
+        let lines = vec![
+            stat(money(t.cost_micros), "spent in 14 days"),
+            stat(t.requests.to_string(), "model calls"),
+            stat(tokens(t.input_tokens + t.output_tokens), "tokens"),
+            stat(tokens(t.cache_read), "read from cache"),
+        ];
+        f.render_widget(Paragraph::new(lines).block(panel("14 days", false)), totals);
+
+        if quiet {
+            return empty(f, chart, "No model calls in the last 14 days", "Spend per day and per model show up here once the crew works.");
+        }
+        let bars: Vec<Bar> = u
+            .by_day
+            .iter()
+            .map(|d| {
+                let day = d.name.get(8..10).unwrap_or(&d.name).to_string();
+                Bar::default().value(d.totals.cost_micros.max(0) as u64).label(Line::from(day)).text_value(money(d.totals.cost_micros))
+            })
+            .collect();
+        let width = if bars.is_empty() { 1 } else { ((chart.width.saturating_sub(4)) / bars.len() as u16).saturating_sub(1).clamp(3, 9) };
+        let block = panel("Spend per day", false);
+        if bars.is_empty() {
+            f.render_widget(Paragraph::new(dim("No model calls in the last 14 days.")).block(block), chart);
+        } else {
+            let chart_w = BarChart::default()
+                .data(BarGroup::default().bars(&bars))
+                .bar_width(width)
+                .bar_gap(1)
+                .bar_style(Style::new().fg(ACCENT))
+                .value_style(Style::new().fg(ratatui::style::Color::Black).bg(ACCENT))
+                .label_style(Style::new().fg(DIM))
+                .block(block);
+            f.render_widget(chart_w, chart);
+        }
+
+        let mut by_model: Vec<_> = u.by_model.iter().collect();
+        by_model.sort_by_key(|g| -g.totals.cost_micros);
+        let top_cost = by_model.first().map(|g| g.totals.cost_micros).unwrap_or(0).max(1);
+        let rows = by_model.iter().take(6).map(|g| {
+            let n = ((g.totals.cost_micros as f64 / top_cost as f64) * 20.0).round() as usize;
+            Row::new(vec![
+                Cell::from(g.name.clone()),
+                Cell::from(Span::styled("━".repeat(n.max(1)), Style::new().fg(ACCENT))),
+                Cell::from(Line::from(money(g.totals.cost_micros)).right_aligned()),
+                Cell::from(Line::from(dim(format!("{} calls", g.totals.requests))).right_aligned()),
+            ])
+        });
+        let widths = [Constraint::Length(28), Constraint::Length(22), Constraint::Length(10), Constraint::Length(12)];
+        f.render_widget(Table::new(rows, widths).column_spacing(2).block(panel("By model", false)), models);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn titles_split_between_words() {
+        assert_eq!(super::split_at_word("Fix the flaky test", 9), ("Fix the".into(), "flaky test".into()));
+        assert_eq!(super::split_at_word("short", 9), ("short".into(), String::new()));
+        assert_eq!(super::split_at_word("abcdefghijkl", 5), ("abcde".into(), "fghijkl".into()));
+    }
+}
