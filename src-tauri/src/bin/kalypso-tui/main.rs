@@ -1339,7 +1339,7 @@ mod tests {
         let mut out = Vec::new();
         chat::message(&mut out, "kalypso", th().accent, "# Plan\n- one\n```\nlet x = 1;\n```\ndone");
         let text: Vec<String> = out.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
-        assert_eq!(text, [" kalypso", " ▎ Plan", " ▎ • one", " ▎   let x = 1;", " ▎ done", ""]);
+        assert_eq!(text, [" ✻ kalypso", " ▎ Plan", " ▎ • one", " ▎   let x = 1;", " ▎ done", ""]);
     }
 
     #[test]
