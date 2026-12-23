@@ -34,8 +34,8 @@ pub enum Out {
     Toast(String),
     /// List a provider's models.
     Models(String),
-    /// Pick a model for this agent (id, name).
-    AgentModel(String, String),
+    /// Pick a model for this agent (its id).
+    AgentModel(String),
 }
 
 pub enum Op {
@@ -84,7 +84,6 @@ pub enum Ask {
     RunPlaybook { source: String, name: String },
     ProviderKey { id: String, name: String },
     Budget,
-    AgentModel { id: String, name: String },
 }
 
 fn up_down(k: &KeyEvent, sel: &mut usize, len: usize) -> bool {
@@ -161,7 +160,7 @@ impl Crew {
             KeyCode::Char('p') if a.status == "paused" => "resume",
             KeyCode::Char('p') if live => "pause",
             KeyCode::Char('t') if !a.master => return Out::Ask(Ask::NewTask { agent: a.id.clone() }),
-            KeyCode::Char('m') => return Out::AgentModel(a.id.clone(), a.name.clone()),
+            KeyCode::Char('m') => return Out::AgentModel(a.id.clone()),
             _ => return Out::None,
         };
         Out::Op(Op::Agent { id: a.id.clone(), action })
@@ -891,6 +890,11 @@ pub struct Models {
 }
 
 impl Models {
+    /// The providers with a key, by id.
+    pub fn connected(&self) -> Vec<String> {
+        self.list.iter().filter(|p| p.connected).map(|p| p.id.clone()).collect()
+    }
+
     pub fn load(&mut self, st: &AppState, ns: &str) -> Res<()> {
         let mut list = ipc::provider_list(Core(st), ns.into())?;
         list.sort_by_key(|p| (!p.connected, p.local, p.name.to_lowercase()));

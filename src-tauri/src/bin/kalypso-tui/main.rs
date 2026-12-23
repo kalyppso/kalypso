@@ -159,6 +159,8 @@ struct App {
     namespaces: Vec<String>,
     /// The agent the model picker is choosing for.
     model_for: Option<String>,
+    /// A picker to open once the model lists being fetched are in.
+    pick_after: Option<&'static str>,
     /// `g` pressed once: a second `g` goes to the top.
     pending_g: bool,
     /// The highlighted suggestion under the `:` line.
@@ -201,6 +203,7 @@ impl App {
             hist: 0,
             namespaces: Vec::new(),
             model_for: None,
+            pick_after: None,
             pending_g: false,
             csel: 0,
             frame: 0,
@@ -452,7 +455,6 @@ impl App {
                     Ask::RunPlaybook { name, .. } => format!("Run {name}: what should it do?"),
                     Ask::ProviderKey { name, .. } => format!("{name}: paste the API key (kept in the vault)"),
                     Ask::Budget => "Monthly budget in dollars (0 for no limit)".to_string(),
-                    Ask::AgentModel { name, .. } => format!("{name}'s model, as provider/model (groq/llama-3.3-70b-versatile)"),
                 };
                 // A key shows as dots.
                 let text = if matches!(ask, Ask::ProviderKey { .. }) { "•".repeat(text.chars().count()) } else { text.clone() };
@@ -779,10 +781,15 @@ async fn run(
                 app.busy_ops = app.busy_ops.saturating_sub(1);
                 match got {
                     Ok(list) => {
-                        app.toast(format!("{id}: {} models", list.len()), false);
                         app.models.models.insert(id, list);
                     }
                     Err(e) => app.toast(e, true),
+                }
+                // A picker waiting on these lists opens once the last one is in.
+                if app.busy_ops == 0 && app.overlay.is_none() && !app.models.names().is_empty() {
+                    if let Some(cmd) = app.pick_after.take() {
+                        pick(app, cmd);
+                    }
                 }
             }
         }
@@ -990,7 +997,6 @@ fn overlay_key(app: &mut App, overlay: Overlay, k: KeyEvent, tx: &mpsc::Unbounde
                     Ask::SendBack { id } => Op::TaskReview { id, approve: false, note: text },
                     Ask::RunPlaybook { source, name } => Op::PlaybookStart { source, name, request: text },
                     Ask::ProviderKey { id, .. } => Op::ProviderKey { id, key: text.trim().to_string() },
-                    Ask::AgentModel { id, .. } => Op::UseModel { agent: Some(id), model: text.trim().to_string() },
                     Ask::Budget => {
                         match settings::set_budget(app, &text) {
                             Ok(m) => app.toast(m, false),
@@ -1203,6 +1209,27 @@ fn pick(app: &mut App, cmd: &str) {
     app.overlay = Some(Overlay::Pick(Pick { cmd, items, filter: String::new(), sel, was: th().name }));
 }
 
+/// Open a model picker over every connected provider's models, listing them first if needed.
+fn pick_model(app: &mut App, cmd: &'static str, tx: &mpsc::UnboundedSender<Msg>) {
+    let (st, ns) = (app.state.clone(), app.ns.clone());
+    if let Err(e) = app.models.load(&st, &ns) {
+        return app.toast(e.to_string(), true);
+    }
+    let missing: Vec<String> = app.models.connected().into_iter().filter(|p| !app.models.models.contains_key(p)).collect();
+    if missing.is_empty() {
+        if app.models.names().is_empty() {
+            app.page = MODELS;
+            return app.toast("No provider is connected yet: pick one here and press c to add its key.".into(), true);
+        }
+        return pick(app, cmd);
+    }
+    app.pick_after = Some(cmd);
+    app.toast("Listing the models…".into(), false);
+    for id in missing {
+        act(app, pages::Out::Models(id), tx);
+    }
+}
+
 /// A chat line that is one of this app's commands: `/name …` or `:name …`, without the mark.
 fn local_command(input: &str, plugins: &[String]) -> Option<String> {
     let rest = input.strip_prefix('/').or_else(|| input.strip_prefix(':'))?.trim();
@@ -1277,13 +1304,9 @@ fn act(app: &mut App, out: Out, tx: &mpsc::UnboundedSender<Msg>) {
         Out::Ask(ask) => app.overlay = Some(Overlay::Prompt(ask, String::new())),
         Out::Decide { id, approve, remember } => decide(app, id, approve, remember),
         Out::Toast(t) => app.toast(t, false),
-        // Pick from the listed models, or type one (`groq/llama-3.3-70b-versatile`).
-        Out::AgentModel(id, name) if app.models.names().is_empty() => {
-            app.overlay = Some(Overlay::Prompt(Ask::AgentModel { id, name }, String::new()))
-        }
-        Out::AgentModel(id, _) => {
+        Out::AgentModel(id) => {
             app.model_for = Some(id);
-            pick(app, "agent-model");
+            pick_model(app, "agent-model", tx);
         }
         Out::Models(id) => {
             app.busy_ops += 1;
@@ -1324,11 +1347,7 @@ fn command(app: &mut App, line: &str, tx: &mpsc::UnboundedSender<Msg>) -> bool {
             None => app.toast("No question is waiting.".into(), false),
         },
         "theme" | "ns" | "run" if rest.is_empty() => pick(app, head),
-        "model" if rest.is_empty() && !app.models.names().is_empty() => pick(app, "model"),
-        "model" if rest.is_empty() => {
-            app.page = MODELS;
-            app.toast("Pick a provider, press enter to list its models, then u to use one.".into(), false);
-        }
+        "model" if rest.is_empty() => pick_model(app, "model", tx),
         "model" => spawn_op(app, Op::UseModel { agent: None, model: rest.to_string() }, tx),
         "agent-model" if !rest.is_empty() => {
             let agent = app.model_for.take();
