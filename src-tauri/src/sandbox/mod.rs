@@ -517,6 +517,15 @@ pub async fn rebuild(db: &Db, rt: &Runtime, ns: &str, id: &str) -> Result<Sandbo
     get(db, ns, id)
 }
 
+/// The command that opens a shell in the sandbox from this machine's terminal.
+pub async fn shell_command(db: &Db, rt: &Runtime, ns: &str, id: &str) -> Result<Vec<String>> {
+    let rec = get(db, ns, id)?;
+    provider_for(rt, &rec)?
+        .shell_command(ns, id)
+        .await
+        .ok_or_else(|| KalypsoError::Invalid(format!("{} runs on another machine: open its shell in the desktop app", rec.name)))
+}
+
 /// The provider that runs this sandbox.
 fn provider_for(rt: &Runtime, rec: &SandboxRecord) -> Result<Arc<dyn SandboxProvider>> {
     rt.provider(&rec.runtime)

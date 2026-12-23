@@ -171,12 +171,26 @@ impl Chat {
                 "input" => message(&mut out, "you", th().accent2, text),
                 "text" | "result" => message(&mut out, "kalypso", th().accent, text),
                 "error" => message(&mut out, "error", th().red, text),
-                // Tool calls and the like: one quiet line each.
-                _ => out.push(Line::from(vec![
-                    Span::styled("   › ", Style::new().fg(th().faint)),
-                    Span::styled(format!("{kind}  "), Style::new().fg(th().dim).italic()),
-                    dim(short(text, 200)),
-                ])),
+                // Tool calls and the like: one quiet line each, and under a file write or edit
+                // the code it puts in place, coloured, with a diff for an edit.
+                _ => {
+                    let (head, body) = text.split_once("\n```").map_or((text.as_str(), None), |(h, b)| (h, Some(b)));
+                    out.push(Line::from(vec![
+                        Span::styled("   › ", Style::new().fg(th().faint)),
+                        Span::styled(format!("{kind}  "), Style::new().fg(th().dim).italic()),
+                        dim(short(head, 200)),
+                    ]));
+                    if let Some(body) = body {
+                        let mut lines = body.lines();
+                        let mut code = crate::code::Block::start(lines.next().unwrap_or(""));
+                        for l in lines.take_while(|l| !l.starts_with("```")) {
+                            let line = code.line(l);
+                            let style = line.style;
+                            out.push(Line::from([vec![Span::from("     ")], line.spans].concat()).style(style));
+                        }
+                        out.push(Line::default());
+                    }
+                }
             }
         }
         if let Some(p) = &self.pending {

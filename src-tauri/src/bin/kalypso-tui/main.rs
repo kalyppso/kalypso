@@ -26,6 +26,7 @@ mod status;
 mod theme;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -71,6 +72,8 @@ const VAULT: usize = 9;
 const INBOX: usize = 4;
 
 pub enum Msg {
+    /// Hand the terminal to this command (a sandbox's shell) until it exits.
+    RunShell(Vec<String>),
     Key(KeyEvent),
     Redraw,
     Tick,
@@ -484,7 +487,7 @@ impl App {
     /// The sidebar: the name, then a row for each page.
     fn sidebar(&self, f: &mut ratatui::Frame, area: Rect) {
         let t = th();
-        let mut lines = vec![Line::default(), Line::from([vec![Span::from("  ")], gradient("✻ kalypso", true)].concat()), Line::default()];
+        let mut lines = vec![Line::default(); 3]; // the rows above the pages (clicks count from them)
         let running = self.crew.agents.iter().filter(|a| a.status == "running").count();
         for (i, page) in PAGES.iter().enumerate() {
             let open = i == self.page;
@@ -608,7 +611,7 @@ impl App {
             2 => self.board.hints(),
             3 => vec![("j/k", "pick"), ("r", "run"), ("A", "approve"), ("x", "stop")],
             4 => vec![("j/k", "pick"), ("y/n", "approve/deny"), ("m", "read")],
-            5 => vec![("j/k", "pick"), ("s", "start/stop"), ("R R", "make again")],
+            5 => vec![("j/k", "pick"), ("o", "open shell"), ("s", "start/stop"), ("R R", "make again")],
             PROOFS => vec![("j/k", "pick")],
             MODELS => self.models.hints(),
             VAULT => vec![("j/k", "pick"), ("n", "add"), ("X X", "delete")],
@@ -691,6 +694,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let tx = tx.clone();
         std::thread::spawn(move || loop {
+            // Paused while a sandbox's shell has the terminal, so its keys reach the shell.
+            if PAUSED.load(Ordering::SeqCst) || !event::poll(Duration::from_millis(100)).unwrap_or(false) || PAUSED.load(Ordering::SeqCst) {
+                if PAUSED.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                continue;
+            }
             let msg = match event::read() {
                 Ok(Event::Key(k)) if k.kind == KeyEventKind::Press => Msg::Key(k),
                 Ok(Event::Resize(..)) => Msg::Redraw,
@@ -741,6 +751,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     result
 }
 
+static PAUSED: AtomicBool = AtomicBool::new(false);
+
+/// Leave the screen to `cmd`, wait for it, and come back. Its exit, as text.
+fn hand_over(term: &mut ratatui::DefaultTerminal, cmd: &[String]) -> String {
+    PAUSED.store(true, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(120)); // let the input thread's poll run out
+    let _ = ratatui::crossterm::execute!(std::io::stdout(), DisableMouseCapture);
+    ratatui::restore();
+    println!("\x1b[2mA shell in the sandbox. exit (or ctrl-d) brings you back to kalypso.\x1b[0m");
+    let done = std::process::Command::new(&cmd[0]).args(&cmd[1..]).status();
+    *term = ratatui::init();
+    if settings::on(&settings::MOUSE) {
+        let _ = ratatui::crossterm::execute!(std::io::stdout(), EnableMouseCapture);
+    }
+    let _ = term.clear();
+    PAUSED.store(false, Ordering::SeqCst);
+    match done {
+        Ok(s) => s.code().map_or("ended".into(), |c| format!("exit {c}")),
+        Err(e) => e.to_string(),
+    }
+}
+
 async fn run(
     term: &mut ratatui::DefaultTerminal,
     app: &mut App,
@@ -753,6 +785,10 @@ async fn run(
         let Some(msg) = rx.recv().await else { return Ok(()) };
         match msg {
             Msg::Redraw => {}
+            Msg::RunShell(cmd) => {
+                let code = hand_over(term, &cmd);
+                app.toast(format!("Back from the sandbox ({code})"), false);
+            }
             Msg::Tick => {
                 let expired = app.toast.as_ref().is_some_and(|t| t.2.elapsed() > Duration::from_secs(4));
                 let moving = app.chat.busy || app.busy_ops > 0 || app.shell.busy() || (app.page == 0 && app.chat.lines.is_empty());
@@ -1334,6 +1370,23 @@ fn act(app: &mut App, out: Out, tx: &mpsc::UnboundedSender<Msg>) {
         Out::Ask(ask) => app.overlay = Some(Overlay::Prompt(ask, String::new())),
         Out::Decide { id, approve, remember } => decide(app, id, approve, remember),
         Out::Toast(t) => app.toast(t, false),
+        Out::SandboxShell { id, start } => {
+            let (st, ns, tx) = (app.state.clone(), app.ns.clone(), tx.clone());
+            app.toast("Opening the shell…".into(), false);
+            tokio::spawn(async move {
+                let got = async {
+                    if start {
+                        ipc::sandbox_start(Core(&st), ns.clone(), id.clone()).await?;
+                    }
+                    ipc::sandbox_shell_command(Core(&st), ns, id).await
+                }
+                .await;
+                let _ = tx.send(match got {
+                    Ok(cmd) => Msg::RunShell(cmd),
+                    Err(e) => Msg::Toast(e.to_string(), true),
+                });
+            });
+        }
         Out::AgentModel(id) => {
             app.model_for = Some(id);
             pick_model(app, "agent-model", tx);

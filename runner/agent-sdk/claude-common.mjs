@@ -35,6 +35,32 @@ export function toolCall(name, input = {}) {
   }
 }
 
+/** Lines of a file write or edit shown under its tool line, so the user sees what changes. */
+const SHOWN = 60;
+
+/**
+ * What a file write or edit puts in place, as a fenced block under the tool line: the new file's
+ * code, or a diff of an edit (numbered from where the old text sits, when the file can be read).
+ * "" for every other tool. Works with both runners' names (write_file/Write, edit_file/Edit).
+ */
+export function detail(name, input = {}, read = (f) => fs.readFileSync(f, "utf8")) {
+  const file = String(input.file_path ?? input.path ?? "");
+  const cut = (lines) => (lines.length > SHOWN ? [...lines.slice(0, SHOWN), `… ${lines.length - SHOWN} more lines`] : lines);
+  if (/^(write_file|Write)$/.test(name) && typeof input.content === "string") {
+    const lang = (file.match(/\.([a-z0-9]+)$/i) || [, ""])[1];
+    return `\n\`\`\`${lang}\n${cut(input.content.replace(/\n$/, "").split("\n")).join("\n")}\n\`\`\``;
+  }
+  const oldText = input.old_text ?? input.old_string;
+  const newText = input.new_text ?? input.new_string;
+  if (/^(edit_file|Edit)$/.test(name) && typeof oldText === "string" && typeof newText === "string") {
+    let at = 1;
+    try { const t = read(file); const i = t.indexOf(oldText); if (i >= 0) at = t.slice(0, i).split("\n").length; } catch { /* a new or unreadable file: from 1 */ }
+    const lines = [...oldText.split("\n").map((l) => `-${l}`), ...newText.split("\n").map((l) => `+${l}`)];
+    return `\n\`\`\`diff\n@@ -${at} +${at} @@\n${cut(lines).join("\n")}\n\`\`\``;
+  }
+  return "";
+}
+
 /** One line for the transcript: the tool and what it is acting on. */
 export function summary(name, input = {}) {
   const target = input.command ?? input.file_path ?? input.notebook_path ?? input.url ?? input.query ?? input.pattern ?? input.path ?? input.description;

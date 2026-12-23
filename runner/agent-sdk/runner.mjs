@@ -16,6 +16,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { openSession, projectInstructions, transcript, unreachable } from "./session.mjs";
 import { watchMcp } from "./mcp.mjs";
+import { detail } from "./claude-common.mjs";
 
 const SOCK = process.env.KALYPSO_GATEWAY_SOCK || "/run/kalypso/gateway/gateway.sock";
 const KEY_FILE = process.env.KALYPSO_GATEWAY_KEY_FILE || "/run/kalypso/secrets/KALYPSO_GATEWAY_KEY";
@@ -367,7 +368,7 @@ try {
       }
       for (const b of m.message.content ?? []) {
         if (b.type === "text" && b.text.trim()) emit({ t: "text", text: clip(b.text) });
-        else if (b.type === "tool_use") emit({ t: "tool", text: summary(b.name, b.input) });
+        else if (b.type === "tool_use") emit({ t: "tool", text: summary(b.name, b.input) + detail(b.name, b.input) });
       }
       if (m.error) emit({ t: "error", text: `Model call failed: ${m.error}` });
     } else if (m.type === "user" && Array.isArray(m.message.content)) {

@@ -62,6 +62,15 @@ impl Shell {
         if line == "clear" {
             return self.clear();
         }
+        if interactive(line) {
+            // It wants a whole terminal: hand it this one until it ends.
+            self.push(format!("$ {line}"), false);
+            let dir = self.cwd.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+            let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".into());
+            let script = format!("cd '{}' && {line}", dir.display().to_string().replace('\'', "'\\''"));
+            let _ = tx.send(Msg::RunShell(vec![shell, "-c".into(), script]));
+            return;
+        }
         self.sh(line, tx);
     }
 
@@ -244,5 +253,31 @@ mod tests {
     #[test]
     fn colour_codes_are_taken_out() {
         assert_eq!(super::strip_ansi("\x1b[1;32mok\x1b[0m\tdone\r"), "ok    done");
+    }
+}
+
+/// A command that needs a real terminal: an editor, a pager, ssh, a bare shell or REPL, or
+/// `… exec -it` / `msb exec -t`. The box can't host those; they get the whole screen.
+pub fn interactive(line: &str) -> bool {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let Some(first) = words.first().map(|w| w.rsplit('/').next().unwrap_or(w)) else { return false };
+    let always = ["ssh", "vim", "vi", "nvim", "nano", "emacs", "less", "more", "man", "top", "htop", "btop", "tmux", "watch"];
+    let bare = ["bash", "zsh", "fish", "sh", "python", "python3", "node", "irb", "psql", "mysql", "sqlite3"];
+    always.contains(&first)
+        || (words.len() == 1 && bare.contains(&first))
+        || (words.iter().any(|w| matches!(*w, "exec" | "run" | "attach"))
+            && words.iter().any(|w| matches!(*w, "-it" | "-ti" | "-t" | "--tty")))
+}
+
+#[cfg(test)]
+mod interactive_tests {
+    #[test]
+    fn knows_what_needs_a_terminal() {
+        for l in ["msb exec -t -u 1 -w /work box -- bash", "docker exec -it c sh", "ssh host", "vim a.rs", "python3", "/bin/bash"] {
+            assert!(super::interactive(l), "{l}");
+        }
+        for l in ["ls -la", "python3 x.py", "docker ps", "cargo test -t", "git log"] {
+            assert!(!super::interactive(l), "{l}");
+        }
     }
 }

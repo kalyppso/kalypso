@@ -36,6 +36,11 @@ pub enum Out {
     Models(String),
     /// Pick a model for this agent (its id).
     AgentModel(String),
+    /// Open a shell in this sandbox, starting it first when `start`.
+    SandboxShell {
+        id: String,
+        start: bool,
+    },
 }
 
 pub enum Op {
@@ -637,6 +642,7 @@ impl Sandboxes {
         }
         match (k.code, self.list.get(self.sel)) {
             (KeyCode::Char('s'), Some(b)) => Out::Op(Op::Sandbox { id: b.id.clone(), start: b.status != "running" }),
+            (KeyCode::Char('o') | KeyCode::Enter, Some(b)) => Out::SandboxShell { id: b.id.clone(), start: b.status != "running" },
             (KeyCode::Char('R'), Some(b)) if self.armed.as_deref() == Some(b.id.as_str()) => {
                 self.armed = None;
                 Out::Op(Op::SandboxRebuild { id: b.id.clone() })

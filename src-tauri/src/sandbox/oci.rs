@@ -462,6 +462,29 @@ impl SandboxProvider for OciProvider {
         self
     }
 
+    async fn shell_command(&self, ns: &str, id: &str) -> Option<Vec<String>> {
+        if self.remote.is_some() {
+            return None;
+        }
+        let name = container_name(ns, id);
+        let user = self.user_of(&name).await;
+        // `docker`/`podman` on PATH reach the same engine (DOCKER_HOST passes through).
+        let a = [
+            self.kind,
+            "exec",
+            "-it",
+            "-u",
+            user,
+            "-w",
+            "/work",
+            &name,
+            "sh",
+            "-c",
+            "command -v bash >/dev/null && exec bash -l || exec sh -l",
+        ];
+        Some(a.map(String::from).to_vec())
+    }
+
     fn serves(&self, ns: &str) -> bool {
         self.remote.as_ref().is_none_or(|r| r.ns == ns)
     }

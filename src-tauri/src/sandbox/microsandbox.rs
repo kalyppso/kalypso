@@ -431,6 +431,25 @@ impl SandboxProvider for MicrosandboxProvider {
         Ok(v["cpu_percent"].as_f64().zip(v["memory_bytes"].as_u64()).map(|(cpu_pct, mem_bytes)| SandboxStats { cpu_pct, mem_bytes }))
     }
 
+    async fn shell_command(&self, ns: &str, id: &str) -> Option<Vec<String>> {
+        let name = container_name(ns, id);
+        let a = [
+            self.bin.to_str()?,
+            "exec",
+            "-t",
+            "-u",
+            AGENT_USER,
+            "-w",
+            "/work",
+            &name,
+            "--",
+            "sh",
+            "-c",
+            "command -v bash >/dev/null && exec bash -l || exec sh -l",
+        ];
+        Some(a.map(String::from).to_vec())
+    }
+
     async fn made_for_other_ports(&self, ns: &str, id: &str) -> bool {
         let Some(port) = crate::gateway::sandbox_port() else { return false };
         let Ok(out) = self.msb(&["inspect", &container_name(ns, id), "--format", "json"]).await else { return false };

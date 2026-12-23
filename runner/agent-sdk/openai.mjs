@@ -18,7 +18,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { spawn, spawnSync } from "node:child_process";
 import { fromOpenAI, openSession, projectInstructions, toOpenAI, unreachable } from "./session.mjs";
-import { mcpServers } from "./claude-common.mjs";
+import { detail, mcpServers } from "./claude-common.mjs";
 import { connectMcp, watchMcp } from "./mcp.mjs";
 import { assembleResponse, fromResponse, toResponses, usesResponses } from "./responses.mjs";
 import { SUMMARY_PROMPT, afterSummary, clearToolResults, estimate, kTokens, resultLimit, tailStart, thresholds, windowFor } from "./context.mjs";
@@ -570,7 +570,7 @@ async function work(task) {
         result = `There is no tool called ${call.function?.name}. Use one of: ${TOOLS.map((t) => t.name).join(", ")}.`;
       } else {
         const label = `${tool.name}  ${String(tool.summary(args) ?? "").split("\n")[0].slice(0, 300)}`;
-        emit({ t: "tool", text: label });
+        emit({ t: "tool", text: label + detail(tool.name, { ...args, path: args.path && inWork(args.path) }) });
         const asked = tool.policy(args);
         const d = asked ? await check(asked) : { decision: "allow" };
         for (const w of d.warnings ?? []) emit({ t: "policy", text: `Warning: ${w}` });

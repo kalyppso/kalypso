@@ -35,56 +35,35 @@ pub struct Here<'a> {
     pub frame: usize,
 }
 
-/// A scallop shell (Pecten), by hand, two pixels to a cell: `#` shell, `-` the grooves
-/// between its ribs, `e` the ears at its hinge.
-const SHELL: [&str; 10] = [
-    "..#.#.#.#.#.#..",
-    ".#############.",
-    "#-#-#-#-#-#-#-#",
-    "#-#-#-#-#-#-#-#",
-    ".#-#-#-#-#-#-#.",
-    "..#-#-#-#-#-#..",
-    "...#-#-#-#-#...",
-    "....#-#-#-#....",
-    "..eee#-#-#eee..",
-    "..eeeee#eeeee..",
-];
-pub const SHELL_W: u16 = 15;
+/// KX in block letters, with their shadow: `█` the face, the box lines its shadow.
+const LOGO: [&str; 6] =
+    ["██╗  ██╗██╗  ██╗", "██║ ██╔╝╚██╗██╔╝", "█████╔╝  ╚███╔╝ ", "██╔═██╗  ██╔██╗ ", "██║  ██╗██╔╝ ██╗", "╚═╝  ╚═╝╚═╝  ╚═╝"];
+pub const SHELL_W: u16 = 16;
 
-/// The shell as five rows of half blocks: lit from above and from the middle so it looks
-/// rounded, its grooves dark, and a glint sweeping across it as `frame` moves.
+/// The KX letters: their faces in the theme's gradient, the shadow faint, and a glint sweeping
+/// across the faces as `frame` moves.
 pub fn sprite(frame: usize) -> Vec<Line<'static>> {
     let w = SHELL_W as f64;
     let glint = if crate::settings::on(&crate::settings::STILL) { -100.0 } else { (frame % 60) as f64 / 60.0 * (w + 16.0) - 8.0 };
-    let color = |x: usize, y: usize| -> Option<Color> {
-        let c = SHELL[y].as_bytes()[x];
-        let (fx, fy) = (x as f64, y as f64);
-        // Rounded: brighter toward the top and the middle column.
-        let round = 1.0 - ((fx - (w - 1.0) / 2.0).abs() / w) * 0.9 - fy / 10.0 * 0.45;
-        let base = along(fx / (w - 1.0));
-        let lit = match c {
-            b'#' => round,
-            b'-' => round * 0.42,
-            b'e' => 0.38 + 0.1 * (fx - 7.0).abs() / 7.0,
-            _ => return None,
-        };
-        let mut col = mix(base, Color::Black, (1.0 - lit).clamp(0.0, 0.9));
-        // The glint runs diagonally, on the shell's face only.
-        let d = (fx + fy * 0.8 - glint).abs();
-        if c == b'#' && d < 1.6 {
-            col = mix(col, Color::White, 0.55 * (1.0 - d / 1.6));
-        }
-        Some(col)
-    };
-    (0..SHELL.len() / 2)
-        .map(|row| {
+    LOGO.iter()
+        .enumerate()
+        .map(|(y, row)| {
             Line::from(
-                (0..SHELL_W as usize)
-                    .map(|x| match (color(x, row * 2), color(x, row * 2 + 1)) {
-                        (Some(a), Some(b)) => Span::styled("▀", Style::new().fg(a).bg(b)),
-                        (Some(a), None) => Span::styled("▀", Style::new().fg(a)),
-                        (None, Some(b)) => Span::styled("▄", Style::new().fg(b)),
-                        (None, None) => Span::from(" "),
+                row.chars()
+                    .enumerate()
+                    .map(|(x, c)| {
+                        if c == ' ' {
+                            return Span::from(" ");
+                        }
+                        if c != '█' {
+                            return Span::styled(c.to_string(), Style::new().fg(th().faint));
+                        }
+                        let mut col = along(x as f64 / (w - 1.0));
+                        let d = (x as f64 + y as f64 * 0.8 - glint).abs();
+                        if d < 1.6 {
+                            col = mix(col, Color::White, 0.55 * (1.0 - d / 1.6));
+                        }
+                        Span::styled("█", Style::new().fg(col))
                     })
                     .collect::<Vec<_>>(),
             )
@@ -115,7 +94,7 @@ impl Stats {
         let t = th();
         let model = if self.model.is_empty() { "kalypso".to_string() } else { self.model.clone() };
         let [face, who, rest] = ratatui::layout::Layout::vertical([
-            ratatui::layout::Constraint::Length(5),
+            ratatui::layout::Constraint::Length(6),
             ratatui::layout::Constraint::Length(4),
             ratatui::layout::Constraint::Min(0),
         ])

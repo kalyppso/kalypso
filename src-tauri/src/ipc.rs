@@ -543,6 +543,12 @@ pub fn sandbox_providers(s: Core<'_>, ns: String) -> Result<Vec<ProviderInfo>> {
     Ok(s.rt.infos(&ns))
 }
 
+/// For the terminal app, which hands its terminal to this command.
+pub async fn sandbox_shell_command(s: Core<'_>, ns: String, id: String) -> Result<Vec<String>> {
+    ensure_ns(&s, &ns)?;
+    crate::sandbox::shell_command(&s.db, &s.rt, &ns, &id).await
+}
+
 #[tauri::command]
 pub fn sandbox_list(s: Core<'_>, ns: String) -> Result<Vec<SandboxRecord>> {
     ensure_ns(&s, &ns)?;
