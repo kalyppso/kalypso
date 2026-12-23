@@ -167,6 +167,13 @@ pub fn centered(area: Rect, w: u16, h: u16) -> Rect {
 pub fn keys(list: &[(&str, &str)]) -> Line<'static> {
     let mut spans = vec![Span::from(" ")];
     for (k, what) in list {
+        // A label starting with "›" is waiting for its second press: shown picked.
+        if let Some(what) = what.strip_prefix('›') {
+            let on = Style::new().fg(th().accent).reversed().bold();
+            spans.push(Span::styled(format!(" {k} {what} "), on));
+            spans.push(Span::from("   "));
+            continue;
+        }
         spans.push(Span::from(k.to_string()).bold());
         spans.push(dim(format!(" {what}   ")));
     }

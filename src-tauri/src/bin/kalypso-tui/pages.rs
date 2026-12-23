@@ -646,6 +646,20 @@ impl Sandboxes {
         Ok(())
     }
 
+    /// The keys, the one waiting for its second press shown picked.
+    pub fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        let armed = self.armed.as_deref().and_then(|a| a.split(':').next()).unwrap_or("");
+        let pick = |k: &'static str, what: &'static str, again: &'static str| (k, if k == armed { again } else { what });
+        vec![
+            ("j/k", "pick"),
+            ("o", "open shell"),
+            ("s", "start/stop"),
+            pick("R", "make again", "›again to make it again"),
+            pick("n", "internet", "›again to change internet"),
+            pick("t", "tools", "›again to change tools"),
+        ]
+    }
+
     pub fn key(&mut self, k: &KeyEvent) -> Out {
         if up_down(k, &mut self.sel, self.list.len()) {
             self.armed = None;
