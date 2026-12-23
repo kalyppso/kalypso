@@ -522,12 +522,12 @@ fn provider_for(rt: &Runtime, rec: &SandboxRecord) -> Result<Arc<dyn SandboxProv
     rt.provider(&rec.runtime)
 }
 
-pub async fn start(db: &Db, rt: &Runtime, ns: &str, id: &str) -> Result<SandboxRecord> {
+/// Make the sandbox again when it was made for gateway ports another KALYPSO run listened on, so
+/// it can't reach this one. Only when /work holds nothing but KALYPSO's own files; otherwise ask.
+pub async fn fit_ports(db: &Db, rt: &Runtime, ns: &str, id: &str) -> Result<()> {
     let rec = get(db, ns, id)?;
     let p = provider_for(rt, &rec)?;
     if p.made_for_other_ports(ns, id).await {
-        // Made for ports another KALYPSO run listened on: it can't reach this one. Make it again
-        // by itself only when /work holds nothing but KALYPSO's own files; otherwise ask.
         let _ = p.start(ns, id).await;
         let (_, files) = p.exec(ns, id, &["sh", "-c", "ls -A /work"], false).await.unwrap_or((1, "?".into()));
         if files.split_whitespace().any(|f| f != ".kalypso") {
@@ -539,6 +539,13 @@ pub async fn start(db: &Db, rt: &Runtime, ns: &str, id: &str) -> Result<SandboxR
         tracing::info!(sandbox = %rec.name, "made for other gateway ports; making it again");
         rebuild(db, rt, ns, id).await?;
     }
+    Ok(())
+}
+
+pub async fn start(db: &Db, rt: &Runtime, ns: &str, id: &str) -> Result<SandboxRecord> {
+    fit_ports(db, rt, ns, id).await?;
+    let rec = get(db, ns, id)?;
+    let p = provider_for(rt, &rec)?;
     if rec.status == "paused" {
         p.resume(ns, id).await?;
     } else {

@@ -186,6 +186,14 @@ It listens on `127.0.0.1:8420`. Sign in with the token from the link; the sessio
 ## In a terminal
 
 `kalypso-tui` is KALYPSO in a terminal: the same core, with no window, so it works over SSH too. Chat with kalypso, answer its questions and approvals, and watch the crew, the Board, playbooks, proofs, models, sandboxes and spend.
+Install it on Linux or macOS (Windows: inside WSL):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kalyppso/kalypso/main/install.sh | sh
+```
+
+On Fedora, RHEL or openSUSE, each release also has a `kalypso-tui-*.rpm`: `sudo dnf install ./kalypso-tui-*.rpm`. From the source:
+
 
 ```bash
 cd src-tauri
