@@ -57,6 +57,7 @@ pub enum Op {
     TaskCreate {
         agent: String,
         title: String,
+        verify: Option<String>,
     },
     TaskReview {
         id: String,
@@ -107,6 +108,11 @@ pub enum Op {
 pub enum Ask {
     NewTask {
         agent: String,
+    },
+    /// The new task's check: a command KALYPSO runs when the agent says it's done (optional).
+    TaskCheck {
+        agent: String,
+        title: String,
     },
     SendBack {
         id: String,
@@ -980,7 +986,8 @@ impl Proofs {
         let split =
             if self.wide { [Constraint::Length(0), Constraint::Min(30)] } else { [Constraint::Percentage(42), Constraint::Min(30)] };
         let [list, detail] = Layout::horizontal(split).spacing(1).areas(area);
-        let passed = self.list.iter().filter(|p| p.passed()).count();
+        let checks = self.list.iter().filter(|p| p.kind == "check").count();
+        let verified = self.list.iter().filter(|p| p.verified()).count();
         let rows = self.list.iter().enumerate().map(|(i, p)| {
             let picked = i == self.sel;
             let (mark, color) = mark(p);
@@ -995,7 +1002,7 @@ impl Proofs {
                 Cell::from(dim(p.created_at.get(5..16).unwrap_or_default().replace('T', " "))),
             ])
         });
-        let title = format!("Proofs · {passed} of {} checked and passing", self.list.len());
+        let title = format!("Proofs · {verified}/{checks} verified · {} by agents", self.list.len() - checks);
         f.render_widget(
             Table::new(rows, [Constraint::Min(16), Constraint::Length(12), Constraint::Length(11)]).block(panel(&title, true)),
             list,
@@ -1004,11 +1011,16 @@ impl Proofs {
         let Some(p) = self.list.get(self.sel) else { return };
         let (mark, color) = mark(p);
         let field = |k: &str, v: String| Line::from(vec![dim(format!("{k:<9}")), Span::from(v)]);
-        let verdict = match (p.kind.as_str(), p.exit_code) {
-            ("note", _) => "the agent's word, not checked".to_string(),
-            (_, Some(0)) => "KALYPSO ran it: exit 0".to_string(),
-            (_, Some(n)) => format!("KALYPSO ran it: exit {n}"),
-            _ => "KALYPSO ran it: timed out".to_string(),
+        let exit = match p.exit_code {
+            Some(n) => format!("exit {n}"),
+            None => "timed out".into(),
+        };
+        let verdict = match p.kind.as_str() {
+            "note" => "the agent's word, not checked".to_string(),
+            "check" if p.passed() => "verified: the task's check passed (KALYPSO ran it)".to_string(),
+            "check" => format!("the task's check failed: {exit}"),
+            _ if own_script(&p.command) => format!("not verified: the agent chose it and runs its own script; KALYPSO ran it, {exit}"),
+            _ => format!("not verified: the agent chose the command; KALYPSO ran it, {exit}"),
         };
         let mut lines = vec![
             Line::from(vec![Span::styled(format!("{mark} "), Style::new().fg(color).bold()), Span::from(p.title.clone()).bold()]),
@@ -1057,12 +1069,40 @@ impl Proofs {
     }
 }
 
+/// ✓ and ✗ only for task checks; what the agent ran itself is "·", whatever its exit code.
 fn mark(p: &kalypso_lib::proofs::Proof) -> (&'static str, ratatui::style::Color) {
     let t = th();
     match (p.kind.as_str(), p.exit_code) {
         ("note", _) => ("✎", t.accent2),
-        (_, Some(0)) => ("✓", t.green),
-        _ => ("✗", t.red),
+        ("check", Some(0)) => ("✓", t.green),
+        ("check", _) => ("✗", t.red),
+        _ => ("·", t.dim),
+    }
+}
+
+/// The command runs a file in /work, where the agent writes: a test it wrote itself.
+/// shortcut: spots `python3 x.py`, `bash ./x.sh`, `/work/x` and the like, not every way to run a file.
+fn own_script(cmd: &str) -> bool {
+    let words: Vec<&str> = cmd.split_whitespace().collect();
+    let runner = |w: &str| matches!(w, "python" | "python3" | "node" | "bash" | "sh" | "ruby" | "perl" | "deno" | "bun" | "php");
+    let file = |w: &str| w.starts_with("/work/") || w.starts_with("./") || (!w.starts_with('-') && !w.contains('/') && w.contains('.'));
+    match words.as_slice() {
+        [w, ..] if w.starts_with("/work/") || w.starts_with("./") => true,
+        [r, rest @ ..] if runner(r) => rest.iter().find(|w| !w.starts_with('-')).is_some_and(|w| file(w)),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod proof_tests {
+    #[test]
+    fn spots_a_script_the_agent_wrote() {
+        for own in ["python3 check_all.py", "bash ./run.sh", "/work/t.sh", "./t", "python3 -u /work/a.py"] {
+            assert!(super::own_script(own), "{own}");
+        }
+        for not in ["npm test", "curl -sI https://x.kr", "pytest -q", "python3 -m pytest", "cargo test"] {
+            assert!(!super::own_script(not), "{not}");
+        }
     }
 }
 

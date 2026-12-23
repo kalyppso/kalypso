@@ -467,6 +467,7 @@ impl App {
             Some(Overlay::Prompt(ask, text)) => {
                 let title = match ask {
                     Ask::NewTask { .. } => "New task".to_string(),
+                    Ask::TaskCheck { .. } => "How do we know it worked? A command that exits 0 (enter to skip)".to_string(),
                     Ask::SendBack { .. } => "Send back: what should change?".to_string(),
                     Ask::RunPlaybook { name, .. } => format!("Run {name}: what should it do?"),
                     Ask::ProviderKey { name, .. } => format!("{name}: paste the API key (kept in the vault)"),
@@ -1119,9 +1120,19 @@ fn overlay_key(app: &mut App, overlay: Overlay, k: KeyEvent, tx: &mpsc::Unbounde
         }
         Overlay::Prompt(ask, mut text) => match k.code {
             KeyCode::Esc => {}
+            // The check is optional: an empty one adds the task without it.
+            KeyCode::Enter if matches!(ask, Ask::TaskCheck { .. }) => {
+                let Ask::TaskCheck { agent, title } = ask else { unreachable!() };
+                let verify = Some(text.trim().to_string()).filter(|v| !v.is_empty());
+                spawn_op(app, Op::TaskCreate { agent, title, verify }, tx);
+            }
             KeyCode::Enter if !text.trim().is_empty() => {
                 let op = match ask {
-                    Ask::NewTask { agent } => Op::TaskCreate { agent, title: text },
+                    Ask::NewTask { agent } => {
+                        app.overlay = Some(Overlay::Prompt(Ask::TaskCheck { agent, title: text }, String::new()));
+                        return;
+                    }
+                    Ask::TaskCheck { .. } => unreachable!("handled above"),
                     Ask::SendBack { id } => Op::TaskReview { id, approve: false, note: text },
                     Ask::RunPlaybook { source, name } => Op::PlaybookStart { source, name, request: text },
                     Ask::ProviderKey { id, .. } => Op::ProviderKey { id, key: text.trim().to_string() },
@@ -1603,7 +1614,7 @@ fn command(app: &mut App, line: &str, tx: &mpsc::UnboundedSender<Msg>) -> bool {
             app.page = 0;
         }
         "task" if !rest.is_empty() => match first_worker(app) {
-            Some(agent) => spawn_op(app, Op::TaskCreate { agent, title: rest.into() }, tx),
+            Some(agent) => spawn_op(app, Op::TaskCreate { agent, title: rest.into(), verify: None }, tx),
             None => app.toast("Add an agent first: tasks go to a crew member.".into(), true),
         },
         "run" if !rest.is_empty() => {
@@ -1732,8 +1743,8 @@ fn spawn_op(app: &mut App, op: Op, tx: &mpsc::UnboundedSender<Msg>) {
                     let b = if start { ipc::sandbox_start(c(), ns, id).await? } else { ipc::sandbox_stop(c(), ns, id).await? };
                     format!("{}: {}", b.name, b.status)
                 }
-                Op::TaskCreate { agent, title } => {
-                    let task = serde_json::from_value(serde_json::json!({ "agent_id": agent, "title": title }))
+                Op::TaskCreate { agent, title, verify } => {
+                    let task = serde_json::from_value(serde_json::json!({ "agent_id": agent, "title": title, "verify": verify }))
                         .map_err(|e| kalypso_lib::error::KalypsoError::Invalid(e.to_string()))?;
                     format!("Added: {}", ipc::task_create(c(), ns, task).await?.title)
                 }

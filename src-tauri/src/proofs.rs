@@ -42,6 +42,12 @@ impl Proof {
     pub fn passed(&self) -> bool {
         self.kind != "note" && self.exit_code == Some(0)
     }
+
+    /// Passed a check someone other than the agent set: a task's check, run when it said done.
+    /// What an agent runs with kx-proof it chose and titled itself, so it shows but isn't verified.
+    pub fn verified(&self) -> bool {
+        self.kind == "check" && self.passed()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -185,6 +191,10 @@ mod tests {
             (all[1].agent.as_str(), all[1].task.as_str(), all[1].passed(), all[0].passed()),
             ("tester", "Fix the tests", true, false)
         );
+        // Passing isn't verified unless it was a task's check, set by someone other than the agent.
+        assert!(!all[1].verified());
+        add(&db, NewProof { kind: "check", title: "check", ..run }).unwrap();
+        assert!(list(&db, "w", 10).unwrap()[0].verified());
 
         let bad = NewProof { link: "javascript:alert(1)", ..note };
         assert_eq!(add(&db, bad).unwrap_err().code(), "invalid");
