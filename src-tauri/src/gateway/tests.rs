@@ -1295,7 +1295,7 @@ async fn a_preset_is_set_up_on_one_yes_with_undo_on_each_change() {
 }
 
 #[tokio::test]
-async fn kx_asks_before_a_debug_or_pentest_sandbox_and_only_docker_or_podman_makes_one() {
+async fn kx_asks_before_a_debug_or_pentest_sandbox_and_a_yes_makes_one() {
     let db = Arc::new(Db::open_in_memory().unwrap());
     db.with(|c| Ok(c.execute_batch("INSERT INTO namespaces (id, name) VALUES ('work','work');")?)).unwrap();
     let vault = Arc::new(Vault::ephemeral());
@@ -1354,14 +1354,12 @@ async fn kx_asks_before_a_debug_or_pentest_sandbox_and_only_docker_or_podman_mak
         assert_eq!(pending.await.unwrap().unwrap().status(), 403);
         assert!(!made(name));
 
-        // A yes on an engine that isn't Docker or Podman is still refused.
+        // A yes makes it: the fake is a microVM on this machine, which may run these tools.
         let pending = tokio::spawn(run());
         let req = asks.recv().await.unwrap();
         gw.approvals.decide("work", &req.id, true, false).unwrap();
-        let r = pending.await.unwrap().unwrap();
-        assert_eq!(r.status(), 400);
-        assert!(r.text().await.unwrap().contains("Docker or Podman"));
-        assert!(!made(name));
+        assert_eq!(pending.await.unwrap().unwrap().status(), 200);
+        assert!(made(name));
     }
 
     // Both at once is refused before anything is asked.
