@@ -431,23 +431,14 @@ impl SandboxProvider for MicrosandboxProvider {
         Ok(v["cpu_percent"].as_f64().zip(v["memory_bytes"].as_u64()).map(|(cpu_pct, mem_bytes)| SandboxStats { cpu_pct, mem_bytes }))
     }
 
-    async fn shell_command(&self, ns: &str, id: &str) -> Option<Vec<String>> {
+    async fn shell_command(&self, ns: &str, id: &str, script: &str, tty: bool) -> Option<Vec<String>> {
         let name = container_name(ns, id);
-        let a = [
-            self.bin.to_str()?,
-            "exec",
-            "-t",
-            "-u",
-            AGENT_USER,
-            "-w",
-            "/work",
-            &name,
-            "--",
-            "sh",
-            "-c",
-            "command -v bash >/dev/null && exec bash -l || exec sh -l",
-        ];
-        Some(a.map(String::from).to_vec())
+        let mut a = vec![self.bin.to_str()?, "exec", "-u", AGENT_USER, "-w", "/work"];
+        if tty {
+            a.push("-t");
+        }
+        a.extend([name.as_str(), "--", "sh", "-c", script]);
+        Some(a.into_iter().map(String::from).collect())
     }
 
     async fn made_for_other_ports(&self, ns: &str, id: &str) -> bool {

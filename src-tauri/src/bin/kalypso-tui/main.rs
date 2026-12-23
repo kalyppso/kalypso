@@ -72,6 +72,10 @@ const VAULT: usize = 9;
 const INBOX: usize = 4;
 
 pub enum Msg {
+    /// The terminal box now runs in this agent's sandbox.
+    Inside(shell::Inside),
+    /// Chat now talks to this agent directly: its record and its latest run's events.
+    ChatWith(Box<kalypso_lib::agent::AgentRecord>, Vec<(i64, String, String)>),
     /// Hand the terminal to this command (a sandbox's shell) until it exits.
     RunShell(Vec<String>),
     Key(KeyEvent),
@@ -607,7 +611,7 @@ impl App {
         }
         let mut k = match self.page {
             0 => vec![("i", "write"), ("j/k", "scroll"), ("G", "latest")],
-            1 => vec![("j/k", "pick"), ("s", "start/stop"), ("r", "restart"), ("p", "pause"), ("t", "task"), ("m", "model")],
+            1 => vec![("j/k", "pick"), ("c", "chat"), ("s", "start/stop"), ("r", "restart"), ("p", "pause"), ("t", "task"), ("m", "model")],
             2 => self.board.hints(),
             3 => vec![("j/k", "pick"), ("r", "run"), ("A", "approve"), ("x", "stop")],
             4 => vec![("j/k", "pick"), ("y/n", "approve/deny"), ("m", "read")],
@@ -785,6 +789,22 @@ async fn run(
         let Some(msg) = rx.recv().await else { return Ok(()) };
         match msg {
             Msg::Redraw => {}
+            Msg::Inside(inside) => {
+                app.toast(format!("The terminal box runs in {}'s sandbox now. ctrl-o again: this machine.", inside.name), false);
+                app.shell.inside = Some(inside);
+                (app.shell.open, app.mode) = (true, Mode::Term);
+            }
+            Msg::ChatWith(agent, events) => {
+                app.chat = Chat::default();
+                for (id, kind, text) in events {
+                    app.chat.after = id;
+                    app.chat.lines.push((kind, text));
+                }
+                (app.chat.master, app.chat.status, app.chat.with) =
+                    (Some(agent.id.clone()), agent.status.clone(), Some(agent.name.clone()));
+                (app.page, app.mode) = (0, Mode::Insert);
+                app.toast(format!("Talking to {} directly. :kalypso goes back.", agent.name), false);
+            }
             Msg::RunShell(cmd) => {
                 let code = hand_over(term, &cmd);
                 app.toast(format!("Back from the sandbox ({code})"), false);
@@ -879,6 +899,39 @@ fn key(app: &mut App, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) -> bool {
                 return true;
             }
             app.overlay = Some(Overlay::Quit);
+            return false;
+        }
+        KeyCode::Char('o') if ctrl => {
+            if app.shell.inside.take().is_some() {
+                app.toast("The terminal box runs on this machine again.".into(), false);
+                return false;
+            }
+            // The sandbox of whoever chat talks to: kalypso, or the agent picked with c on Crew.
+            let (st, ns, tx, who) = (app.state.clone(), app.ns.clone(), tx.clone(), app.chat.master.clone());
+            app.toast("Opening the sandbox…".into(), false);
+            tokio::spawn(async move {
+                let got = async {
+                    let a = match who {
+                        Some(id) => kalypso_lib::agent::get(&st.db, &ns, &id)?,
+                        None => ipc::master_ensure(Core(&st), ns.clone(), None).await?,
+                    };
+                    let sb = a
+                        .sandbox_id
+                        .clone()
+                        .ok_or_else(|| kalypso_lib::error::KalypsoError::Invalid(format!("{} has no sandbox", a.name)))?;
+                    if kalypso_lib::sandbox::get(&st.db, &ns, &sb)?.status != "running" {
+                        ipc::sandbox_start(Core(&st), ns.clone(), sb.clone()).await?;
+                    }
+                    let run = ipc::sandbox_shell_command(Core(&st), ns.clone(), sb.clone(), shell::SCRIPT.into(), false).await?;
+                    let tty = ipc::sandbox_shell_command(Core(&st), ns, sb, shell::SCRIPT.into(), true).await?;
+                    Ok::<_, kalypso_lib::error::KalypsoError>(shell::Inside { name: a.name, run, tty, cwd: "/work".into() })
+                }
+                .await;
+                let _ = tx.send(match got {
+                    Ok(i) => Msg::Inside(i),
+                    Err(e) => Msg::Toast(e.to_string(), true),
+                });
+            });
             return false;
         }
         KeyCode::Char('t') if ctrl => {
@@ -1188,8 +1241,9 @@ fn insert_key(app: &mut App, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) -> bo
             let text = std::mem::take(&mut c.input);
             (c.back, c.busy, c.pending, c.since) = (0, true, Some(text.clone()), Some(Instant::now()));
             let (state, ns, tx) = (app.state.clone(), app.ns.clone(), tx.clone());
+            let to = c.with.is_some().then(|| c.master.clone()).flatten();
             tokio::spawn(async move {
-                if let Err(e) = send(&state, &ns, text, &tx).await {
+                if let Err(e) = send(&state, &ns, to, text, &tx).await {
                     let _ = tx.send(Msg::Toast(e.to_string(), true));
                 }
             });
@@ -1268,10 +1322,39 @@ fn pick(app: &mut App, cmd: &str) {
         "ns" => ("ns", app.namespaces.clone(), app.ns.clone()),
         "model" => ("model", app.models.names(), app.models.current.clone()),
         "agent-model" => ("agent-model", app.models.names(), String::new()),
+        "talk" => {
+            let agents = kalypso_lib::agent::list(&app.state.db, &app.ns).unwrap_or_default();
+            let names = std::iter::once("kalypso".to_string()).chain(agents.into_iter().filter(|a| !a.master).map(|a| a.name)).collect();
+            ("talk", names, app.chat.with.clone().unwrap_or_else(|| "kalypso".into()))
+        }
         _ => ("run", app.books.names(), String::new()),
     };
     let sel = items.iter().position(|i| *i == now).unwrap_or(0);
     app.overlay = Some(Overlay::Pick(Pick { cmd, items, filter: String::new(), sel, was: th().name }));
+}
+
+/// Talk to an agent directly in Chat (`None`: kalypso again), with its latest run's transcript.
+fn chat_with(app: &mut App, id: Option<String>, tx: &mpsc::UnboundedSender<Msg>) {
+    let Some(id) = id else {
+        let ns = app.ns.clone();
+        if let Err(e) = app.open(ns) {
+            return app.toast(e.to_string(), true);
+        }
+        (app.page, app.mode) = (0, Mode::Insert);
+        return app.toast("Talking to kalypso.".into(), false);
+    };
+    let (st, ns, tx) = (app.state.clone(), app.ns.clone(), tx.clone());
+    tokio::spawn(async move {
+        let got = (|| {
+            let a = kalypso_lib::agent::get(&st.db, &ns, &id)?;
+            let mut events = Vec::new();
+            if let Some(run) = ipc::agent_runs(Core(&st), ns.clone(), id.clone(), Some(1))?.into_iter().next() {
+                events = ipc::agent_events(Core(&st), ns, run.id, None)?.into_iter().map(|e| (e.id, e.kind, e.text)).collect();
+            }
+            Ok::<_, kalypso_lib::error::KalypsoError>(Msg::ChatWith(Box::new(a), events))
+        })();
+        let _ = tx.send(got.unwrap_or_else(|e| Msg::Toast(e.to_string(), true)));
+    });
 }
 
 /// Open a model picker over every connected provider's models, listing them first if needed.
@@ -1378,7 +1461,7 @@ fn act(app: &mut App, out: Out, tx: &mpsc::UnboundedSender<Msg>) {
                     if start {
                         ipc::sandbox_start(Core(&st), ns.clone(), id.clone()).await?;
                     }
-                    ipc::sandbox_shell_command(Core(&st), ns, id).await
+                    ipc::sandbox_shell_command(Core(&st), ns, id, kalypso_lib::sandbox::LOGIN_SHELL.into(), true).await
                 }
                 .await;
                 let _ = tx.send(match got {
@@ -1387,6 +1470,7 @@ fn act(app: &mut App, out: Out, tx: &mpsc::UnboundedSender<Msg>) {
                 });
             });
         }
+        Out::ChatWith(id) => chat_with(app, Some(id), tx),
         Out::AgentModel(id) => {
             app.model_for = Some(id);
             pick_model(app, "agent-model", tx);
@@ -1429,7 +1513,13 @@ fn command(app: &mut App, line: &str, tx: &mpsc::UnboundedSender<Msg>) -> bool {
             Some(f) => f.hidden = false,
             None => app.toast("No question is waiting.".into(), false),
         },
-        "theme" | "ns" | "run" if rest.is_empty() => pick(app, head),
+        "theme" | "ns" | "run" | "talk" if rest.is_empty() => pick(app, head),
+        "kalypso" => chat_with(app, None, tx),
+        "talk" => match kalypso_lib::agent::list(&app.state.db, &app.ns).ok().and_then(|l| l.into_iter().find(|a| a.name == rest)) {
+            Some(a) if !a.master => chat_with(app, Some(a.id), tx),
+            _ if rest == "kalypso" => chat_with(app, None, tx),
+            _ => app.toast(format!("There is no agent called {rest}"), true),
+        },
         "model" if rest.is_empty() => pick_model(app, "model", tx),
         "model" => spawn_op(app, Op::UseModel { agent: None, model: rest.to_string() }, tx),
         "agent-model" if !rest.is_empty() => {
@@ -1633,9 +1723,22 @@ fn spawn_op(app: &mut App, op: Op, tx: &mpsc::UnboundedSender<Msg>) {
 }
 
 /// As the desktop chat sends: make kalypso if needed, start it if it's stopped, then send.
-async fn send(state: &AppState, ns: &str, text: String, tx: &mpsc::UnboundedSender<Msg>) -> kalypso_lib::error::Result<()> {
-    let m = ipc::master_ensure(Core(state), ns.into(), None).await?;
-    let _ = tx.send(Msg::Master(m.id.clone()));
+/// `to`: an agent talked to directly (c on Crew); None is kalypso.
+async fn send(
+    state: &AppState,
+    ns: &str,
+    to: Option<String>,
+    text: String,
+    tx: &mpsc::UnboundedSender<Msg>,
+) -> kalypso_lib::error::Result<()> {
+    let m = match to {
+        Some(id) => kalypso_lib::agent::get(&state.db, ns, &id)?,
+        None => {
+            let m = ipc::master_ensure(Core(state), ns.into(), None).await?;
+            let _ = tx.send(Msg::Master(m.id.clone()));
+            m
+        }
+    };
     if m.status == "paused" {
         let _ = tx.send(Msg::Toast(format!("kalypso is paused ({}). Resume it on Crew.", m.status_reason), true));
         return Ok(());

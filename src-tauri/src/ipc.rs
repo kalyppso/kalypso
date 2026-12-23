@@ -544,9 +544,9 @@ pub fn sandbox_providers(s: Core<'_>, ns: String) -> Result<Vec<ProviderInfo>> {
 }
 
 /// For the terminal app, which hands its terminal to this command.
-pub async fn sandbox_shell_command(s: Core<'_>, ns: String, id: String) -> Result<Vec<String>> {
+pub async fn sandbox_shell_command(s: Core<'_>, ns: String, id: String, script: String, tty: bool) -> Result<Vec<String>> {
     ensure_ns(&s, &ns)?;
-    crate::sandbox::shell_command(&s.db, &s.rt, &ns, &id).await
+    crate::sandbox::shell_command(&s.db, &s.rt, &ns, &id, &script, tty).await
 }
 
 #[tauri::command]

@@ -29,6 +29,8 @@ pub const COMMANDS: &[Cmd] = &[
     c("model", "<provider/model>", "change kalypso's model"),
     c("export", "", "save this conversation as Markdown"),
     c("new", "", "start a new conversation with kalypso"),
+    c("talk", "[agent]", "talk to an agent directly (a picker without a name)"),
+    c("kalypso", "", "talk to kalypso again"),
     c("task", "<title>", "add a task for the selected or first crew member"),
     c("run", "<playbook> [request]", "start a playbook"),
     c("answer", "", "show the question waiting for you"),

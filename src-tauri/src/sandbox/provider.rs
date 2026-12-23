@@ -134,9 +134,10 @@ pub trait SandboxProvider: Send + Sync + 'static {
     /// The sandbox's address on its namespace network, if it has one.
     async fn address(&self, ns: &str, id: &str) -> Result<Option<String>>;
 
-    /// The command that opens an interactive shell in the sandbox from this machine's terminal,
-    /// in /work as the agent's user. None where there's no such command (remote engines).
-    async fn shell_command(&self, _ns: &str, _id: &str) -> Option<Vec<String>> {
+    /// The command that runs `script` with `sh -c` in the sandbox from this machine's terminal,
+    /// in /work as the agent's user, with a terminal when `tty`. None where there's no such
+    /// command (remote engines).
+    async fn shell_command(&self, _ns: &str, _id: &str, _script: &str, _tty: bool) -> Option<Vec<String>> {
         None
     }
 

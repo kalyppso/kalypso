@@ -29,6 +29,27 @@ pub struct Shell {
     hist: usize,
     /// Where commands run: `cd` in the box changes it.
     cwd: Option<std::path::PathBuf>,
+    /// Set while the box runs in an agent's sandbox (ctrl-o) instead of on this machine.
+    pub inside: Option<Inside>,
+}
+
+/// An agent's sandbox the box runs in: the commands that run a script there, without and with a
+/// terminal (`SCRIPT` stands for it), and the folder the box is in.
+pub struct Inside {
+    pub name: String,
+    pub run: Vec<String>,
+    pub tty: Vec<String>,
+    pub cwd: String,
+}
+
+/// Where the script goes in [`Inside`]'s commands.
+pub const SCRIPT: &str = "\u{0}script";
+
+impl Inside {
+    fn command(&self, template: &[String], line: &str) -> Vec<String> {
+        let script = format!("cd '{}' && {line}", self.cwd.replace('\'', "'\\''"));
+        template.iter().map(|a| if a == SCRIPT { script.clone() } else { a.clone() }).collect()
+    }
 }
 
 impl Shell {
@@ -45,6 +66,36 @@ impl Shell {
         }
         self.history.push(line.to_string());
         self.hist = self.history.len();
+        if let Some(inside) = &mut self.inside {
+            if line == "cd" || line.starts_with("cd ") {
+                // Followed by the folder's name only: the next command says if it isn't there.
+                let to = line[2..].trim();
+                let next = std::path::Path::new(&inside.cwd).join(if to.is_empty() || to == "~" { "/work" } else { to });
+                let mut parts: Vec<String> = Vec::new();
+                for c in next.components() {
+                    match c {
+                        std::path::Component::ParentDir => {
+                            parts.pop();
+                        }
+                        std::path::Component::Normal(p) => parts.push(p.to_string_lossy().into()),
+                        _ => {}
+                    }
+                }
+                inside.cwd = format!("/{}", parts.join("/"));
+                return self.push(format!("$ {line}"), false);
+            }
+            if line == "clear" {
+                return self.clear();
+            }
+            if interactive(line) {
+                let _ = tx.send(Msg::RunShell(inside.command(&inside.tty, line)));
+                return self.push(format!("$ {line}"), false);
+            }
+            let argv = inside.command(&inside.run, line);
+            let mut cmd = tokio::process::Command::new(&argv[0]);
+            cmd.args(&argv[1..]);
+            return self.run(line.to_string(), cmd, tx);
+        }
         if line == "cd" || line.starts_with("cd ") {
             let to = line[2..].trim();
             let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
@@ -181,20 +232,30 @@ impl Shell {
             .collect();
         let title = match &self.running {
             Some((what, _)) => format!("{} {}", crate::SPIN[frame % crate::SPIN.len()], short(what, 50)),
-            None => "terminal".into(),
+            None => match &self.inside {
+                Some(i) => format!("in {}'s sandbox", i.name),
+                None => "terminal".into(),
+            },
         };
         let mut lines = lines;
         // The prompt sits on the last row, as in a terminal.
         while lines.len() < height {
             lines.insert(0, Line::default());
         }
-        let here = self.cwd.as_ref().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let here = match &self.inside {
+            Some(i) => i.cwd.clone(),
+            None => self.cwd.as_ref().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+        };
         lines.push(Line::from(vec![
             dim(here.clone()),
             Span::styled(" ❯ ", Style::new().fg(if focused { th().accent } else { th().faint }).bold()),
             if self.input.is_empty() && !focused { dim("ctrl-t to type here") } else { Span::from(self.input.clone()) },
         ]));
-        let keys = if focused { " esc leave · ctrl-t hide · ctrl-c stop " } else { " ctrl-t type · :kill · :clear " };
+        let keys = if focused {
+            " esc leave · ctrl-t hide · ctrl-o this machine/sandbox · ctrl-c stop "
+        } else {
+            " ctrl-t type · ctrl-o sandbox · :kill · :clear "
+        };
         let block = panel(&title, focused || self.running.is_some()).title_bottom(Line::from(dim(keys)).right_aligned());
         let inner = block.inner(area);
         f.render_widget(Paragraph::new(lines).block(block), area);

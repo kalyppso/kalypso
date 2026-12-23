@@ -517,11 +517,14 @@ pub async fn rebuild(db: &Db, rt: &Runtime, ns: &str, id: &str) -> Result<Sandbo
     get(db, ns, id)
 }
 
-/// The command that opens a shell in the sandbox from this machine's terminal.
-pub async fn shell_command(db: &Db, rt: &Runtime, ns: &str, id: &str) -> Result<Vec<String>> {
+/// A login shell, bash where there is one.
+pub const LOGIN_SHELL: &str = "command -v bash >/dev/null && exec bash -l || exec sh -l";
+
+/// The command that runs `script` in the sandbox from this machine's terminal.
+pub async fn shell_command(db: &Db, rt: &Runtime, ns: &str, id: &str, script: &str, tty: bool) -> Result<Vec<String>> {
     let rec = get(db, ns, id)?;
     provider_for(rt, &rec)?
-        .shell_command(ns, id)
+        .shell_command(ns, id, script, tty)
         .await
         .ok_or_else(|| KalypsoError::Invalid(format!("{} runs on another machine: open its shell in the desktop app", rec.name)))
 }

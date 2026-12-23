@@ -36,6 +36,8 @@ pub enum Out {
     Models(String),
     /// Pick a model for this agent (its id).
     AgentModel(String),
+    /// Talk to this agent directly in Chat.
+    ChatWith(String),
     /// Open a shell in this sandbox, starting it first when `start`.
     SandboxShell {
         id: String,
@@ -192,6 +194,7 @@ impl Crew {
             KeyCode::Char('p') if live => "pause",
             KeyCode::Char('t') if !a.master => return Out::Ask(Ask::NewTask { agent: a.id.clone() }),
             KeyCode::Char('m') => return Out::AgentModel(a.id.clone()),
+            KeyCode::Char('c') if !a.master => return Out::ChatWith(a.id.clone()),
             KeyCode::Char('r') => "restart",
             _ => return Out::None,
         };

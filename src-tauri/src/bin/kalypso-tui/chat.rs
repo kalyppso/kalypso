@@ -68,7 +68,10 @@ pub const STARTERS: [&str; 4] = [
 
 #[derive(Default)]
 pub struct Chat {
+    /// The agent chat talks to: kalypso, or one picked with :talk or c on Crew.
     pub master: Option<String>,
+    /// That agent's name when it isn't kalypso.
+    pub with: Option<String>,
     /// (kind, text): stored transcript events, as the desktop chat gets them.
     pub lines: Vec<(String, String)>,
     /// The reply being written, and the stored event it follows.
@@ -169,7 +172,7 @@ impl Chat {
                     out.push(Line::default());
                 }
                 "input" => message(&mut out, "you", th().accent2, text),
-                "text" | "result" => message(&mut out, "kalypso", th().accent, text),
+                "text" | "result" => message(&mut out, self.with.as_deref().unwrap_or("kalypso"), th().accent, text),
                 "error" => message(&mut out, "error", th().red, text),
                 // Tool calls and the like: one quiet line each, and under a file write or edit
                 // the code it puts in place, coloured, with a diff for an edit.
@@ -197,7 +200,7 @@ impl Chat {
             message(&mut out, "you", th().accent2, p);
         }
         if !self.partial.is_empty() {
-            message(&mut out, "kalypso", th().accent, &self.partial);
+            message(&mut out, self.with.as_deref().unwrap_or("kalypso"), th().accent, &self.partial);
         }
         if self.busy {
             out.extend(self.working(frame));
@@ -207,7 +210,7 @@ impl Chat {
 
     pub fn draw(&self, f: &mut ratatui::Frame, area: Rect, frame: usize, insert: bool) {
         let [chat, input] = Layout::vertical([Constraint::Min(3), Constraint::Length(3)]).areas(area);
-        if self.lines.is_empty() && self.pending.is_none() && !self.busy {
+        if self.lines.is_empty() && self.pending.is_none() && !self.busy && self.with.is_none() {
             welcome(f, chat, frame);
         } else {
             let text = Paragraph::new(self.transcript(frame))
@@ -219,7 +222,12 @@ impl Chat {
         }
         let mut prompt = vec![Span::styled("› ", Style::new().fg(th().accent))];
         if self.input.is_empty() {
-            prompt.push(dim(if insert { "Ask kalypso…" } else { "Press i to write to kalypso, : for commands" }));
+            prompt.push(dim(match (&self.with, insert) {
+                (Some(w), true) => format!("Ask {w}…  (:kalypso goes back)"),
+                (Some(w), false) => format!("Press i to write to {w}, :talk to pick another"),
+                (None, true) => "Ask kalypso…".into(),
+                (None, false) => "Press i to write to kalypso, :talk to talk to another agent".into(),
+            }));
         } else {
             prompt.push(Span::from(self.input.as_str()));
         }
@@ -268,7 +276,8 @@ pub fn message<'a>(out: &mut Vec<Line<'a>>, who: &'a str, color: Color, text: &'
     let head = match who {
         "you" => Line::from(Span::styled(" › you", Style::new().fg(color).bold())),
         "kalypso" => Line::from([vec![Span::styled(" ✻ ", Style::new().fg(color))], gradient("kalypso", true)].concat()),
-        _ => Line::from(Span::styled(format!(" ✗ {who}"), Style::new().fg(color).bold())),
+        "error" => Line::from(Span::styled(format!(" ✗ {who}"), Style::new().fg(color).bold())),
+        _ => Line::from(vec![Span::styled(" ✻ ", Style::new().fg(color)), Span::styled(who, Style::new().fg(color).bold())]),
     };
     out.push(head);
     let bar = Span::styled(" ▎ ", Style::new().fg(color));
