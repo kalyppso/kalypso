@@ -28,7 +28,7 @@ function target() {
  */
 export function unreachable(at = target(), ms = 10_000) {
   return new Promise((resolve) => {
-    const why = (e) => resolve(`This sandbox can't reach KALYPSO's gateway (${e}). On Windows with Podman, allow KALYPSO through the firewall, or turn on user-mode networking: podman machine set --user-mode-networking. Then start the agent again.`);
+    const why = (e) => resolve(`This sandbox can't reach KALYPSO's gateway (${e}). If KALYPSO was restarted on other ports (another KALYPSO app held its usual ones), make this sandbox again. On Windows with Podman, allow KALYPSO through the firewall, or turn on user-mode networking: podman machine set --user-mode-networking. Then start the agent again.`);
     const req = http.get({ ...at, path: "/_kalypso/ping" }, (res) => {
       clearTimeout(timer);
       res.resume();

@@ -291,7 +291,7 @@ pub async fn boot(dir: &std::path::Path) -> std::result::Result<AppState, Box<dy
     }
     // Networks can vanish (engine reset, manual cleanup); make sure every namespace has one.
     let gw = gateway::Gateway::new(db.clone(), vault.clone(), gateway::pricing::Pricing::load(dir)?);
-    if let Err(e) = gw.listen_tcp(gateway::DEFAULT_PORT).await {
+    if let Err(e) = gw.listen_tcp(gateway::port(0)).await {
         tracing::error!(error = %e, "model gateway could not start");
     }
     // Engines in a VM (Docker Desktop, Podman machine) reach it through a relay to this port.

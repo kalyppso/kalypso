@@ -12,6 +12,8 @@
 //!   would use one database.
 //! - `KALYPSO_NS`: the namespace to open (default the first one)
 //! - `ANTHROPIC_API_KEY`: connects Anthropic if it isn't yet
+//! - `KALYPSO_PORT_BASE`: the first of its three ports (default 47831, ten above the desktop
+//!   app's, so both run at once and microsandboxes find the ports they were made with)
 
 mod chat;
 mod code;
@@ -642,6 +644,10 @@ fn help(f: &mut ratatui::Frame, plugins: &[String]) {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tauri::async_runtime::set(tokio::runtime::Handle::current());
+    if std::env::var_os("KALYPSO_PORT_BASE").is_none() {
+        // SAFETY: first thing in main, before the core starts the threads that read it.
+        unsafe { std::env::set_var("KALYPSO_PORT_BASE", "47831") };
+    }
     let dir = data_dir();
     log_to_file(&dir.join("logs")); // Before boot: its stderr log would draw over the screen.
     println!("Starting KALYPSO ({})…", dir.display());

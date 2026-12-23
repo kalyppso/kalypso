@@ -27,8 +27,6 @@ use crate::gateway::Gateway;
 pub const RELAY_PORT: u16 = 3128;
 /// What sandboxes call the relay.
 pub const HOST: &str = "egress.kalypso";
-/// Preferred host port for VM engines; a free one is used if it is taken.
-const PORT: u16 = 47823;
 const MAX_HEAD: usize = 16 * 1024;
 const ALLOW_FOR: Duration = Duration::from_secs(10 * 60);
 const DENY_FOR: Duration = Duration::from_secs(30);
@@ -220,7 +218,7 @@ impl Egress {
 
     /// VM engines: a port on this machine's loopback, which their relays reach.
     pub async fn listen_tcp(self: &Arc<Self>) -> std::io::Result<u16> {
-        let listener = match tokio::net::TcpListener::bind(("127.0.0.1", PORT)).await {
+        let listener = match tokio::net::TcpListener::bind(("127.0.0.1", crate::gateway::port(2))).await {
             Ok(l) => l,
             Err(_) => tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?,
         };

@@ -54,6 +54,14 @@ use usage::{Format, Meter, Usage};
 
 /// Preferred port on 127.0.0.1; a free one is used if it is taken.
 pub const DEFAULT_PORT: u16 = 47821;
+
+/// KALYPSO's usual ports: the model gateway, the sandbox gateway and the egress proxy, in a row
+/// from 47821. `KALYPSO_PORT_BASE` moves the row, so a second app on this machine (the terminal
+/// app next to the desktop one) gets ports of its own that stay the same across restarts:
+/// microsandboxes keep the ports they were made with.
+pub fn port(offset: u16) -> u16 {
+    std::env::var("KALYPSO_PORT_BASE").ok().and_then(|v| v.parse::<u16>().ok()).unwrap_or(DEFAULT_PORT).saturating_add(offset)
+}
 /// The host name sandboxes use; the socket decides where it goes, not DNS.
 pub const SANDBOX_URL: &str = "http://gateway.kalypso";
 /// Where sandboxes find the gateway socket.
@@ -65,10 +73,9 @@ const MAX_CHECK: usize = 2 << 20;
 
 static SOCKET_DIR: OnceLock<PathBuf> = OnceLock::new();
 
-/// Where sandboxes on VM-backed engines (Docker Desktop, Podman machine) reach the
-/// gateway: they can't share a socket with the host, so a relay container in each
-/// namespace forwards to this port on the host (see `sandbox::oci`).
-pub const SANDBOX_PORT: u16 = 47822;
+// Sandboxes on VM-backed engines (Docker Desktop, Podman machine) reach the gateway on
+// `port(1)`: they can't share a socket with the host, so a relay container in each namespace
+// forwards to it (see `sandbox::oci`).
 /// The URL sandboxes use when they go through the relay.
 pub const RELAY_URL: &str = "http://gateway.kalypso:8080";
 static SANDBOX_TCP: OnceLock<u16> = OnceLock::new();
@@ -843,10 +850,10 @@ impl Gateway {
     pub async fn listen_sandbox_tcp(self: &Arc<Self>) -> std::io::Result<SocketAddr> {
         let listener = match std::env::var("KALYPSO_SANDBOX_GATEWAY_BIND") {
             Ok(bind) => tokio::net::TcpListener::bind(bind).await?,
-            Err(_) => match tokio::net::TcpListener::bind(("127.0.0.1", SANDBOX_PORT)).await {
+            Err(_) => match tokio::net::TcpListener::bind(("127.0.0.1", port(1))).await {
                 Ok(l) => l,
                 Err(e) => {
-                    tracing::warn!(port = SANDBOX_PORT, error = %e, "sandbox gateway port is taken, using a free one");
+                    tracing::warn!(port = port(1), error = %e, "sandbox gateway port is taken, using a free one");
                     tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?
                 }
             },
