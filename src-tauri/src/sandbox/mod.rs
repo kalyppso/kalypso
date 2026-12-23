@@ -42,8 +42,8 @@ pub struct SandboxRecord {
     pub status: String,
     pub container_id: Option<String>,
     pub created_at: String,
-    /// Debug mode: eBPF, packet capture and ptrace for its tools (see [`DEBUG_CAPS`]).
-    pub debug: bool,
+    /// Debug or pentest mode: extra capabilities for its tools (see [`Profile`]).
+    pub profile: Profile,
 }
 
 #[derive(Debug, Clone, Deserialize, TS)]
@@ -59,15 +59,85 @@ pub struct NewSandbox {
     #[serde(default)]
     #[ts(optional)]
     pub provider: Option<String>,
-    /// Debug mode (see [`DEBUG_CAPS`]); Docker and Podman on this machine only.
+    /// Debug or pentest mode (see [`Profile`]); Docker and Podman on this machine only.
     #[serde(default)]
-    #[ts(as = "Option<bool>", optional)]
-    pub debug: bool,
+    #[ts(as = "Option<Profile>", optional)]
+    pub profile: Profile,
 }
 
 /// What a debug sandbox may grant its tools through their file capabilities: eBPF and perf
 /// tracing, packet capture, and ptrace.
 pub const DEBUG_CAPS: &[&str] = &["BPF", "PERFMON", "NET_RAW", "NET_ADMIN", "SYS_PTRACE"];
+/// What a pentest sandbox may grant its tools (nmap, masscan, tcpdump): raw packets.
+pub const PENTEST_CAPS: &[&str] = &["NET_RAW", "NET_ADMIN"];
+
+/// Which extra capabilities a sandbox's tools may reach through their file capabilities. Anything
+/// but `Standard` is made only after the user says yes, and only on Docker or Podman on this machine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum Profile {
+    #[default]
+    Standard,
+    Debug,
+    Pentest,
+}
+
+impl Profile {
+    pub fn caps(self) -> &'static [&'static str] {
+        match self {
+            Profile::Standard => &[],
+            Profile::Debug => DEBUG_CAPS,
+            Profile::Pentest => PENTEST_CAPS,
+        }
+    }
+
+    pub fn is_standard(&self) -> bool {
+        *self == Profile::Standard
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Profile::Standard => "standard",
+            Profile::Debug => "debug",
+            Profile::Pentest => "pentest",
+        }
+    }
+
+    /// The image a sandbox of this profile gets when none is named.
+    pub fn image(self) -> &'static str {
+        match self {
+            Profile::Standard => crate::agent::runtime::RUNNER_IMAGE,
+            Profile::Debug => crate::agent::runtime::DEBUG_IMAGE,
+            Profile::Pentest => crate::agent::runtime::PENTEST_IMAGE,
+        }
+    }
+
+    /// What the user is told before a sandbox of this profile is made; `None` for a standard one.
+    pub fn why(self) -> Option<&'static str> {
+        match self {
+            Profile::Standard => None,
+            Profile::Debug => Some(
+                "its tools (bpftrace, perf, tcpdump, gdb, strace and the like) get eBPF, perf, packet capture and ptrace \
+                 (BPF, PERFMON, NET_RAW, NET_ADMIN, SYS_PTRACE). eBPF and perf tracing see the whole host kernel, not only this sandbox; \
+                 everything else stays locked down",
+            ),
+            Profile::Pentest => Some(
+                "its scanners (nmap, masscan, tcpdump) get raw packets and packet capture (NET_RAW, NET_ADMIN), \
+                 for authorized security testing of targets you own or may test. Only test what you are allowed to; \
+                 everything else stays locked down",
+            ),
+        }
+    }
+
+    fn parse(s: &str) -> Profile {
+        match s {
+            "debug" => Profile::Debug,
+            "pentest" => Profile::Pentest,
+            _ => Profile::Standard,
+        }
+    }
+}
 
 /// A sandbox changed state in its backend, whoever caused it.
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
@@ -304,7 +374,7 @@ impl Runtime {
 pub fn list(db: &Db, ns: &str) -> Result<Vec<SandboxRecord>> {
     db.with(|c| {
         let mut st = c.prepare(
-            "SELECT id, ns, name, runtime, image, cpu, mem_mb, network, status, container_id, created_at, debug
+            "SELECT id, ns, name, runtime, image, cpu, mem_mb, network, status, container_id, created_at, profile
              FROM sandboxes WHERE ns = ?1 ORDER BY created_at, name",
         )?;
         let rows = st.query_map([ns], row_to_record)?;
@@ -325,7 +395,7 @@ fn row_to_record(r: &rusqlite::Row) -> rusqlite::Result<SandboxRecord> {
         status: r.get(8)?,
         container_id: r.get(9)?,
         created_at: r.get(10)?,
-        debug: r.get(11)?,
+        profile: Profile::parse(&r.get::<_, String>(11)?),
     })
 }
 
@@ -334,7 +404,7 @@ pub fn get(db: &Db, ns: &str, id: &str) -> Result<SandboxRecord> {
     let rec = db
         .with(|c| {
             Ok(c.query_row(
-                "SELECT id, ns, name, runtime, image, cpu, mem_mb, network, status, container_id, created_at, debug FROM sandboxes WHERE id = ?1",
+                "SELECT id, ns, name, runtime, image, cpu, mem_mb, network, status, container_id, created_at, profile FROM sandboxes WHERE id = ?1",
                 [id],
                 row_to_record,
             )
@@ -392,14 +462,18 @@ pub async fn create(db: &Db, rt: &Runtime, ns: &str, mut spec: NewSandbox) -> Re
     if !info.network_modes.contains(&spec.network) {
         return Err(KalypsoError::Invalid(format!("{} sandboxes don't support the {} network mode", info.label, spec.network)));
     }
-    if spec.debug && (info.isolation != "container" || info.remote) {
-        return Err(KalypsoError::Invalid(format!("debug sandboxes need Docker or Podman on this machine, not {}", info.label)));
+    if spec.profile != Profile::Standard && (info.isolation != "container" || info.remote) {
+        return Err(KalypsoError::Invalid(format!(
+            "{} sandboxes need Docker or Podman on this machine, not {}",
+            spec.profile.as_str(),
+            info.label
+        )));
     }
     let id = new_id("sb");
     db.with(|c| {
         c.execute(
-            "INSERT INTO sandboxes (id, ns, name, runtime, image, cpu, mem_mb, network, status, debug) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'creating', ?9)",
-            (&id, ns, &spec.name, &info.kind, &spec.image, spec.cpu, spec.mem_mb, &spec.network, spec.debug),
+            "INSERT INTO sandboxes (id, ns, name, runtime, image, cpu, mem_mb, network, status, profile) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'creating', ?9)",
+            (&id, ns, &spec.name, &info.kind, &spec.image, spec.cpu, spec.mem_mb, &spec.network, spec.profile.as_str()),
         )
         .map_err(|e| match e {
             rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::ConstraintViolation => KalypsoError::Conflict(format!("sandbox {}", spec.name)),
@@ -692,7 +766,7 @@ pub(crate) mod tests {
             mem_mb: 256,
             network: "namespace".into(),
             provider: None,
-            debug: false,
+            profile: Profile::Standard,
         }
     }
 
@@ -852,10 +926,12 @@ pub(crate) mod tests {
         assert!(list(&db, "lab").unwrap().is_empty());
         assert!(fake.boxes.lock().unwrap().is_empty());
 
-        // Debug mode is for Docker and Podman on this machine only.
-        let debug = NewSandbox { network: "isolated".into(), debug: true, ..spec("dbg") };
-        assert_eq!(create(&db, &rt, "lab", debug).await.unwrap_err().code(), "invalid");
-        assert!(list(&db, "lab").unwrap().is_empty());
+        // Debug and pentest modes are for Docker and Podman on this machine only.
+        for profile in [Profile::Debug, Profile::Pentest] {
+            let elevated = NewSandbox { network: "isolated".into(), profile, ..spec("dbg") };
+            assert_eq!(create(&db, &rt, "lab", elevated).await.unwrap_err().code(), "invalid");
+            assert!(list(&db, "lab").unwrap().is_empty());
+        }
 
         // Asking for a provider that isn't installed is a clear error.
         let other = NewSandbox { provider: Some("e2b".into()), ..spec("x") };

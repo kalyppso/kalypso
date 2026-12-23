@@ -1295,7 +1295,7 @@ async fn a_preset_is_set_up_on_one_yes_with_undo_on_each_change() {
 }
 
 #[tokio::test]
-async fn kx_asks_before_a_debug_sandbox_and_only_docker_or_podman_makes_one() {
+async fn kx_asks_before_a_debug_or_pentest_sandbox_and_only_docker_or_podman_makes_one() {
     let db = Arc::new(Db::open_in_memory().unwrap());
     db.with(|c| Ok(c.execute_batch("INSERT INTO namespaces (id, name) VALUES ('work','work');")?)).unwrap();
     let vault = Arc::new(Vault::ephemeral());
@@ -1334,27 +1334,41 @@ async fn kx_asks_before_a_debug_sandbox_and_only_docker_or_podman_makes_one() {
     let base = format!("http://{}/_kalypso/kx", l.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
     let http = reqwest::Client::new();
-    let body = serde_json::json!({ "name": "dbg", "network": "isolated", "debug": true });
-    let run = || http.post(format!("{base}/sandbox.create")).bearer_auth(&key).json(&body).send();
-    let made = || crate::sandbox::list(&db, "work").unwrap().iter().any(|s| s.name == "dbg");
+    let made = |name: &str| crate::sandbox::list(&db, "work").unwrap().iter().any(|s| s.name == name);
 
-    // Always asked, naming the capabilities. A no changes nothing.
-    let pending = tokio::spawn(run());
-    let req = asks.recv().await.unwrap();
-    assert_eq!(req.action, "create debug sandbox dbg");
-    assert!(req.reason.contains("SYS_PTRACE") && req.reason.contains("whole host kernel"), "{}", req.reason);
-    gw.approvals.decide("work", &req.id, false, false).unwrap();
-    assert_eq!(pending.await.unwrap().unwrap().status(), 403);
-    assert!(!made());
+    // (flag, name, what the ask must name, what it must not)
+    let modes = [
+        ("debug", "dbg", &["SYS_PTRACE", "whole host kernel"][..], &[][..]),
+        ("pentest", "pt", &["NET_RAW", "NET_ADMIN", "authorized"][..], &["SYS_PTRACE", "BPF"][..]),
+    ];
+    for (flag, name, names, never) in modes {
+        let body = serde_json::json!({ "name": name, "network": "isolated", flag: true });
+        let run = || http.post(format!("{base}/sandbox.create")).bearer_auth(&key).json(&body).send();
 
-    // A yes on an engine that isn't Docker or Podman is still refused.
-    let pending = tokio::spawn(run());
-    let req = asks.recv().await.unwrap();
-    gw.approvals.decide("work", &req.id, true, false).unwrap();
-    let r = pending.await.unwrap().unwrap();
+        // Always asked, naming the capabilities. A no changes nothing.
+        let pending = tokio::spawn(run());
+        let req = asks.recv().await.unwrap();
+        assert_eq!(req.action, format!("create {flag} sandbox {name}"));
+        assert!(names.iter().all(|n| req.reason.contains(n)) && !never.iter().any(|n| req.reason.contains(n)), "{}", req.reason);
+        gw.approvals.decide("work", &req.id, false, false).unwrap();
+        assert_eq!(pending.await.unwrap().unwrap().status(), 403);
+        assert!(!made(name));
+
+        // A yes on an engine that isn't Docker or Podman is still refused.
+        let pending = tokio::spawn(run());
+        let req = asks.recv().await.unwrap();
+        gw.approvals.decide("work", &req.id, true, false).unwrap();
+        let r = pending.await.unwrap().unwrap();
+        assert_eq!(r.status(), 400);
+        assert!(r.text().await.unwrap().contains("Docker or Podman"));
+        assert!(!made(name));
+    }
+
+    // Both at once is refused before anything is asked.
+    let both = serde_json::json!({ "name": "both", "network": "isolated", "debug": true, "pentest": true });
+    let r = http.post(format!("{base}/sandbox.create")).bearer_auth(&key).json(&both).send().await.unwrap();
     assert_eq!(r.status(), 400);
-    assert!(r.text().await.unwrap().contains("Docker or Podman"));
-    assert!(!made());
+    assert!(asks.try_recv().is_err() && !made("both"));
 }
 
 #[tokio::test]

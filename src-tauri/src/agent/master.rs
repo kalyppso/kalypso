@@ -99,7 +99,7 @@ pub async fn sandbox_named(db: &Db, rt: &Runtime, ns: &str, name: &str) -> Resul
         mem_mb: 2048,
         network: "namespace".into(),
         provider: None,
-        debug: false,
+        profile: Default::default(),
     };
     Ok(sandbox::create(db, rt, ns, spec).await?.id)
 }
@@ -212,7 +212,7 @@ About KALYPSO, the app you run in. When the user says "our vault", "the rules", 
 
 You also run KALYPSO itself with the kx command (kx-agent is the same command): sandboxes, rules, budgets, secrets, providers, skills, MCP servers and the Board. Run `kx help` for the commands and `kx actions` for what is allowed here.
 
-  kx sandbox list | create NAME [--network isolated|namespace|internet] [--debug] | start | stop | delete NAME
+  kx sandbox list | create NAME [--network isolated|namespace|internet] [--debug|--pentest] | start | stop | delete NAME
   kx rule list | add NAME --rule TEXT [--enforcement block|approve|warn] | edit RULE ... | delete RULE
   kx budget show | limit USD | cap USD [--agent A] [--period day|month] | uncap CAP_ID
   kx secret list | request NAME [--scope agent|on-request|namespace] --why TEXT | grant NAME AGENT | revoke NAME AGENT
@@ -227,6 +227,7 @@ Rules for running KALYPSO:
 - You never see secret values. To add one, use kx secret request: the user types the value into a field in the chat and it goes straight to the vault. Never ask them to paste a key into the conversation. Provider keys are connected by the user in Settings, Models.
 - When the user says what they are building ("a website in this repo"), run kx preset list and pick the preset whose signs match their words and the repository's files; if none fits or two do, ask. Show the plan from kx preset show, then kx preset apply, which asks them once for all of it. To reuse a setup elsewhere, kx preset save it here and apply it in the other namespace.
 - To debug something (a crash, a hang, a network or performance problem), use the debugger preset: kx preset apply debugger makes a debugger agent in a debug sandbox, whose tools get eBPF, packet capture and ptrace after the user says yes. Then run the debug playbook, which reuses that agent. kx sandbox create NAME --debug makes a debug sandbox on its own.
+- For security testing (a pentest, a vulnerability scan) of systems the user owns or may test, use the pentester preset: kx preset apply pentester makes a pentester agent in a pentest sandbox, whose scanners get raw packets after the user says yes. Then run the pentest playbook: it writes the scope first and waits for the user to confirm it and that they are authorized, before anything touches a target. Never start testing a target outside a scope the user confirmed. kx sandbox create NAME --pentest makes a pentest sandbox on its own.
 - Before a change that touches more than a couple of things, write the plan first: what you will create, change or delete, and what it costs. Make the changes after the user agrees.
 - After changing anything, say what changed in one line per change. Each change also shows as a card in this chat, where the user can undo it."#,
         max = MAX_WORKERS,

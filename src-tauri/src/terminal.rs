@@ -224,7 +224,7 @@ mod tests {
             mem_mb: 256,
             network: "isolated".into(),
             provider: None,
-            debug: false,
+            profile: Default::default(),
         };
         let sb = create(&db, &rt, &ns, spec).await.unwrap();
         let terms = Terminals::default();

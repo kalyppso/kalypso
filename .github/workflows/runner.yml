@@ -1,12 +1,13 @@
 name: Agent runner image
 
 # Publishes ghcr.io/kalyppso/agent-runner, the sandbox image Claude Agent SDK agents
-# run in, then ghcr.io/kalyppso/agent-debug, the same with a debugging toolkit, built
-# FROM it. CI builds and tests the runner on every pull request (see ci.yml); this pushes both.
+# run in, then ghcr.io/kalyppso/agent-debug, the same with a debugging toolkit, and
+# ghcr.io/kalyppso/agent-pentest, the same with security assessment tools, both built FROM it.
+# CI builds and tests the runner on every pull request (see ci.yml); this pushes all three.
 on:
   push:
     branches: [main]
-    paths: ["runner/agent-sdk/**", "runner/debug/**", ".github/workflows/runner.yml"]
+    paths: ["runner/agent-sdk/**", "runner/debug/**", "runner/pentest/**", ".github/workflows/runner.yml"]
     tags: ["v*"]
   workflow_dispatch:
 
@@ -54,3 +55,16 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.debug-tags.outputs.tags }}
+      - id: pentest-tags
+        run: |
+          tags="ghcr.io/kalyppso/agent-pentest:latest,ghcr.io/kalyppso/agent-pentest:sha-${GITHUB_SHA::7}"
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then tags="$tags,ghcr.io/kalyppso/agent-pentest:${GITHUB_REF_NAME#v}"; fi
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+      - uses: docker/build-push-action@v6
+        with:
+          context: runner/pentest
+          file: runner/pentest/Containerfile
+          build-args: BASE=${{ steps.debug-tags.outputs.base }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.pentest-tags.outputs.tags }}

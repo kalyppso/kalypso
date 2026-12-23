@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::agent::master;
 use crate::error::{KalypsoError, Result};
 use crate::policy::{self, Spec};
-use crate::sandbox::{self, NewSandbox};
+use crate::sandbox::{self, NewSandbox, Profile};
 use crate::store::Db;
 use crate::{agent, budget, mcp, prompts, skills};
 
@@ -49,9 +49,9 @@ pub struct PresetSandbox {
     pub cpu: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_mb: Option<i64>,
-    /// A debug sandbox (see `sandbox::DEBUG_CAPS`), on the debug image unless `image` says otherwise.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub debug: bool,
+    /// A debug or pentest sandbox (see `sandbox::Profile`), on its profile's image unless `image` says otherwise.
+    #[serde(default, skip_serializing_if = "Profile::is_standard")]
+    pub profile: Profile,
 }
 
 fn namespace() -> String {
@@ -217,16 +217,12 @@ pub fn validate(p: &Preset) -> Result<()> {
 pub fn new_sandbox(s: &PresetSandbox) -> NewSandbox {
     NewSandbox {
         name: s.name.trim().to_string(),
-        image: s
-            .image
-            .clone()
-            .filter(|i| !i.trim().is_empty())
-            .unwrap_or_else(|| if s.debug { agent::runtime::DEBUG_IMAGE } else { agent::runtime::RUNNER_IMAGE }.into()),
+        image: s.image.clone().filter(|i| !i.trim().is_empty()).unwrap_or_else(|| s.profile.image().into()),
         cpu: s.cpu.unwrap_or(2.0),
         mem_mb: s.mem_mb.unwrap_or(2048),
         network: s.network.clone(),
         provider: None,
-        debug: s.debug,
+        profile: s.profile,
     }
 }
 
@@ -264,7 +260,7 @@ pub fn snapshot(db: &Db, ns: &str, name: &str, description: &str) -> Result<Pres
             image: Some(s.image.clone()).filter(|i| i != agent::runtime::RUNNER_IMAGE),
             cpu: Some(s.cpu),
             mem_mb: Some(s.mem_mb),
-            debug: s.debug,
+            profile: s.profile,
         })
         .collect();
     // Assignments by crew name; servers and skills for every agent come with the namespace.
@@ -375,12 +371,12 @@ pub fn plan(db: &Db, ns: &str, own_sandbox: Option<&str>, p: &Preset) -> Result<
                 new_boxes += 1;
                 let widens: Vec<String> = [
                     (s.network == "internet").then(|| format!("agents in {} can reach hosts outside KALYPSO", s.name)),
-                    s.debug.then(|| format!("{} is a debug sandbox: {}", s.name, crate::gateway::kx::DEBUG_WHY)),
+                    s.profile.why().map(|why| format!("{} is a {} sandbox: {why}", s.name, s.profile.as_str())),
                 ]
                 .into_iter()
                 .flatten()
                 .collect();
-                let mode = if s.debug { format!("{}, debug", s.network) } else { s.network.clone() };
+                let mode = if s.profile.is_standard() { s.network.clone() } else { format!("{}, {}", s.network, s.profile.as_str()) };
                 plan.steps.push(step(
                     Op::Sandbox(s.clone()),
                     format!("create sandbox {} ({mode})", s.name),
@@ -537,12 +533,30 @@ mod tests {
     }
 
     #[test]
+    fn the_pentester_preset_makes_a_pentest_sandbox_on_the_pentest_image_with_raw_packets_only() {
+        let db = db();
+        let p = get(&db, "pentester").unwrap();
+        assert_eq!(p.sandboxes.len(), 1);
+        let s = &p.sandboxes[0];
+        let spec = new_sandbox(s);
+        assert!(spec.profile == Profile::Pentest && spec.image == agent::runtime::PENTEST_IMAGE);
+        assert_eq!(spec.network, "internet");
+        assert_eq!(spec.profile.caps(), ["NET_RAW", "NET_ADMIN"]);
+        let plan = plan(&db, "work", None, &p).unwrap();
+        let step = plan.steps.iter().find(|st| matches!(&st.op, Op::Sandbox(_))).unwrap();
+        assert!(step.what.contains("pentest"), "{}", step.what);
+        let widens = step.widens.as_deref().unwrap_or_default();
+        assert!(widens.contains("NET_RAW") && widens.contains("NET_ADMIN") && widens.contains("outside KALYPSO"), "{step:?}");
+        assert!(!widens.contains("SYS_PTRACE") && !widens.contains("BPF"), "{step:?}");
+    }
+
+    #[test]
     fn the_debugger_preset_makes_a_debug_sandbox_on_the_debug_image_and_says_so() {
         let db = db();
         let p = get(&db, "debugger").unwrap();
         let s = &p.sandboxes[0];
         let spec = new_sandbox(s);
-        assert!(spec.debug && spec.image == agent::runtime::DEBUG_IMAGE);
+        assert!(spec.profile == Profile::Debug && spec.image == agent::runtime::DEBUG_IMAGE);
         let plan = plan(&db, "work", None, &p).unwrap();
         let step = plan.steps.iter().find(|st| matches!(&st.op, Op::Sandbox(_))).unwrap();
         assert!(step.what.contains("debug"), "{}", step.what);

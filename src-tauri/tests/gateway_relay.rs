@@ -56,7 +56,7 @@ async fn vm_engines_reach_the_gateway_through_the_relay() {
         mem_mb: 1024,
         network: "isolated".into(),
         provider: None,
-        debug: false,
+        profile: Default::default(),
     };
     let sb = sandbox::create(&db, &rt, &ns, spec("relayed")).await.unwrap();
     let other = sandbox::create(&db, &rt, &ns, spec("neighbour")).await.unwrap();

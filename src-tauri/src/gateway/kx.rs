@@ -36,7 +36,7 @@ use crate::agent::{self, AgentPatch, AgentRecord};
 use crate::kx_changes::Undo;
 use crate::policy::{self, Answer, ApprovalRequest, Policy, Spec};
 use crate::presets::{self, Op, Preset};
-use crate::sandbox::{self, NewSandbox, SandboxRecord};
+use crate::sandbox::{self, NewSandbox, Profile, SandboxRecord};
 use crate::vault::SecretMeta;
 use crate::{budget, mcp, ops, providers, skills, task};
 
@@ -78,9 +78,10 @@ const ACTIONS: &[Action] = &[
     Action("kx plan …", "plans: work the user follows on the Board (see kx help)", Asks::Never),
     Action("kx sandbox list", "sandboxes, their state, network and agents", Asks::Never),
     Action(
-        "kx sandbox create NAME [--network isolated|namespace|internet] [--image I] [--cpu N] [--mem MB] [--debug]",
-        "a new sandbox (created stopped); --debug adds eBPF, packet capture and ptrace, on the debug image",
-        Asks::When("its network is internet, or it is a debug sandbox"),
+        "kx sandbox create NAME [--network isolated|namespace|internet] [--image I] [--cpu N] [--mem MB] [--debug|--pentest]",
+        "a new sandbox (created stopped); --debug adds eBPF, packet capture and ptrace, on the debug image; \
+         --pentest adds raw packets, on the pentest image",
+        Asks::When("its network is internet, or it is a debug or pentest sandbox"),
     ),
     Action("kx sandbox start|stop NAME", "start or stop a sandbox and its agents", Asks::Never),
     Action("kx sandbox delete NAME", "remove a sandbox and its files", Asks::Always),
@@ -507,11 +508,13 @@ struct SandboxNew {
     mem_mb: Option<i64>,
     #[serde(default)]
     debug: bool,
+    #[serde(default)]
+    pentest: bool,
 }
 
 fn sandbox_view(s: &SandboxRecord, agents: &[AgentRecord]) -> Value {
     let inside: Vec<&str> = agents.iter().filter(|a| a.sandbox_id.as_deref() == Some(s.id.as_str())).map(|a| a.name.as_str()).collect();
-    json!({ "name": s.name, "status": s.status, "network": s.network, "image": s.image, "cpu": s.cpu, "mem_mb": s.mem_mb, "debug": s.debug, "agents": inside })
+    json!({ "name": s.name, "status": s.status, "network": s.network, "image": s.image, "cpu": s.cpu, "mem_mb": s.mem_mb, "profile": s.profile, "agents": inside })
 }
 
 fn sandbox_list(cx: &Kx) -> Out {
@@ -520,24 +523,21 @@ fn sandbox_list(cx: &Kx) -> Out {
     Ok(json!(all.iter().map(|s| sandbox_view(s, &agents)).collect::<Vec<_>>()))
 }
 
-/// What the user is told before a debug sandbox is made.
-pub(crate) const DEBUG_WHY: &str =
-    "its tools (bpftrace, perf, tcpdump, gdb, strace and the like) get eBPF, perf, packet capture and ptrace \
-     (BPF, PERFMON, NET_RAW, NET_ADMIN, SYS_PTRACE). eBPF and perf tracing see the whole host kernel, not only this sandbox; \
-     everything else stays locked down";
-
 async fn sandbox_create(cx: &Kx, req: SandboxNew) -> Out {
+    let profile = match (req.debug, req.pentest) {
+        (true, true) => return Err(fail(StatusCode::BAD_REQUEST, "a sandbox is either --debug or --pentest, not both")),
+        (true, false) => Profile::Debug,
+        (false, true) => Profile::Pentest,
+        (false, false) => Profile::Standard,
+    };
     let spec = NewSandbox {
         name: req.name.trim().to_string(),
-        image: req
-            .image
-            .filter(|i| !i.trim().is_empty())
-            .unwrap_or_else(|| if req.debug { agent::runtime::DEBUG_IMAGE } else { agent::runtime::RUNNER_IMAGE }.into()),
+        image: req.image.filter(|i| !i.trim().is_empty()).unwrap_or_else(|| profile.image().into()),
         cpu: req.cpu.unwrap_or(2.0),
         mem_mb: req.mem_mb.unwrap_or(2048),
         network: req.network.unwrap_or_else(|| "namespace".into()),
         provider: None,
-        debug: req.debug,
+        profile,
     };
     sandbox::validate(&spec).map_err(error)?;
     let existing = sandbox::list(&cx.gw.db, cx.ns()).map_err(error)?;
@@ -558,8 +558,8 @@ async fn sandbox_create(cx: &Kx, req: SandboxNew) -> Out {
         )
         .await?;
     }
-    if spec.debug {
-        cx.ask(&format!("create debug sandbox {}", spec.name), DEBUG_WHY).await?;
+    if let Some(why) = spec.profile.why() {
+        cx.ask(&format!("create {} sandbox {}", spec.profile.as_str(), spec.name), why).await?;
     }
     let sb = sandbox::create(&cx.gw.db, &rt, cx.ns(), spec).await.map_err(error)?;
     let what = format!("{} ({})", sb.name, sb.network);

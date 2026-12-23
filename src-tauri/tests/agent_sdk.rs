@@ -40,7 +40,15 @@ async fn an_sdk_agent_completes_a_task_in_its_sandbox_within_policy() {
     let gw = Gateway::new(db.clone(), vault.clone(), Pricing::builtin());
     gw.listen_unix(std::env::temp_dir().join(format!("kx-sdk-{}", std::process::id()))).await.unwrap();
 
-    let spec = NewSandbox { name: "sdk".into(), image, cpu: 1.0, mem_mb: 1024, network: "isolated".into(), provider: None, debug: false };
+    let spec = NewSandbox {
+        name: "sdk".into(),
+        image,
+        cpu: 1.0,
+        mem_mb: 1024,
+        network: "isolated".into(),
+        provider: None,
+        profile: Default::default(),
+    };
     let sb = sandbox::create(&db, &rt, &ns, spec).await.unwrap();
     let new = NewAgent {
         name: "builder".into(),

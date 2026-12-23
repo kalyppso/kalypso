@@ -589,7 +589,7 @@ mod tests {
             mem_mb: 256,
             network: "isolated".into(),
             provider: None,
-            debug: false,
+            profile: Default::default(),
         };
         let sb = sandbox::create(&db, &rt, &ns, spec).await.unwrap().id;
         let sup = Supervisor::with_backoff(db.clone(), vault, rt.clone(), Duration::from_millis(50));

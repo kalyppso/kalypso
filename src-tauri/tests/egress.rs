@@ -55,7 +55,7 @@ async fn internet_sandboxes_go_out_only_through_the_proxy() {
         mem_mb: 256,
         network: "internet".into(),
         provider: None,
-        debug: false,
+        profile: Default::default(),
     };
     let sb = sandbox::create(&db, &rt, &ns, spec).await.unwrap();
     sandbox::start(&db, &rt, &ns, &sb.id).await.unwrap();
