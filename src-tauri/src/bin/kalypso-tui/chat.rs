@@ -2,7 +2,7 @@
 
 use kalypso_lib::events;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Padding, Paragraph, Wrap};
 use serde_json::Value;
@@ -297,14 +297,67 @@ pub fn message<'a>(out: &mut Vec<Line<'a>>, who: &'a str, color: Color, text: &'
             out.push(Line::from(spans).style(style));
             continue;
         }
-        let body = if let Some(h) = l.strip_prefix("# ").or_else(|| l.strip_prefix("## ")).or_else(|| l.strip_prefix("### ")) {
-            Span::styled(h, Style::new().add_modifier(Modifier::BOLD))
-        } else if let Some(b) = l.strip_prefix("- ").or_else(|| l.strip_prefix("* ")) {
-            Span::from(format!("• {b}"))
+        let indent = &l[..l.len() - l.trim_start().len()];
+        let t = l.trim_start();
+        let mut spans = vec![bar.clone(), Span::from(indent.to_string())];
+        if let Some(h) = t.strip_prefix("# ").or_else(|| t.strip_prefix("## ")).or_else(|| t.strip_prefix("### ")) {
+            spans.extend(inline(h).into_iter().map(|s| s.bold()));
+        } else if let Some(b) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
+            spans.push(Span::styled("• ", Style::new().fg(th().dim)));
+            spans.extend(inline(b));
         } else {
-            Span::from(l)
-        };
-        out.push(Line::from(vec![bar.clone(), body]).style(band));
+            spans.extend(inline(t));
+        }
+        out.push(Line::from(spans).style(band));
     }
     out.push(Line::default());
+}
+
+/// Markdown inside a line: **bold**, *italic* or _italic_, and `code`. Marks that don't close
+/// stay as they are.
+pub fn inline(l: &str) -> Vec<Span<'static>> {
+    let mut out = Vec::new();
+    let mut rest = l;
+    let mut plain = String::new();
+    while let Some(c) = rest.chars().next() {
+        let mark = if rest.starts_with("**") {
+            "**"
+        } else if matches!(c, '`' | '*' | '_') {
+            &rest[..1]
+        } else {
+            ""
+        };
+        // `_` only at a word's edge, so snake_case names stay whole.
+        let edge = mark != "_" || plain.is_empty() || plain.ends_with(|ch: char| !ch.is_alphanumeric());
+        if let Some(end) = (!mark.is_empty() && edge).then(|| rest[mark.len()..].find(mark)).flatten().filter(|&e| e > 0) {
+            let inner = &rest[mark.len()..mark.len() + end];
+            if !plain.is_empty() {
+                out.push(Span::from(std::mem::take(&mut plain)));
+            }
+            out.push(match mark {
+                "**" => Span::styled(inner.to_string(), Style::new().bold()),
+                "`" => Span::styled(inner.to_string(), Style::new().fg(th().accent2).bg(th().raised)),
+                _ => Span::styled(inner.to_string(), Style::new().italic()),
+            });
+            rest = &rest[mark.len() * 2 + end..];
+            continue;
+        }
+        plain.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    if !plain.is_empty() {
+        out.push(Span::from(plain));
+    }
+    out
+}
+
+#[cfg(test)]
+mod inline_tests {
+    #[test]
+    fn bold_italic_and_code() {
+        let text = |l| super::inline(l).iter().map(|s| s.content.to_string()).collect::<Vec<_>>();
+        assert_eq!(text("1. **Testing** window *now* in `scope.md`"), ["1. ", "Testing", " window ", "now", " in ", "scope.md"]);
+        assert_eq!(text("snake_case_name and 2 * 3"), ["snake_case_name and 2 * 3"]);
+        assert_eq!(text("an **open mark"), ["an **open mark"]);
+    }
 }

@@ -35,6 +35,12 @@ export function toolCall(name, input = {}) {
   }
 }
 
+/** How agents ask the user and show their work: the form and the Proofs page, not plain text. */
+export const ASK_AND_PROVE = [
+  "When you need the user to decide something (a choice, a scope, a limit, an approval), ask with kx-ask instead of listing questions in your reply: it shows them as a form with options to pick and waits for the answers. One to four questions per call, each with a short header (16 characters at most) and two to four options, your recommendation first and marked (Recommended); the user can always write their own. For example: kx-ask '{\"questions\":[{\"header\":\"Rate limit\",\"question\":\"How fast may active scans go?\",\"options\":[{\"label\":\"10 req/s per IP (Recommended)\",\"description\":\"gentle on production\"},{\"label\":\"50 req/s per IP\",\"description\":\"faster, noisier\"}]}]}'. Run it with a 10 minute timeout; if it exits 4, run the kx-ask --wait command it prints. Ask only what you can't decide yourself.",
+  "Show that your work works with kx-proof: kx-proof run \"what it shows\" -- <command> runs the command and keeps its output as proof the user sees on the Proofs page; kx-proof note \"what it is\" --link URL keeps a link (a pull request, a deploy).",
+].join("\n");
+
 /** Lines of a file write or edit shown under its tool line, so the user sees what changes. */
 const SHOWN = 60;
 
@@ -82,6 +88,7 @@ export function instructions(env = process.env) {
     `You are ${env.KALYPSO_AGENT || "an agent"}, running inside a KALYPSO sandbox. Your working directory is ${workDir}.`,
     "KALYPSO checks every tool call against the workspace's policies. If a call is blocked, the reason says why: do not try to get around it, find another way or explain what you need.",
     "Secrets reach you as files in /run/kalypso/secrets/, one per secret, named after it, not as environment variables: use one in a command by reading its file, for example TOKEN=$(cat /run/kalypso/secrets/NAME). Never print, echo or copy a secret's value into a reply, a log or a file. If you're asked to show one, say values stay hidden and offer how to use it instead. Secrets marked on-request aren't in your sandbox at all: run a command that needs one with kx-secret run NAME --purpose \"why\" -- <command>; KALYPSO runs it (after approval if needed) and hides the value in its output.",
+  ASK_AND_PROVE,
   "Your namespace's servers are not reachable from here directly. See them with kx-server list, and run a command on one with kx-server run NAME -- <command>: KALYPSO checks its policies and may ask the user first, then prints the output.",
     "Never answer with a bare refusal. If you can't or shouldn't do something, say why in one sentence and what you can do instead, then keep helping: one thing you decline doesn't change how you answer anything else.",
     ...(repoNotes || []),
