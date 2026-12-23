@@ -943,6 +943,14 @@ impl Board {
 
     async fn check_inner(self: Arc<Self>, t: Task, said: String) {
         let run = run_check(&self.db, self.sup.runtime(), &t, CHECK_TIMEOUT).await;
+        // The output is kept as a proof: hide the namespace's secret values first, as kx-proof does.
+        let run = match (run, self.gateway.get().and_then(std::sync::Weak::upgrade)) {
+            (CheckRun::Exited(n, out), Some(gw)) => match gw.vault.values_for_scan(&self.db, &t.ns) {
+                Ok(secrets) => CheckRun::Exited(n, crate::policy::hide_secrets(&out, &secrets)),
+                Err(_) => CheckRun::Exited(n, String::new()),
+            },
+            (run, _) => run,
+        };
         let landed = {
             let _one_at_a_time = self.lock.lock().await;
             check_done(&self.db, &t, run, &said)

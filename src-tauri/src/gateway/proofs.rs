@@ -81,9 +81,15 @@ pub async fn give(State(gw): State<Arc<Gateway>>, headers: HeaderMap, body: Byte
             link: &req.link,
         };
         return match crate::proofs::add(&gw.db, p) {
-            Ok(id) => Json(serde_json::json!({ "id": id })).into_response(),
+            Ok(id) => {
+                shown(&gw, &ns);
+                Json(serde_json::json!({ "id": id })).into_response()
+            }
             Err(e) => refuse(StatusCode::BAD_REQUEST, e.to_string()),
         };
+    }
+    if let Err(e) = crate::proofs::check(&req.title, &req.link) {
+        return refuse(StatusCode::BAD_REQUEST, e.to_string());
     }
     if command.len() > MAX_COMMAND {
         return refuse(StatusCode::BAD_REQUEST, format!("the command must be at most {MAX_COMMAND} characters"));
@@ -115,7 +121,17 @@ pub async fn give(State(gw): State<Arc<Gateway>>, headers: HeaderMap, body: Byte
         link: &req.link,
     };
     match crate::proofs::add(&gw.db, p) {
-        Ok(id) => Json(serde_json::json!({ "id": id, "exit": exit, "output": output })).into_response(),
+        Ok(id) => {
+            shown(&gw, &ns);
+            Json(serde_json::json!({ "id": id, "exit": exit, "output": output })).into_response()
+        }
         Err(e) => refuse(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+/// Tell whoever shows the board (the Proofs page listens to it) that something new is there.
+fn shown(gw: &super::Gateway, ns: &str) {
+    if let Some(b) = gw.board.get() {
+        b.changed(ns);
     }
 }

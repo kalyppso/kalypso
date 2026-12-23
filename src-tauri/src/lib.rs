@@ -29,6 +29,7 @@ pub mod presets;
 pub mod prompts;
 pub mod proofs;
 pub mod providers;
+pub mod questions;
 pub mod repo;
 pub mod sandbox;
 pub mod server;

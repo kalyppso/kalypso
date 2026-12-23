@@ -57,15 +57,22 @@ pub struct NewProof<'a> {
     pub link: &'a str,
 }
 
-pub fn add(db: &Db, p: NewProof) -> Result<i64> {
-    let title = p.title.trim();
+/// Check a proof's title and link, before anything is run for it.
+pub fn check(title: &str, link: &str) -> Result<()> {
+    let title = title.trim();
     if title.is_empty() || title.chars().count() > MAX_TITLE {
         return Err(KalypsoError::Invalid(format!("a proof needs a title of 1 to {MAX_TITLE} characters")));
     }
-    let link = p.link.trim();
+    let link = link.trim();
     if !link.is_empty() && (link.len() > MAX_LINK || !(link.starts_with("https://") || link.starts_with("http://"))) {
         return Err(KalypsoError::Invalid("a proof's link must be an http(s) address".into()));
     }
+    Ok(())
+}
+
+pub fn add(db: &Db, p: NewProof) -> Result<i64> {
+    check(p.title, p.link)?;
+    let (title, link) = (p.title.trim(), p.link.trim());
     let output = tail(p.output, MAX_OUTPUT);
     db.with(|c| {
         c.execute(

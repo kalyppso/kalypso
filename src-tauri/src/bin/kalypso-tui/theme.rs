@@ -20,8 +20,6 @@ pub struct Theme {
     pub yellow: Color,
     /// Behind the selected tab.
     pub raised: Color,
-    /// The canvas: near black, tinted with the theme.
-    pub bg: Color,
 }
 
 const fn theme(name: &'static str, a: (u8, u8, u8), b: (u8, u8, u8), raised: (u8, u8, u8)) -> Theme {
@@ -35,7 +33,6 @@ const fn theme(name: &'static str, a: (u8, u8, u8), b: (u8, u8, u8), raised: (u8
         green: Color::Rgb(134, 239, 172),
         yellow: Color::Rgb(253, 224, 71),
         raised: Color::Rgb(raised.0, raised.1, raised.2),
-        bg: Color::Rgb(raised.0 / 4 + 6, raised.1 / 4 + 6, raised.2 / 4 + 8),
     }
 }
 

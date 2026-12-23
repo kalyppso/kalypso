@@ -53,6 +53,7 @@ pub enum Ask {
     SendBack { id: String },
     RunPlaybook { source: String, name: String },
     ProviderKey { id: String, name: String },
+    Budget,
 }
 
 fn up_down(k: &KeyEvent, sel: &mut usize, len: usize) -> bool {
@@ -903,7 +904,7 @@ impl Models {
         }
         match k.code {
             KeyCode::Char('K') | KeyCode::Char('c') => Out::Ask(Ask::ProviderKey { id: p.id.clone(), name: p.name.clone() }),
-            KeyCode::Char('x') if p.connected => Out::Op(Op::ProviderRemove { id: p.id.clone() }),
+            KeyCode::Char('X') if p.connected => Out::Op(Op::ProviderRemove { id: p.id.clone() }),
             KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter if p.connected || !p.needs_key => {
                 if models.is_empty() {
                     return Out::Models(p.id.clone());
@@ -920,7 +921,7 @@ impl Models {
         if self.inside {
             return vec![("j/k", "pick"), ("u", "use for kalypso"), ("h", "back")];
         }
-        vec![("j/k", "pick"), ("enter", "models"), ("c", "connect key"), ("x", "remove")]
+        vec![("j/k", "pick"), ("enter", "models"), ("c", "connect key"), ("X", "remove key")]
     }
 
     pub fn draw(&self, f: &mut ratatui::Frame, area: Rect) {

@@ -14,8 +14,11 @@
 //! - `ANTHROPIC_API_KEY`: connects Anthropic if it isn't yet
 
 mod chat;
+mod code;
 mod commands;
+mod form;
 mod pages;
+mod settings;
 mod shell;
 mod status;
 mod theme;
@@ -44,8 +47,20 @@ use theme::*;
 pub const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const PAGES: [&str; 9] = ["Chat", "Crew", "Board", "Playbooks", "Inbox", "Sandboxes", "Spend", "Proofs", "Models"];
 const PROOFS: usize = 7;
-/// The sidebar's width, its edge included.
-const SIDEBAR: u16 = 28;
+/// The sidebar's width, its edge included, for a terminal `width` wide: narrower on medium
+/// terminals, and none on narrow ones (pages still open with their number keys).
+fn sidebar(width: u16) -> u16 {
+    match settings::SIDEBAR.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return 28.min(width / 2),
+        2 => return 0,
+        _ => {}
+    }
+    match width {
+        120.. => 28,
+        90.. => 24,
+        _ => 0,
+    }
+}
 /// The first page's row in the sidebar.
 const NAV_TOP: u16 = 3;
 const ICONS: [&str; 9] = ["✻", "◉", "▦", "⟳", "◐", "⎔", "$", "✓", "◇"];
@@ -97,6 +112,10 @@ impl Pick {
 
 enum Overlay {
     Help,
+    /// Leave kalypso? Asked on ctrl-c, ctrl-d or :q.
+    Quit,
+    /// The settings list: what's typed to search it, and the row picked.
+    Settings(String, usize),
     /// Namespace picker: the ids and the one picked.
     /// Pick a value for a command (`:theme`, `:ns`, `:model`, `:run`): typing filters.
     Pick(Pick),
@@ -119,6 +138,8 @@ struct App {
     boxes: pages::Sandboxes,
     spend: pages::Spend,
     proofs: pages::Proofs,
+    /// An agent's questions, as a form, while one waits for you.
+    form: Option<form::Form>,
     models: pages::Models,
     /// The page drawn last: a page reloads when you open it.
     last_page: usize,
@@ -138,8 +159,11 @@ struct App {
     namespaces: Vec<String>,
     /// `g` pressed once: a second `g` goes to the top.
     pending_g: bool,
+    /// The highlighted suggestion under the `:` line.
+    csel: usize,
     frame: usize,
     busy_ops: usize,
+    ticks: usize,
     started: Instant,
 }
 
@@ -161,6 +185,7 @@ impl App {
             boxes: Default::default(),
             spend: Default::default(),
             proofs: Default::default(),
+            form: None,
             models: Default::default(),
             last_page: 0,
             shell: Default::default(),
@@ -174,8 +199,10 @@ impl App {
             hist: 0,
             namespaces: Vec::new(),
             pending_g: false,
+            csel: 0,
             frame: 0,
             busy_ops: 0,
+            ticks: 0,
             started: Instant::now(),
         }
     }
@@ -185,6 +212,7 @@ impl App {
         let st = self.state.clone();
         self.ns = ns.clone();
         self.chat = Chat::default();
+        self.models = Default::default();
         self.stale = [true; PAGES.len()];
         self.stats.stale = true;
         if let Some(m) = kalypso_lib::agent::master::get(&st.db, &ns)? {
@@ -199,6 +227,8 @@ impl App {
         }
         self.approvals = ipc::policy_pending(Core(&st), ns)?.into_iter().filter_map(|a| serde_json::to_value(a).ok()).collect();
         self.namespaces = ipc::ns_list(Core(&st))?.into_iter().map(|n| n.id).collect();
+        self.form = None;
+        self.questions_changed();
         Ok(())
     }
 
@@ -227,6 +257,7 @@ impl App {
                     self.stale[1] = true;
                 }
             }
+            events::QUESTION => self.questions_changed(),
             events::TASK_CHANGED => (self.stale[2], self.stale[3], self.stale[PROOFS]) = (true, true, true),
             events::INBOX => self.stale[INBOX] = true,
             events::SANDBOX_STATUS => self.stale[5] = true,
@@ -235,6 +266,25 @@ impl App {
                 self.stats.stale = true;
             }
             _ => {}
+        }
+    }
+
+    /// Show the oldest waiting question, unless one is already up; drop a settled one.
+    fn questions_changed(&mut self) {
+        let waiting = kalypso_lib::questions::list(&self.ns);
+        if self.form.as_ref().is_some_and(|f| !waiting.iter().any(|q| q.id == f.asked.id)) {
+            self.form = None;
+        }
+        if self.form.is_none() {
+            if let Some(q) = waiting.into_iter().next() {
+                let who = if q.from.is_empty() { "kalypso".to_string() } else { q.from.clone() };
+                let mut form = form::Form::new(q);
+                // Keys already on their way somewhere else must not answer it.
+                form.hidden = self.mode == Mode::Term || (self.mode == Mode::Insert && !self.chat.input.is_empty());
+                let how = if form.hidden { " · :answer to reply" } else { "" };
+                self.form = Some(form);
+                self.toast(format!("{who} has a question for you{how}"), false);
+            }
         }
     }
 
@@ -280,10 +330,12 @@ impl App {
 
     fn draw(&self, f: &mut ratatui::Frame) {
         let term = if self.shell.open { (f.area().height / 3).clamp(6, 14) } else { 0 };
-        let [side, main] = Layout::horizontal([Constraint::Length(SIDEBAR), Constraint::Min(20)]).areas(f.area());
+        let [side, main] = Layout::horizontal([Constraint::Length(sidebar(f.area().width)), Constraint::Min(20)]).areas(f.area());
         let [body, shell, line] = Layout::vertical([Constraint::Min(5), Constraint::Length(term), Constraint::Length(1)]).areas(main);
-        let [nav, status] = Layout::vertical([Constraint::Min(12), Constraint::Length(13)]).areas(side);
-        self.sidebar(f, nav);
+        let [nav, status] = Layout::vertical([Constraint::Min(12), Constraint::Length(18)]).areas(side);
+        if side.width > 0 {
+            self.sidebar(f, nav);
+        }
         let body = Rect { x: body.x + 1, width: body.width.saturating_sub(2), y: body.y + 1, height: body.height.saturating_sub(1) };
         match self.page {
             0 => {
@@ -320,18 +372,40 @@ impl App {
             up: self.started.elapsed(),
             frame: self.frame,
         };
-        self.stats.draw(f, Rect { width: status.width.saturating_sub(2), ..status }, &here);
-        // The sidebar's edge.
-        for y in side.top()..side.bottom() {
-            f.buffer_mut()[(side.right() - 1, y)].set_symbol("│").set_fg(th().faint);
+        if side.width > 0 {
+            self.stats.draw(f, Rect { width: status.width.saturating_sub(2), ..status }, &here);
+            // The sidebar's edge.
+            for y in side.top()..side.bottom() {
+                f.buffer_mut()[(side.right() - 1, y)].set_symbol("│").set_fg(th().faint);
+            }
         }
         self.bottom_line(f, line);
 
+        if let Some(form) = self.form.as_ref().filter(|f| !f.hidden) {
+            let h = form.height(body.width).min(body.height);
+            form.draw(f, Rect { y: body.bottom() - h, height: h, ..body });
+        }
         if self.mode == Mode::Command {
             self.suggestions(f, body);
         }
         match &self.overlay {
             Some(Overlay::Help) => help(f, &self.plugins),
+            Some(Overlay::Settings(filter, sel)) => {
+                let rows = settings_rows(self, filter);
+                let a = f.area();
+                let area = Rect { x: a.x + a.width / 10, y: a.y + 2, width: a.width - a.width / 5, height: a.height.saturating_sub(4) };
+                settings::draw(f, area, &rows, filter, (*sel).min(rows.len().saturating_sub(1)));
+            }
+            Some(Overlay::Quit) => {
+                let area = centered(f.area(), 46, 5);
+                f.render_widget(Clear, area);
+                let lines = vec![
+                    Line::from(Span::from("Leave kalypso?").bold()),
+                    Line::default(),
+                    Line::from(vec![accent("enter"), dim(" or "), accent("y"), dim(" leave  ·  any other key stays")]),
+                ];
+                f.render_widget(Paragraph::new(lines).block(panel("", true)), area);
+            }
             Some(Overlay::Pick(p)) => {
                 let shown = p.shown();
                 let rows = shown.len().clamp(1, 12);
@@ -374,6 +448,7 @@ impl App {
                     Ask::SendBack { .. } => "Send back: what should change?".to_string(),
                     Ask::RunPlaybook { name, .. } => format!("Run {name}: what should it do?"),
                     Ask::ProviderKey { name, .. } => format!("{name}: paste the API key (kept in the vault)"),
+                    Ask::Budget => "Monthly budget in dollars (0 for no limit)".to_string(),
                 };
                 // A key shows as dots.
                 let text = if matches!(ask, Ask::ProviderKey { .. }) { "•".repeat(text.chars().count()) } else { text.clone() };
@@ -395,6 +470,7 @@ impl App {
         for (i, page) in PAGES.iter().enumerate() {
             let open = i == self.page;
             let count = match i {
+                0 if self.form.is_some() => Span::styled("? ", Style::new().fg(Color::Black).bg(t.yellow).bold()),
                 1 if running > 0 => Span::styled(format!("● {running}"), Style::new().fg(t.accent)),
                 INBOX if !self.approvals.is_empty() => {
                     Span::styled(format!("{} ", self.approvals.len()), Style::new().fg(Color::Black).bg(t.yellow).bold())
@@ -413,7 +489,7 @@ impl App {
             };
             let label = vec![bar, Span::from(" "), icon, Span::from("  "), name];
             let used: usize = label.iter().map(|s| s.content.chars().count()).sum::<usize>() + count.content.chars().count();
-            let pad = (SIDEBAR as usize).saturating_sub(used + 6);
+            let pad = (area.width as usize).saturating_sub(used + 6);
             let mut row = label;
             row.push(Span::from(" ".repeat(pad)));
             row.push(count);
@@ -459,29 +535,37 @@ impl App {
     }
 
     fn suggestions(&self, f: &mut ratatui::Frame, body: Rect) {
-        let list = commands::suggest(
-            self.cmdline.trim_start_matches(':'),
-            &self.plugins,
-            &self.books.names(),
-            &self.namespaces,
-            &self.models.names(),
-        );
-        if list.is_empty() || self.cmdline.starts_with('!') {
+        let list = suggested(self);
+        if list.is_empty() {
             return;
         }
-        let rows = list.len().min(9) as u16;
-        let area = Rect { x: body.x, y: body.bottom().saturating_sub(rows + 2), width: body.width.min(76), height: rows + 2 };
+        let rows = list.len().min(10);
+        let sel = self.csel.min(list.len() - 1);
+        let skip = sel.saturating_sub(rows - 1);
+        let area = Rect { x: body.x, y: body.bottom().saturating_sub(rows as u16 + 2), width: body.width.min(84), height: rows as u16 + 2 };
         f.render_widget(Clear, area);
         let lines: Vec<Line> = list
             .iter()
-            .take(9)
             .enumerate()
+            .skip(skip)
+            .take(rows)
             .map(|(i, (cmd, note))| {
-                let style = if i == 0 { Style::new().fg(th().accent).bold() } else { Style::new() };
-                Line::from(vec![Span::styled(format!(":{cmd:<22}"), style), dim(note.clone())])
+                let here = i == sel;
+                let line = Line::from(vec![
+                    Span::styled(if here { "❯ " } else { "  " }, Style::new().fg(th().accent).bold()),
+                    Span::styled(format!(":{cmd:<22}"), if here { Style::new().fg(th().accent).bold() } else { Style::new() }),
+                    dim(note.clone()),
+                ]);
+                if here {
+                    line.style(Style::new().bg(th().raised))
+                } else {
+                    line
+                }
             })
             .collect();
-        f.render_widget(Paragraph::new(lines).block(panel("tab completes", false)), area);
+        let title = format!("{} of {}", sel + 1, list.len());
+        let block = panel(&title, true).title_bottom(Line::from(dim(" ↑↓ ctrl-j/k pick · enter run · → complete · esc ")).right_aligned());
+        f.render_widget(Paragraph::new(lines).block(block), area);
     }
 
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
@@ -518,13 +602,13 @@ fn help(f: &mut ratatui::Frame, plugins: &[String]) {
     let mut lines: Vec<Line> = vec![Line::from(accent("Keys"))];
     let keys_list: &[(&str, &str)] = &[
         ("i  a  enter", "write to kalypso (Chat) · esc back to normal"),
-        ("H L  tab", "previous / next page · 1 … 7 go to a page"),
-        ("j k  g G", "move or scroll · top / bottom · ctrl-d ctrl-u half a page"),
+        ("H L  tab", "previous / next page · 1 … 9 go to a page"),
+        ("j k  g G", "move or scroll · top / bottom · ctrl-u pgup pgdn a page"),
         (":", "command line · tab completes · ↑↓ history"),
         ("!", "shell command in the terminal box · ctrl-t shows it"),
         ("ctrl-y ctrl-n", "approve / deny the oldest waiting call"),
         ("ctrl-p", "switch namespace"),
-        ("ctrl-c", "stop the running command, or quit · q quits in normal mode"),
+        ("ctrl-c ctrl-d", "stop the running command, or leave (asks first)"),
     ];
     for (k, v) in keys_list {
         lines.push(Line::from(vec![Span::from(format!("{k:<16}")).bold(), dim(v.to_string())]));
@@ -563,6 +647,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         set_theme(name.trim());
     }
     let _ = std::fs::create_dir_all(dir.join("plugins"));
+    settings::load(&dir);
 
     let ns = match env("KALYPSO_NS") {
         Some(ns) => ns,
@@ -621,7 +706,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut term = ratatui::init();
-    let _ = ratatui::crossterm::execute!(std::io::stdout(), EnableMouseCapture);
+    if settings::on(&settings::MOUSE) {
+        let _ = ratatui::crossterm::execute!(std::io::stdout(), EnableMouseCapture);
+    }
     let result = run(&mut term, &mut app, &tx, &mut rx).await;
     app.shell.kill();
     let _ = ratatui::crossterm::execute!(std::io::stdout(), DisableMouseCapture);
@@ -644,10 +731,11 @@ async fn run(
             Msg::Tick => {
                 let expired = app.toast.as_ref().is_some_and(|t| t.2.elapsed() > Duration::from_secs(4));
                 let moving = app.chat.busy || app.busy_ops > 0 || app.shell.busy() || (app.page == 0 && app.chat.lines.is_empty());
+                app.ticks += 1;
                 if expired {
                     app.toast = None;
-                } else if !moving {
-                    continue; // Nothing moves: skip the redraw.
+                } else if !moving && (settings::on(&settings::STILL) || !app.ticks.is_multiple_of(3)) {
+                    continue; // Only the shell's glint moves: a frame every ~270 ms is enough.
                 }
                 app.frame += 1;
             }
@@ -701,11 +789,16 @@ async fn run(
 fn key(app: &mut App, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) -> bool {
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
     match k.code {
-        KeyCode::Char('c') if ctrl => {
-            if app.shell.kill() {
+        // Leaving takes ctrl-c or ctrl-d, then a yes (or the same key again).
+        KeyCode::Char('c' | 'd') if ctrl => {
+            if k.code == KeyCode::Char('c') && app.shell.kill() {
                 return false;
             }
-            return true;
+            if matches!(app.overlay, Some(Overlay::Quit)) || !settings::on(&settings::ASK_TO_LEAVE) {
+                return true;
+            }
+            app.overlay = Some(Overlay::Quit);
+            return false;
         }
         KeyCode::Char('t') if ctrl => {
             // Closed: open it and type there. Typing there: hide it. Open: type there.
@@ -721,6 +814,28 @@ fn key(app: &mut App, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) -> bool {
         _ => {}
     }
 
+    // A question takes the keys while it's up.
+    if app.overlay.is_none() && app.mode != Mode::Command && app.form.as_ref().is_some_and(|f| !f.hidden) {
+        let form = app.form.as_mut().unwrap();
+        let reply = match form.key(&k) {
+            form::Done::Nothing => return false,
+            form::Done::Submit(a) => Some(a),
+            form::Done::Cancel => None,
+        };
+        let id = form.asked.id.clone();
+        app.form = None;
+        if let Err(e) = kalypso_lib::questions::answer(&app.ns, &id, reply) {
+            app.toast(e.to_string(), true);
+        }
+        app.questions_changed();
+        return false;
+    }
+
+    if matches!(app.overlay, Some(Overlay::Quit)) {
+        app.overlay = None;
+        return matches!(k.code, KeyCode::Enter | KeyCode::Char('y' | 'Y'));
+    }
+
     // An overlay takes every key until it closes.
     if let Some(overlay) = app.overlay.take() {
         overlay_key(app, overlay, k, tx);
@@ -728,11 +843,11 @@ fn key(app: &mut App, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) -> bool {
     }
 
     match k.code {
-        KeyCode::Char('p') if ctrl => {
+        KeyCode::Char('p') if ctrl && app.mode != Mode::Command && app.overlay.is_none() => {
             pick(app, "ns");
             return false;
         }
-        KeyCode::Char(c @ ('y' | 'n')) if ctrl => {
+        KeyCode::Char(c @ ('y' | 'n')) if ctrl && app.mode != Mode::Command => {
             if let Some(a) = app.approvals.first() {
                 let id = s(a, "id").to_string();
                 decide(app, id, c == 'y', false);
@@ -772,7 +887,43 @@ fn key(app: &mut App, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) -> bool {
 fn overlay_key(app: &mut App, overlay: Overlay, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) {
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
     match overlay {
-        Overlay::Help => {}
+        Overlay::Help | Overlay::Quit => {}
+        Overlay::Settings(mut filter, mut sel) => {
+            let rows = settings_rows(app, &filter);
+            let n = rows.len().max(1);
+            match k.code {
+                KeyCode::Esc => return,
+                KeyCode::Up | KeyCode::BackTab => sel = (sel + n - 1) % n,
+                KeyCode::Char('k' | 'p') if ctrl => sel = (sel + n - 1) % n,
+                KeyCode::Down | KeyCode::Tab => sel = (sel + 1) % n,
+                KeyCode::Char('j' | 'n') if ctrl => sel = (sel + 1) % n,
+                KeyCode::Char('u') if ctrl => (filter, sel) = (String::new(), 0),
+                KeyCode::Backspace => {
+                    filter.pop();
+                    sel = 0;
+                }
+                KeyCode::Enter => {
+                    let Some(row) = rows.get(sel) else { return app.overlay = Some(Overlay::Settings(filter, sel)) };
+                    match row.change {
+                        settings::Change::Pick(cmd) => return pick(app, cmd),
+                        settings::Change::Budget => return app.overlay = Some(Overlay::Prompt(Ask::Budget, String::new())),
+                        _ => {
+                            let key = row.key;
+                            if let Err(e) = settings::apply(app, key) {
+                                app.toast(e, true);
+                            }
+                            app.stats.stale = true;
+                        }
+                    }
+                }
+                KeyCode::Char(c) if !ctrl => {
+                    filter.push(c);
+                    sel = 0;
+                }
+                _ => {}
+            }
+            app.overlay = Some(Overlay::Settings(filter, sel));
+        }
         Overlay::Pick(mut p) => {
             let len = p.shown().len();
             match k.code {
@@ -786,10 +937,14 @@ fn overlay_key(app: &mut App, overlay: Overlay, k: KeyEvent, tx: &mpsc::Unbounde
                     command(app, &format!("{} {v}", p.cmd), tx);
                     return;
                 }
-                KeyCode::Up => p.sel = p.sel.saturating_sub(1),
-                KeyCode::Char('k') if ctrl => p.sel = p.sel.saturating_sub(1),
-                KeyCode::Down => p.sel = (p.sel + 1).min(len.saturating_sub(1)),
-                KeyCode::Char('j') if ctrl => p.sel = (p.sel + 1).min(len.saturating_sub(1)),
+                KeyCode::Up | KeyCode::BackTab => p.sel = (p.sel + len.max(1) - 1) % len.max(1),
+                KeyCode::Char('k' | 'p') if ctrl => p.sel = (p.sel + len.max(1) - 1) % len.max(1),
+                KeyCode::Down | KeyCode::Tab => p.sel = (p.sel + 1) % len.max(1),
+                KeyCode::Char('j' | 'n') if ctrl => p.sel = (p.sel + 1) % len.max(1),
+                KeyCode::Char('u') if ctrl => {
+                    p.filter.clear();
+                    p.sel = 0;
+                }
                 KeyCode::Backspace => {
                     p.filter.pop();
                     p.sel = 0;
@@ -816,6 +971,14 @@ fn overlay_key(app: &mut App, overlay: Overlay, k: KeyEvent, tx: &mpsc::Unbounde
                     Ask::SendBack { id } => Op::TaskReview { id, approve: false, note: text },
                     Ask::RunPlaybook { source, name } => Op::PlaybookStart { source, name, request: text },
                     Ask::ProviderKey { id, .. } => Op::ProviderKey { id, key: text.trim().to_string() },
+                    Ask::Budget => {
+                        match settings::set_budget(app, &text) {
+                            Ok(m) => app.toast(m, false),
+                            Err(e) => app.toast(e, true),
+                        }
+                        app.stats.stale = true;
+                        return;
+                    }
                 };
                 spawn_op(app, op, tx);
             }
@@ -832,25 +995,25 @@ fn overlay_key(app: &mut App, overlay: Overlay, k: KeyEvent, tx: &mpsc::Unbounde
     }
 }
 
+/// What the `:` line suggests now: (completion, its arguments and help).
+fn suggested(app: &App) -> Vec<(String, String)> {
+    if app.cmdline.starts_with('!') {
+        return Vec::new();
+    }
+    commands::suggest(app.cmdline.trim_start_matches(':'), &app.plugins, &app.books.names(), &app.namespaces, &app.models.names())
+}
+
 fn command_key(app: &mut App, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) -> bool {
+    let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+    let list = suggested(app);
+    let n = list.len();
     match k.code {
         KeyCode::Esc => app.mode = Mode::Normal,
-        KeyCode::Enter => {
-            app.mode = Mode::Normal;
-            let line = std::mem::take(&mut app.cmdline);
-            if !line.trim().is_empty() {
-                app.history.retain(|h| *h != line);
-                app.history.push(line.clone());
-                app.hist = app.history.len();
-                return command(app, line.trim(), tx);
-            }
-        }
-        KeyCode::Tab => {
-            let list = commands::suggest(&app.cmdline, &app.plugins, &app.books.names(), &app.namespaces, &app.models.names());
-            if let Some((cmd, _)) = list.first() {
-                app.cmdline = format!("{cmd} ");
-            }
-        }
+        // Move through the suggestions; with none, Up and Down walk the history.
+        KeyCode::Down | KeyCode::Tab if n > 0 => app.csel = (app.csel + 1) % n,
+        KeyCode::Char('j' | 'n') if ctrl && n > 0 => app.csel = (app.csel + 1) % n,
+        KeyCode::Up | KeyCode::BackTab if n > 0 => app.csel = (app.csel + n - 1) % n,
+        KeyCode::Char('k' | 'p') if ctrl && n > 0 => app.csel = (app.csel + n - 1) % n,
         KeyCode::Up if app.hist > 0 => {
             app.hist -= 1;
             app.cmdline = app.history[app.hist].clone();
@@ -859,13 +1022,55 @@ fn command_key(app: &mut App, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) -> b
             app.hist = (app.hist + 1).min(app.history.len());
             app.cmdline = app.history.get(app.hist).cloned().unwrap_or_default();
         }
+        // Take the highlighted suggestion into the line, to add to it.
+        KeyCode::Right => {
+            if let Some((cmd, _)) = list.get(app.csel) {
+                app.cmdline = format!("{cmd} ");
+                app.csel = 0;
+            }
+        }
+        KeyCode::Enter => {
+            let typed = app.cmdline.trim().to_string();
+            let mut line = match list.get(app.csel.min(n.saturating_sub(1))) {
+                Some((cmd, _)) if n > 0 => cmd.clone(),
+                _ => typed.clone(),
+            };
+            // What's typed wins when it's a whole command itself (`:model`, not `models`), or goes
+            // further than the suggestion (`:task fix the tests`).
+            if list.iter().any(|(c, _)| *c == typed) || (typed.len() > line.len() && typed.starts_with(&line)) {
+                line = typed;
+            }
+            // A command that needs words of its own waits for them.
+            let wants_words = commands::COMMANDS
+                .iter()
+                .any(|c| c.name == line && c.args.starts_with('<') && !matches!(c.name, "theme" | "ns" | "model" | "run"));
+            if wants_words {
+                app.cmdline = format!("{line} ");
+                app.csel = 0;
+                return false;
+            }
+            app.mode = Mode::Normal;
+            app.cmdline.clear();
+            app.csel = 0;
+            if !line.is_empty() {
+                app.history.retain(|h| *h != line);
+                app.history.push(line.clone());
+                app.hist = app.history.len();
+                return command(app, &line, tx);
+            }
+        }
         KeyCode::Backspace => {
+            app.csel = 0;
             if app.cmdline.pop().is_none() {
                 app.mode = Mode::Normal;
             }
         }
-        KeyCode::Char('w') if k.modifiers.contains(KeyModifiers::CONTROL) => delete_word(&mut app.cmdline),
-        KeyCode::Char(c) => app.cmdline.push(c),
+        KeyCode::Char('w') if ctrl => delete_word(&mut app.cmdline),
+        KeyCode::Char('u') if ctrl => app.cmdline.clear(),
+        KeyCode::Char(c) if !ctrl => {
+            app.cmdline.push(c);
+            app.csel = 0;
+        }
         _ => {}
     }
     false
@@ -884,11 +1089,15 @@ fn insert_key(app: &mut App, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) -> bo
         // `/theme ocean` or `:theme ocean` runs here; other /commands (/usage) go to kalypso.
         KeyCode::Enter if local_command(&c.input, &app.plugins).is_some() => {
             let line = local_command(&std::mem::take(&mut c.input), &app.plugins).unwrap_or_default();
-            return command(app, &line, tx);
+            let quit = command(app, &line, tx);
+            if app.page != 0 {
+                app.mode = Mode::Normal;
+            }
+            return quit;
         }
         KeyCode::Enter if !c.input.trim().is_empty() => {
             let text = std::mem::take(&mut c.input);
-            (c.back, c.busy, c.pending) = (0, true, Some(text.clone()));
+            (c.back, c.busy, c.pending, c.since) = (0, true, Some(text.clone()), Some(Instant::now()));
             let (state, ns, tx) = (app.state.clone(), app.ns.clone(), tx.clone());
             tokio::spawn(async move {
                 if let Err(e) = send(&state, &ns, text, &tx).await {
@@ -918,7 +1127,7 @@ fn normal_key(app: &mut App, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) -> bo
             app.cmdline = "!".into();
         }
         KeyCode::Char('?') => app.overlay = Some(Overlay::Help),
-        KeyCode::Char('q') => return true,
+        KeyCode::Char(',') => app.overlay = Some(Overlay::Settings(String::new(), 0)),
         KeyCode::Tab | KeyCode::Char('L') => app.page = (app.page + 1) % PAGES.len(),
         KeyCode::BackTab | KeyCode::Char('H') => app.page = (app.page + PAGES.len() - 1) % PAGES.len(),
         KeyCode::Char(c @ '1'..='9') => app.page = c as usize - '1' as usize,
@@ -928,7 +1137,6 @@ fn normal_key(app: &mut App, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) -> bo
             match k.code {
                 KeyCode::Char('j') | KeyCode::Down => c.back = c.back.saturating_sub(1),
                 KeyCode::Char('k') | KeyCode::Up => c.back = c.back.saturating_add(1),
-                KeyCode::Char('d') if ctrl => c.back = c.back.saturating_sub(12),
                 KeyCode::Char('u') if ctrl => c.back = c.back.saturating_add(12),
                 KeyCode::PageDown => c.back = c.back.saturating_sub(24),
                 KeyCode::PageUp => c.back = c.back.saturating_add(24),
@@ -956,6 +1164,12 @@ fn normal_key(app: &mut App, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) -> bo
     false
 }
 
+/// The settings whose label has `filter` in it.
+fn settings_rows(app: &App, filter: &str) -> Vec<settings::Row> {
+    let f = filter.to_lowercase();
+    settings::rows(app).into_iter().filter(|r| r.label.to_lowercase().contains(&f) || r.value.to_lowercase().contains(&f)).collect()
+}
+
 /// Open the picker for `cmd`'s values, on the one in use.
 fn pick(app: &mut App, cmd: &str) {
     let (cmd, items, now): (&'static str, Vec<String>, String) = match cmd {
@@ -974,7 +1188,7 @@ fn local_command(input: &str, plugins: &[String]) -> Option<String> {
     let head = rest.split_whitespace().next()?;
     let known = commands::COMMANDS.iter().any(|c| c.name == head)
         || plugins.iter().any(|p| p == head)
-        || matches!(head, "q" | "q!" | "qa" | "wq" | "h" | "keys");
+        || matches!(head, "q" | "q!" | "qa" | "wq" | "h" | "keys" | "set" | "config");
     known.then(|| rest.to_string())
 }
 
@@ -987,7 +1201,8 @@ fn mouse(app: &mut App, m: MouseEvent, area: Rect, tx: &mpsc::UnboundedSender<Ms
         return false;
     }
     let term = if app.shell.open { (area.height / 3).clamp(6, 14) } else { 0 };
-    let body = Rect { x: SIDEBAR + 1, y: 1, width: area.width.saturating_sub(SIDEBAR + 2), height: area.height.saturating_sub(2 + term) };
+    let side = sidebar(area.width);
+    let body = Rect { x: side + 1, y: 1, width: area.width.saturating_sub(side + 2), height: area.height.saturating_sub(2 + term) };
     let (x, y) = (m.column, m.row);
     let arrow = |code| KeyEvent::new(code, KeyModifiers::NONE);
     match m.kind {
@@ -1004,7 +1219,7 @@ fn mouse(app: &mut App, m: MouseEvent, area: Rect, tx: &mpsc::UnboundedSender<Ms
             quit
         }
         MouseEventKind::Down(MouseButton::Left) => {
-            if x < SIDEBAR {
+            if x < side {
                 if let Some(i) = y.checked_sub(NAV_TOP).map(usize::from).filter(|i| *i < PAGES.len()) {
                     app.page = i;
                     app.mode = if i == 0 { Mode::Insert } else { Mode::Normal };
@@ -1023,7 +1238,7 @@ fn mouse(app: &mut App, m: MouseEvent, area: Rect, tx: &mpsc::UnboundedSender<Ms
                 2 => app.board.click(x.saturating_sub(body.x), body.width),
                 3 => app.books.click(row),
                 4 => app.inbox.click(row, app.approvals.len() + usize::MAX / 2),
-                5 => app.boxes.click(row.saturating_sub(1)),
+                5 => app.boxes.click(row.saturating_sub(2)),
                 PROOFS => app.proofs.click(row),
                 MODELS => app.models.click(row),
                 _ => {}
@@ -1072,8 +1287,13 @@ fn command(app: &mut App, line: &str, tx: &mpsc::UnboundedSender<Msg>) -> bool {
         return false;
     }
     match head {
-        "q" | "q!" | "qa" | "quit" | "wq" => return true,
+        "q" | "q!" | "qa" | "quit" | "wq" => app.overlay = Some(Overlay::Quit),
         "help" | "h" | "keys" => app.overlay = Some(Overlay::Help),
+        "settings" | "set" | "config" => app.overlay = Some(Overlay::Settings(String::new(), 0)),
+        "answer" => match app.form.as_mut() {
+            Some(f) => f.hidden = false,
+            None => app.toast("No question is waiting.".into(), false),
+        },
         "theme" | "ns" | "run" if rest.is_empty() => pick(app, head),
         "model" if rest.is_empty() && !app.models.names().is_empty() => pick(app, "model"),
         "model" if rest.is_empty() => {
@@ -1139,6 +1359,7 @@ fn command(app: &mut App, line: &str, tx: &mpsc::UnboundedSender<Msg>) -> bool {
                 decide(app, id, head == "approve", false);
             }
         }
+        "ns" if !rest.is_empty() && !app.namespaces.iter().any(|n| n == rest) => app.toast(format!("No namespace called {rest}"), true),
         "ns" if !rest.is_empty() => {
             if let Err(e) = app.open(rest.into()) {
                 app.toast(e.to_string(), true);
@@ -1325,7 +1546,7 @@ mod tests {
         let mut out = Vec::new();
         chat::message(&mut out, "kalypso", th().accent, "# Plan\n- one\n```\nlet x = 1;\n```\ndone");
         let text: Vec<String> = out.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
-        assert_eq!(text, [" ✻ kalypso", " ▎ Plan", " ▎ • one", " ▎   let x = 1;", " ▎ done", ""]);
+        assert_eq!(text, [" ✻ kalypso", " ▎ Plan", " ▎ • one", " ▎    1   let x = 1;", " ▎ done", ""]);
     }
 
     #[test]

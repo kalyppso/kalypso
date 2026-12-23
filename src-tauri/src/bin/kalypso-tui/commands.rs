@@ -31,6 +31,7 @@ pub const COMMANDS: &[Cmd] = &[
     c("new", "", "start a new conversation with kalypso"),
     c("task", "<title>", "add a task for the selected or first crew member"),
     c("run", "<playbook> [request]", "start a playbook"),
+    c("answer", "", "show the question waiting for you"),
     c("approve", "[all]", "approve the oldest waiting call, or all of them"),
     c("deny", "[all]", "deny the oldest waiting call, or all of them"),
     c("ns", "<namespace>", "switch namespace"),
@@ -40,8 +41,9 @@ pub const COMMANDS: &[Cmd] = &[
     c("kill", "", "stop the command in the terminal box"),
     c("clear", "", "clear the terminal box"),
     c("plugins", "", "list plugins and where to add them"),
+    c("settings", "", "kalypso's and this app's settings (or , in normal mode)"),
     c("help", "", "every key and command"),
-    c("quit", "", "leave (or :q)"),
+    c("quit", "", "leave, after you confirm (or ctrl-c, ctrl-d)"),
 ];
 
 /// The plugins in `dir`: executable files, by name.

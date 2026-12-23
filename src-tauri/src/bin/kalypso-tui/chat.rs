@@ -10,6 +10,55 @@ use serde_json::Value;
 use crate::theme::*;
 
 /// The desktop chat's starters.
+const STARS: [&str; 6] = ["·", "✢", "✳", "✶", "✻", "✽"];
+
+/// What kalypso is doing, as the sea would say it.
+const WORDS: &[&str] = &[
+    "Charting",
+    "Diving",
+    "Sounding the depths",
+    "Reading the tide",
+    "Weaving",
+    "Mending nets",
+    "Trimming the sails",
+    "Combing the shore",
+    "Following the current",
+    "Casting lines",
+    "Pearl hunting",
+    "Drifting",
+    "Steering",
+    "Spinning",
+    "Navigating",
+    "Shell sorting",
+];
+
+pub const TIPS: &[&str] = &[
+    ":theme opens a picker, and the colours change as you move",
+    "ctrl-t opens a terminal in this window; type commands straight in",
+    "agents can prove work with kx-proof; see it on the Proofs page (8)",
+    "ctrl-y and ctrl-n answer the oldest approval from any page",
+    "Connect any provider with a key on the Models page (9)",
+    ":model switches kalypso's model",
+    ":export saves this conversation as Markdown",
+    "A file in the plugins folder becomes a : command",
+    "Click a page in the sidebar, or press its number",
+    "Give a task a check command, and it only counts as done when that passes",
+    ":run starts a playbook: phases with gates, from spec to pull request",
+    "/usage and other slash commands go to kalypso as they are",
+];
+
+/// For the welcome screen: one, picked when the app starts.
+pub const QUOTES: &[(&str, &str)] = &[
+    ("The sea, once it casts its spell, holds one in its net of wonder forever.", "Jacques Cousteau"),
+    ("The sea is everything. It covers seven tenths of the terrestrial globe.", "Jules Verne"),
+    ("A smooth sea never made a skilled sailor.", "proverb"),
+    ("We cannot direct the wind, but we can adjust the sails.", "proverb"),
+    ("Simplicity is prerequisite for reliability.", "Edsger Dijkstra"),
+    ("Make it work, make it right, make it fast.", "Kent Beck"),
+    ("Debugging is twice as hard as writing the code in the first place.", "Brian Kernighan"),
+    ("Trust, but verify.", "proverb"),
+];
+
 pub const STARTERS: [&str; 4] = [
     "Find out why the tests fail on main and fix them",
     "Review my open pull requests and summarize what needs attention",
@@ -30,6 +79,8 @@ pub struct Chat {
     pub status: String,
     /// Sent, and no reply yet.
     pub busy: bool,
+    /// When the message now being answered was sent.
+    pub since: Option<std::time::Instant>,
     pub input: String,
     /// Lines scrolled up from the bottom.
     pub back: u16,
@@ -75,6 +126,38 @@ impl Chat {
         }
     }
 
+    /// While kalypso works: a turning ✻, a word with a glint running through it, how long and
+    /// how much it has written; and under it, a tip that changes now and then.
+    fn working(&self, frame: usize) -> Vec<Line<'static>> {
+        let t = th();
+        let secs = self.since.map(|s| s.elapsed().as_secs()).unwrap_or(0);
+        let starting = matches!(self.status.as_str(), "" | "created" | "stopped" | "starting");
+        let word = if starting { "Waking kalypso" } else { WORDS[(secs / 6) as usize % WORDS.len()] };
+        let word = format!("{word}…");
+        let n = word.chars().count();
+        let glint = if crate::settings::on(&crate::settings::STILL) { usize::MAX / 2 } else { (frame / 2) % (n + 8) };
+        let mut line = vec![Span::styled(format!(" {} ", STARS[frame / 2 % STARS.len()]), Style::new().fg(t.accent).bold())];
+        for (i, c) in word.chars().enumerate() {
+            let near = (i as f64 - glint as f64).abs();
+            let color = if near < 2.5 { mix(Color::White, t.accent, near / 2.5) } else { along(i as f64 / n as f64) };
+            line.push(Span::styled(c.to_string(), Style::new().fg(color).bold()));
+        }
+        let time = if secs >= 60 { format!("{}m {}s", secs / 60, secs % 60) } else { format!("{secs}s") };
+        let tokens = self.partial.chars().count() / 4;
+        let mut meta = format!(" ({time}");
+        if tokens > 0 {
+            meta.push_str(&format!(" · ↓ {} tokens", crate::theme::tokens(tokens as i64)));
+        }
+        meta.push(')');
+        line.push(dim(meta));
+        let tip = TIPS[(secs / 12) as usize % TIPS.len()];
+        vec![
+            Line::from(line),
+            Line::from(vec![Span::styled("   ⎿ ", Style::new().fg(t.faint)), dim(format!("Tip: {tip}"))]),
+            Line::default(),
+        ]
+    }
+
     fn transcript(&self, frame: usize) -> Vec<Line<'_>> {
         let mut out = Vec::new();
         for (kind, text) in &self.lines {
@@ -101,15 +184,9 @@ impl Chat {
         }
         if !self.partial.is_empty() {
             message(&mut out, "kalypso", th().accent, &self.partial);
-        } else if self.busy {
-            let what = match self.status.as_str() {
-                "" | "created" | "stopped" | "starting" => "Starting kalypso",
-                _ => "Thinking",
-            };
-            out.push(Line::from(vec![
-                Span::styled(format!("   {} ", crate::SPIN[frame % crate::SPIN.len()]), Style::new().fg(th().accent)),
-                dim(what),
-            ]));
+        }
+        if self.busy {
+            out.extend(self.working(frame));
         }
         out
     }
@@ -155,10 +232,19 @@ fn welcome(f: &mut ratatui::Frame, area: Rect, frame: usize) {
     }
     lines.push(Line::default());
     lines.push(Line::from(dim("Press a number to use one, type your own, or : for commands.")));
+    lines.push(Line::default());
+    if crate::settings::on(&crate::settings::QUOTES) {
+        let (quote, who) = QUOTES[std::process::id() as usize % QUOTES.len()];
+        lines.push(Line::from(Span::styled(format!("“{quote}”"), Style::new().fg(th().dim).italic())));
+        lines.push(Line::from(Span::styled(format!("— {who}"), Style::new().fg(th().faint))));
+    } else {
+        lines.push(Line::default());
+        lines.push(Line::default());
+    }
     let h = lines.len() as u16;
     // The figure and title centred; the starters line up on the left.
     let n = lines.len();
-    let lines: Vec<Line> = lines.into_iter().enumerate().map(|(i, l)| if i < top || i == n - 1 { l.centered() } else { l }).collect();
+    let lines: Vec<Line> = lines.into_iter().enumerate().map(|(i, l)| if i < top || i >= n - 4 { l.centered() } else { l }).collect();
     f.render_widget(Paragraph::new(lines), centered(area, 80, h));
 }
 
@@ -174,15 +260,21 @@ pub fn message<'a>(out: &mut Vec<Line<'a>>, who: &'a str, color: Color, text: &'
     let bar = Span::styled(" ▎ ", Style::new().fg(color));
     // Your messages sit on a raised band, as in a chat; kalypso's on the page.
     let band = if you { Style::new().bg(th().raised) } else { Style::new() };
-    let mut code = false;
+    let mut code: Option<crate::code::Block> = None;
     for l in text.lines() {
         if l.trim_start().starts_with("```") {
-            code = !code;
+            code = if code.is_some() { None } else { Some(crate::code::Block::start(l)) };
             continue;
         }
-        let body = if code {
-            Span::styled(format!("  {l}"), Style::new().fg(Color::Gray))
-        } else if let Some(h) = l.strip_prefix("# ").or_else(|| l.strip_prefix("## ")).or_else(|| l.strip_prefix("### ")) {
+        if let Some(b) = code.as_mut() {
+            let line = b.line(l);
+            let style = line.style;
+            let mut spans = vec![bar.clone()];
+            spans.extend(line.spans);
+            out.push(Line::from(spans).style(style));
+            continue;
+        }
+        let body = if let Some(h) = l.strip_prefix("# ").or_else(|| l.strip_prefix("## ")).or_else(|| l.strip_prefix("### ")) {
             Span::styled(h, Style::new().add_modifier(Modifier::BOLD))
         } else if let Some(b) = l.strip_prefix("- ").or_else(|| l.strip_prefix("* ")) {
             Span::from(format!("• {b}"))

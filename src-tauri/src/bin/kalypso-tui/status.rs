@@ -35,27 +35,52 @@ pub struct Here<'a> {
     pub frame: usize,
 }
 
-/// Kalypso in pixels, two to a cell: c crown, h hair, f face, e eyes.
-const SPRITE: [&str; 6] = [".c.c.c..", "hhhhhhh.", "hffffffh", "hefffefh", "hhffffhh", ".h.ff.h."];
+/// A scallop shell (Pecten), by hand, two pixels to a cell: `#` shell, `-` the grooves
+/// between its ribs, `e` the ears at its hinge.
+const SHELL: [&str; 10] = [
+    "..#.#.#.#.#.#..",
+    ".#############.",
+    "#-#-#-#-#-#-#-#",
+    "#-#-#-#-#-#-#-#",
+    ".#-#-#-#-#-#-#.",
+    "..#-#-#-#-#-#..",
+    "...#-#-#-#-#...",
+    "....#-#-#-#....",
+    "..eee#-#-#eee..",
+    "..eeeee#eeeee..",
+];
+pub const SHELL_W: u16 = 15;
 
-/// The sprite as three rows of half blocks; she blinks now and then.
+/// The shell as five rows of half blocks: lit from above and from the middle so it looks
+/// rounded, its grooves dark, and a glint sweeping across it as `frame` moves.
 pub fn sprite(frame: usize) -> Vec<Line<'static>> {
-    let t = th();
-    let blink = frame % 70 < 2;
-    let color = |c: u8, x: usize| match c {
-        b'c' => Some(t.yellow),
-        b'h' => Some(mix(t.accent2, t.accent, x as f64 / 7.0)),
-        b'f' => Some(mix(Color::White, t.accent, 0.12)),
-        b'e' if blink => Some(mix(Color::White, t.accent, 0.12)),
-        b'e' => Some(t.bg),
-        _ => None,
+    let w = SHELL_W as f64;
+    let glint = if crate::settings::on(&crate::settings::STILL) { -100.0 } else { (frame % 60) as f64 / 60.0 * (w + 16.0) - 8.0 };
+    let color = |x: usize, y: usize| -> Option<Color> {
+        let c = SHELL[y].as_bytes()[x];
+        let (fx, fy) = (x as f64, y as f64);
+        // Rounded: brighter toward the top and the middle column.
+        let round = 1.0 - ((fx - (w - 1.0) / 2.0).abs() / w) * 0.9 - fy / 10.0 * 0.45;
+        let base = along(fx / (w - 1.0));
+        let lit = match c {
+            b'#' => round,
+            b'-' => round * 0.42,
+            b'e' => 0.38 + 0.1 * (fx - 7.0).abs() / 7.0,
+            _ => return None,
+        };
+        let mut col = mix(base, Color::Black, (1.0 - lit).clamp(0.0, 0.9));
+        // The glint runs diagonally, on the shell's face only.
+        let d = (fx + fy * 0.8 - glint).abs();
+        if c == b'#' && d < 1.6 {
+            col = mix(col, Color::White, 0.55 * (1.0 - d / 1.6));
+        }
+        Some(col)
     };
-    (0..3)
+    (0..SHELL.len() / 2)
         .map(|row| {
-            let (top, bottom) = (SPRITE[row * 2].as_bytes(), SPRITE[row * 2 + 1].as_bytes());
             Line::from(
-                (0..top.len())
-                    .map(|x| match (color(top[x], x), color(bottom[x], x)) {
+                (0..SHELL_W as usize)
+                    .map(|x| match (color(x, row * 2), color(x, row * 2 + 1)) {
                         (Some(a), Some(b)) => Span::styled("▀", Style::new().fg(a).bg(b)),
                         (Some(a), None) => Span::styled("▀", Style::new().fg(a)),
                         (None, Some(b)) => Span::styled("▄", Style::new().fg(b)),
@@ -89,28 +114,31 @@ impl Stats {
     pub fn draw(&self, f: &mut ratatui::Frame, area: Rect, h: &Here) {
         let t = th();
         let model = if self.model.is_empty() { "kalypso".to_string() } else { self.model.clone() };
-        let [face, rest] =
-            ratatui::layout::Layout::vertical([ratatui::layout::Constraint::Length(4), ratatui::layout::Constraint::Min(0)]).areas(area);
-        // Kalypso, and beside her the model, the namespace and the engine.
-        let [me, who] =
-            ratatui::layout::Layout::horizontal([ratatui::layout::Constraint::Length(11), ratatui::layout::Constraint::Min(0)]).areas(face);
-        f.render_widget(Paragraph::new(sprite(h.frame)), Rect { x: me.x + 2, y: me.y + 1, width: 8, height: 3 });
+        let [face, who, rest] = ratatui::layout::Layout::vertical([
+            ratatui::layout::Constraint::Length(5),
+            ratatui::layout::Constraint::Length(4),
+            ratatui::layout::Constraint::Min(0),
+        ])
+        .areas(area);
+        let x = face.x + face.width.saturating_sub(SHELL_W) / 2;
+        f.render_widget(Paragraph::new(sprite(h.frame)), Rect { x, width: SHELL_W.min(face.width), ..face });
+        let who = Rect { x: who.x + 2, width: who.width.saturating_sub(2), ..who };
         let w = who.width as usize;
         let who_lines = vec![
             Line::default(),
             Line::from(Span::styled(short(&model, w), Style::new().fg(t.accent).bold())),
-            Line::from(Span::styled(short(&format!("◆ {}", h.ns), w), Style::new().fg(t.accent2))),
-            Line::from(dim(short(
-                &format!("{}{}", h.engine, if self.effort.is_empty() { String::new() } else { format!(" · {}", self.effort) }),
-                w,
-            ))),
+            Line::from(vec![
+                Span::styled(short(&format!("◆ {}", h.ns), w / 2), Style::new().fg(t.accent2)),
+                dim(format!("  {}", h.engine)),
+            ]),
+            Line::from(dim(if self.effort.is_empty() { String::new() } else { format!("effort {}", self.effort) })),
         ];
         f.render_widget(Paragraph::new(who_lines), who);
 
         let u = self.today.clone().unwrap_or_default();
         let read = u.input_tokens + u.cache_read + u.cache_write;
         let width = area.width.saturating_sub(4) as usize;
-        let mut lines = vec![Line::default()];
+        let mut lines = Vec::new();
         lines.push(Line::from(vec![Span::styled(money(u.cost_micros), Style::new().fg(t.green).bold()), dim(" today")]));
         lines.push(Line::from(vec![Span::from(format!("↑{} ↓{}", tokens(read), tokens(u.output_tokens))), dim(" tokens")]));
         if self.limit > 0 {

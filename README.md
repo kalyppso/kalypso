@@ -153,6 +153,25 @@ docker compose logs kalypso | grep login    # open the sign-in link it prints
 
 It listens on `127.0.0.1:8420`. Sign in with the token from the link; the session is a cookie scripts can't read. Put it behind HTTPS before you open it to a network. More in the [server mode guide](https://kalyppso.github.io/website/docs/guides/server-mode/).
 
+## In a terminal
+
+`kalypso-tui` is KALYPSO in a terminal: the same core, with no window, so it works over SSH too. Chat with kalypso, answer its questions and approvals, and watch the crew, the Board, playbooks, proofs, models, sandboxes and spend.
+
+```bash
+cd src-tauri
+cargo run --release --features tui --bin kalypso-tui
+```
+
+- Pages sit in a sidebar: `1` to `9`, `H`/`L`, or a click. The foot of the sidebar shows the model, today's spend and tokens, and the month against your budget.
+- Vim keys: `i` to write to kalypso, `esc` back, `j`/`k`, `gg`/`G`.
+- `:` (or `/` in Chat) runs a command, with a menu that filters as you type (`ctrl-j`/`ctrl-k` to move, `enter` to run). `:theme`, `:model`, `:ns` and `:run` open a picker.
+- `ctrl-t` opens a terminal box in the same window: type commands straight in.
+- When an agent asks you something (`kx-ask`), it shows as a form: pick an answer for each question, or write your own.
+- Proofs: what agents showed works. Task checks, and commands an agent asked KALYPSO to run as proof (`kx-proof`), with the exit code and output KALYPSO saw.
+- Plugins: any executable in `~/.local/share/kalypso-tui/plugins/` becomes a `:` command.
+
+It keeps its data in `~/.local/share/kalypso-tui` (`KALYPSO_DATA_DIR` to change it), so it doesn't share a database with the desktop app. `ANTHROPIC_API_KEY` connects Anthropic on first start, or connect any provider on the Models page.
+
 ## Run it from source
 
 You need Node 20+, Rust stable and the [Tauri prerequisites](https://tauri.app/start/prerequisites/) for your OS. For sandboxes you also need Docker, or Podman with its API socket (`systemctl --user enable --now podman.socket`).
@@ -202,7 +221,8 @@ Thanks to everyone who has helped build KALYPSO.
 ```
 src/            React UI (views, components, store, generated bindings)
 src-tauri/src/  Rust core: store, ns, vault, sandbox, agent, policy, gateway, budget, inbox, servers, ssh, events, ipc, server
-runner/         The agent runner image (Claude Agent SDK, Claude Code, OpenAI-compatible)
+src-tauri/src/bin/kalypso-tui/  The terminal app (ratatui)
+runner/         The agent runner image (Claude Agent SDK, Claude Code, OpenAI-compatible) and its kx tools
 docs/           Architecture and images
 Dockerfile, compose.yml   kalypso-server in a container
 ```
