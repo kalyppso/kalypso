@@ -1822,7 +1822,90 @@ async fn send(
     if !matches!(m.status.as_str(), "running" | "starting" | "restarting") {
         ipc::agent_start(Core(state), ns.into(), m.id.clone()).await?;
     }
+    let text = attach(state, ns, &m, text, tx).await?;
     ipc::agent_send(Core(state), ns.into(), m.id, text).await
+}
+
+/// Files named in the message (a path dragged into the terminal pastes as one) go into the
+/// agent's sandbox, and the message points at them there, as the desktop app's attachments do.
+async fn attach(
+    state: &AppState,
+    ns: &str,
+    m: &kalypso_lib::agent::AgentRecord,
+    text: String,
+    tx: &mpsc::UnboundedSender<Msg>,
+) -> kalypso_lib::error::Result<String> {
+    let files = local_files(&text);
+    if files.is_empty() {
+        return Ok(text);
+    }
+    let sb = m
+        .sandbox_id
+        .clone()
+        .ok_or_else(|| kalypso_lib::error::KalypsoError::Invalid(format!("{} has no sandbox to put files in", m.name)))?;
+    let (mut rest, mut paths) = (text.clone(), Vec::new());
+    for (token, path) in files {
+        let bytes = std::fs::read(&path).map_err(|e| kalypso_lib::error::KalypsoError::Invalid(format!("{}: {e}", path.display())))?;
+        if bytes.len() > kalypso_lib::sandbox::MAX_ATTACHMENT {
+            return Err(kalypso_lib::error::KalypsoError::Invalid(format!("{} is over 25 MB", path.display())));
+        }
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+        paths.push(kalypso_lib::sandbox::attach(&state.db, &state.rt, ns, &sb, &name, &bytes).await?);
+        rest = rest.replacen(&token, "", 1);
+        let _ = tx.send(Msg::Toast(format!("Attached {name}"), false));
+    }
+    let said = rest.trim();
+    let said = if said.is_empty() { "Have a look at the attached files." } else { said };
+    let list: Vec<String> = paths.iter().map(|p| format!("- {p}")).collect();
+    Ok(format!("{said}{} (read them with your file tool; images and PDFs too):\n{}", kalypso_lib::chats::ATTACHED, list.join("\n")))
+}
+
+/// Words that are files on this machine: absolute or ~ paths, quoted or with escaped spaces
+/// (as terminals paste them), file:// URLs, and Windows paths seen from WSL (C:\ becomes /mnt/c/).
+fn local_files(text: &str) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    let mut chars = text.char_indices().peekable();
+    while let Some((start, c)) = chars.next() {
+        if c.is_whitespace() {
+            continue;
+        }
+        // One word: to the closing quote, or to unescaped whitespace.
+        let (mut word, mut end) = (String::new(), start + c.len_utf8());
+        let quote = matches!(c, '\'' | '"').then_some(c);
+        if quote.is_none() {
+            word.push(c);
+        }
+        while let Some(&(i, ch)) = chars.peek() {
+            end = i + ch.len_utf8();
+            chars.next();
+            match (quote, ch) {
+                (Some(q), ch) if ch == q => break,
+                (Some(_), ch) => word.push(ch),
+                (None, '\\') if chars.peek().is_some_and(|(_, n)| *n == ' ') => {
+                    word.push(' ');
+                    end = chars.next().map_or(end, |(i, n)| i + n.len_utf8());
+                }
+                (None, ch) if ch.is_whitespace() => {
+                    end = i;
+                    break;
+                }
+                (None, ch) => word.push(ch),
+            }
+        }
+        let path = word.strip_prefix("file://").unwrap_or(&word).to_string();
+        let path = match path.as_bytes() {
+            [d, b':', b'\\', ..] if d.is_ascii_alphabetic() => {
+                format!("/mnt/{}/{}", (*d as char).to_ascii_lowercase(), path[3..].replace('\\', "/"))
+            }
+            [b'~', b'/', ..] => format!("{}{}", std::env::var("HOME").unwrap_or_default(), &path[1..]),
+            _ => path,
+        };
+        let path = PathBuf::from(path);
+        if path.is_absolute() && path.is_file() {
+            out.push((text[start..end].trim_end().to_string(), path));
+        }
+    }
+    out
 }
 
 fn env(key: &str) -> Option<String> {
@@ -1901,5 +1984,21 @@ mod tests {
         assert_eq!(mix(Color::Rgb(0, 0, 0), Color::Rgb(200, 100, 50), 0.5), Color::Rgb(100, 50, 25));
         assert!(!set_theme("nope"));
         set_theme("kalypso");
+    }
+}
+
+#[cfg(test)]
+mod attach_tests {
+    #[test]
+    fn finds_files_pasted_into_a_message() {
+        let dir = std::env::temp_dir().join("kx-attach-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("shot.png"), dir.join("my shot.png"));
+        std::fs::write(&a, b"x").unwrap();
+        std::fs::write(&b, b"x").unwrap();
+        let text = format!("look {} and '{}' and {} /nope.png", a.display(), b.display(), b.display().to_string().replace(' ', "\\ "));
+        let found: Vec<_> = super::local_files(&text).into_iter().map(|(_, p)| p).collect();
+        assert_eq!(found, [a.clone(), b.clone(), b.clone()]);
+        assert!(super::local_files("just words, /etc, and ~").is_empty());
     }
 }
