@@ -20,6 +20,8 @@ pub struct Theme {
     pub yellow: Color,
     /// Behind the selected tab.
     pub raised: Color,
+    /// The canvas: near black, tinted with the theme.
+    pub bg: Color,
 }
 
 const fn theme(name: &'static str, a: (u8, u8, u8), b: (u8, u8, u8), raised: (u8, u8, u8)) -> Theme {
@@ -33,6 +35,7 @@ const fn theme(name: &'static str, a: (u8, u8, u8), b: (u8, u8, u8), raised: (u8
         green: Color::Rgb(134, 239, 172),
         yellow: Color::Rgb(253, 224, 71),
         raised: Color::Rgb(raised.0, raised.1, raised.2),
+        bg: Color::Rgb(raised.0 / 4 + 6, raised.1 / 4 + 6, raised.2 / 4 + 8),
     }
 }
 
@@ -117,22 +120,63 @@ pub fn rule(width: u16) -> Line<'static> {
     )
 }
 
-/// kalypso, the sea nymph, over waves that move with `frame`.
+/// Kalypso as the logo draws her (a wireframe head with braided hair, in braille dots), with
+/// light running slowly across her as `frame` moves.
 pub fn figure(frame: usize) -> Vec<Line<'static>> {
-    const ART: [&str; 6] =
-        ["   ▄▄▀▀▀▀▀▄▄   ", "  █ ▄▀▀▀▀▀▄ █  ", " ▐▌ █ ◕ ◕ █ ▐▌ ", " ▐▌ █  ‿  █ ▐▌ ", "  ▀▄▀▄▄▄▄▄▀▄▀  ", " ▄▀▀  ▐█▌  ▀▀▄ "];
-    let mut out: Vec<Line> = ART.iter().enumerate().map(|(i, l)| Line::from(gradient_offset(l, i as f64 / 8.0))).collect();
-    let waves: String = (0..15).map(|i| if (i + frame / 3) % 4 < 2 { '∿' } else { '~' }).collect();
-    out.push(Line::from(gradient_offset(&waves, 0.6)));
-    out
+    const ART: [&str; 14] = [
+        "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣈⡄⡀",
+        "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠠⣼⢸⣴⣫⣴⣶⢶⣶⣤⡀⠆",
+        "⠀⠀⠀⣤⠱⠀⠀⠀⣸⡷⢾⣻⣿⣿⣧⣧⣬⣤⣟⣷⣥⡠⠄",
+        "⠀⠀⠀⢛⢀⡄⣰⣍⣌⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⡆",
+        "⠀⡠⡀⢻⢞⣊⠵⡦⣿⣿⣿⣿⣿⣽⣿⣿⣿⡿⠿⡿⠻⣿⣷⣄",
+        "⠀⢈⡿⣫⡾⣾⠑⣶⣿⣿⣿⣿⣿⣿⣿⠏⠉⠀⠀⠈⠀⠉⣽⣿",
+        "⠀⠘⣧⣾⣭⠿⠓⣿⣿⣿⣿⣿⣿⠏⠁⠰⠀⠁⠀⠃⠀⢰⢻⡷",
+        "⠀⢈⠑⢀⣀⡄⢺⣿⣿⣿⣿⣿⠟⢀⡜⠀⢠⣀⣠⠀⢠⡀⡴⠁",
+        "⠀⠀⠡⣾⠥⡙⢿⣿⣿⢏⡍⢰⡇⡍⠹⢿⣇⣿⣼⡄⣼⡿",
+        "⠀⠀⠀⠘⢆⣹⣸⣿⣿⣿⠾⠁⠀⢄⢠⠊⠘⠁⠃⠀⠈⠻",
+        "⠀⠀⠀⠀⠀⠀⢯⢿⣿⣏⣧⣧⠀⠈⣆⠠⠀⠴⣆⣠⣴",
+        "⠀⠀⠀⠀⠀⠀⢸⣿⡿⠀⡎⠘⣦⡁⠁⢘⡥⣀⣴⡷⠂",
+        "⠀⠀⠀⠀⠀⠀⠸⣯⠃⡠⢸⡘⠾⡝⠦⣦⣐⠟⠻⠁",
+        "⠀⠀⠀⠀⠀⠀⠀⠁⠊⠁⠊⠀⠑⠀⠌⠘⠙⠉⠁",
+    ];
+    let shift = (frame % 120) as f64 / 120.0;
+    ART.iter()
+        .enumerate()
+        .map(|(i, l)| {
+            // Every row as wide as the widest, so centring keeps her shape.
+            let width = ART.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+            let n = width.max(2) as f64;
+            Line::from(
+                l.chars()
+                    .chain(std::iter::repeat('\u{2800}'))
+                    .take(width)
+                    .enumerate()
+                    .map(|(x, c)| {
+                        // A diagonal band of light that wraps around.
+                        let t = ((x as f64 / n + i as f64 / ART.len() as f64) / 2.0 + shift).fract();
+                        let glow = (1.0 - (t - 0.5).abs() * 2.0).powi(2);
+                        Span::styled(c.to_string(), Style::new().fg(mix(along(t), Color::White, glow * 0.45)))
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect()
 }
 
-fn gradient_offset(text: &str, start: f64) -> Vec<Span<'static>> {
-    let n = text.chars().count().max(2) as f64;
-    text.chars()
-        .enumerate()
-        .map(|(i, c)| Span::styled(c.to_string(), Style::new().fg(along(start + (1.0 - start) * i as f64 / n)).bold()))
-        .collect()
+/// The aura: a row whose background glows with the theme's gradient at `from` and fades into
+/// the canvas toward the other end.
+pub fn aura(buf: &mut ratatui::buffer::Buffer, area: Rect, strength: f64, reverse: bool) {
+    let w = area.width.max(2) as f64;
+    for x in area.left()..area.right() {
+        let mut t = (x - area.left()) as f64 / w;
+        if reverse {
+            t = 1.0 - t;
+        }
+        let glow = mix(along(t * 1.6), th().bg, 1.0 - strength * (1.0 - t).powf(1.6));
+        for y in area.top()..area.bottom() {
+            buf[(x, y)].set_bg(glow);
+        }
+    }
 }
 
 pub fn dim(s: impl Into<String>) -> Span<'static> {
@@ -146,7 +190,11 @@ pub fn accent(s: impl Into<String>) -> Span<'static> {
 /// A rounded panel; `focused` gets the accent border.
 pub fn panel(title: &str, focused: bool) -> Block<'static> {
     let color = if focused { th().accent } else { th().faint };
-    let mut b = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(color)).padding(Padding::horizontal(1));
+    let mut b = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(color))
+        .style(Style::new().bg(th().bg))
+        .padding(Padding::horizontal(1));
     if !title.is_empty() {
         b = b.title(Span::styled(format!(" {title} "), Style::new().fg(if focused { th().accent } else { th().dim }).bold()));
     }
@@ -165,11 +213,6 @@ pub fn status(st: &str) -> Vec<Span<'static>> {
         _ => ("○", t.dim),
     };
     vec![Span::styled(format!("{dot} "), Style::new().fg(color)), Span::styled(st.to_string(), Style::new().fg(color))]
-}
-
-/// A small pill: `text` on a coloured background.
-pub fn pill(text: &str, bg: Color) -> Span<'static> {
-    Span::styled(format!(" {text} "), Style::new().fg(Color::Black).bg(bg).bold())
 }
 
 pub fn money(micros: i64) -> String {

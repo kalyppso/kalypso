@@ -32,6 +32,8 @@ pub enum Out {
         remember: bool,
     },
     Toast(String),
+    /// List a provider's models.
+    Models(String),
 }
 
 pub enum Op {
@@ -41,12 +43,16 @@ pub enum Op {
     TaskReview { id: String, approve: bool, note: String },
     PlaybookStart { source: String, name: String, request: String },
     PlaybookStop { id: String },
+    ProviderKey { id: String, key: String },
+    ProviderRemove { id: String },
+    UseModel { model: String },
 }
 
 pub enum Ask {
     NewTask { agent: String },
     SendBack { id: String },
     RunPlaybook { source: String, name: String },
+    ProviderKey { id: String, name: String },
 }
 
 fn up_down(k: &KeyEvent, sel: &mut usize, len: usize) -> bool {
@@ -76,6 +82,13 @@ pub struct Crew {
 }
 
 impl Crew {
+    pub fn click(&mut self, row: usize, st: &AppState, ns: &str) {
+        if row < self.agents.len() {
+            self.sel = row;
+            let _ = self.load_recent(st, ns);
+        }
+    }
+
     pub fn load(&mut self, st: &AppState, ns: &str) -> Res<()> {
         self.agents = ipc::agent_list(Core(st), ns.into())?;
         self.agents.sort_by_key(|a| !a.master);
@@ -184,6 +197,12 @@ pub struct Board {
 }
 
 impl Board {
+    /// A click `x` of `width` across: that column.
+    pub fn click(&mut self, x: u16, width: u16) {
+        self.col = (x as usize * COLUMNS.len() / width.max(1) as usize).min(COLUMNS.len() - 1);
+        self.row = 0;
+    }
+
     pub fn load(&mut self, st: &AppState, ns: &str) -> Res<()> {
         self.tasks = ipc::task_list(Core(st), ns.into())?;
         self.names = ipc::agent_list(Core(st), ns.into())?.into_iter().map(|a| (a.id, a.name)).collect();
@@ -310,6 +329,12 @@ pub struct Playbooks {
 }
 
 impl Playbooks {
+    pub fn click(&mut self, row: usize) {
+        if row < self.books.len() {
+            self.sel = row;
+        }
+    }
+
     pub fn load(&mut self, st: &AppState, ns: &str) -> Res<()> {
         self.books = ipc::playbook_list(Core(st), ns.into())?;
         self.runs = ipc::playbook_runs(Core(st), ns.into())?;
@@ -430,6 +455,12 @@ pub struct Inbox {
 }
 
 impl Inbox {
+    pub fn click(&mut self, row: usize, len: usize) {
+        if row < len {
+            self.sel = row;
+        }
+    }
+
     pub fn load(&mut self, st: &AppState, ns: &str) -> Res<()> {
         self.notes = ipc::inbox_list(Core(st), ns.into())?.into_iter().filter(|n| n.kind != "approval").collect();
         Ok(())
@@ -527,6 +558,12 @@ pub struct Sandboxes {
 }
 
 impl Sandboxes {
+    pub fn click(&mut self, row: usize) {
+        if row < self.list.len() {
+            self.sel = row;
+        }
+    }
+
     pub fn load(&mut self, st: &AppState, ns: &str) -> Res<()> {
         self.list = ipc::sandbox_list(Core(st), ns.into())?;
         Ok(())
@@ -679,5 +716,290 @@ mod tests {
         assert_eq!(super::split_at_word("Fix the flaky test", 9), ("Fix the".into(), "flaky test".into()));
         assert_eq!(super::split_at_word("short", 9), ("short".into(), String::new()));
         assert_eq!(super::split_at_word("abcdefghijkl", 5), ("abcde".into(), "fghijkl".into()));
+    }
+}
+
+// ---------- Proofs ----------
+
+#[derive(Default)]
+pub struct Proofs {
+    list: Vec<kalypso_lib::proofs::Proof>,
+    sel: usize,
+}
+
+impl Proofs {
+    pub fn load(&mut self, st: &AppState, ns: &str) -> Res<()> {
+        self.list = kalypso_lib::proofs::list(&st.db, ns, 300)?;
+        self.sel = self.sel.min(self.list.len().saturating_sub(1));
+        Ok(())
+    }
+
+    pub fn key(&mut self, k: &KeyEvent) -> Out {
+        up_down(k, &mut self.sel, self.list.len());
+        Out::None
+    }
+
+    pub fn click(&mut self, row: usize) {
+        if row < self.list.len() {
+            self.sel = row;
+        }
+    }
+
+    pub fn draw(&self, f: &mut ratatui::Frame, area: Rect) {
+        if self.list.is_empty() {
+            return empty(
+                f,
+                area,
+                "No proofs yet",
+                "Task checks land here, and anything an agent shows with `kx-proof run \"what\" -- command`.",
+            );
+        }
+        let t = th();
+        let [list, detail] = Layout::horizontal([Constraint::Percentage(42), Constraint::Min(30)]).spacing(1).areas(area);
+        let passed = self.list.iter().filter(|p| p.passed()).count();
+        let rows = self.list.iter().enumerate().map(|(i, p)| {
+            let picked = i == self.sel;
+            let (mark, color) = mark(p);
+            let title = if picked { Span::from(p.title.clone()).bold() } else { Span::from(p.title.clone()) };
+            Row::new(vec![
+                Cell::from(Line::from(vec![
+                    Span::styled(if picked { "▌" } else { " " }, Style::new().fg(t.accent)),
+                    Span::styled(format!("{mark} "), Style::new().fg(color)),
+                    title,
+                ])),
+                Cell::from(dim(p.agent.clone())),
+                Cell::from(dim(p.created_at.get(5..16).unwrap_or_default().replace('T', " "))),
+            ])
+        });
+        let title = format!("Proofs · {passed} of {} checked and passing", self.list.len());
+        f.render_widget(
+            Table::new(rows, [Constraint::Min(16), Constraint::Length(12), Constraint::Length(11)]).block(panel(&title, true)),
+            list,
+        );
+
+        let Some(p) = self.list.get(self.sel) else { return };
+        let (mark, color) = mark(p);
+        let field = |k: &str, v: String| Line::from(vec![dim(format!("{k:<9}")), Span::from(v)]);
+        let verdict = match (p.kind.as_str(), p.exit_code) {
+            ("note", _) => "the agent's word, not checked".to_string(),
+            (_, Some(0)) => "KALYPSO ran it: exit 0".to_string(),
+            (_, Some(n)) => format!("KALYPSO ran it: exit {n}"),
+            _ => "KALYPSO ran it: timed out".to_string(),
+        };
+        let mut lines = vec![
+            Line::from(vec![Span::styled(format!("{mark} "), Style::new().fg(color).bold()), Span::from(p.title.clone()).bold()]),
+            Line::from(Span::styled(verdict, Style::new().fg(color))),
+            Line::default(),
+            field("agent", if p.agent.is_empty() { p.agent_id.clone() } else { p.agent.clone() }),
+        ];
+        if !p.task.is_empty() {
+            lines.push(field("task", p.task.clone()));
+        }
+        lines.push(field(
+            "kind",
+            match p.kind.as_str() {
+                "check" => "task check",
+                "run" => "shown by the agent",
+                _ => "note",
+            }
+            .into(),
+        ));
+        lines.push(field("when", p.created_at.replace('T', " ")));
+        if !p.link.is_empty() {
+            lines.push(Line::from(vec![
+                dim(format!("{:<9}", "link")),
+                Span::styled(p.link.clone(), Style::new().fg(t.accent2).underlined()),
+            ]));
+        }
+        if !p.command.is_empty() {
+            lines.push(Line::default());
+            lines.push(Line::from(vec![Span::styled("$ ", Style::new().fg(t.accent)), Span::from(p.command.clone()).bold()]));
+        }
+        if !p.output.is_empty() {
+            lines.push(Line::default());
+            for l in p.output.lines().rev().take(200).collect::<Vec<_>>().into_iter().rev() {
+                lines.push(Line::from(Span::styled(crate::shell::strip_ansi(l), Style::new().fg(t.dim))));
+            }
+        }
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(panel("", false)), detail);
+    }
+}
+
+fn mark(p: &kalypso_lib::proofs::Proof) -> (&'static str, ratatui::style::Color) {
+    let t = th();
+    match (p.kind.as_str(), p.exit_code) {
+        ("note", _) => ("✎", t.accent2),
+        (_, Some(0)) => ("✓", t.green),
+        _ => ("✗", t.red),
+    }
+}
+
+// ---------- Models ----------
+
+#[derive(Default)]
+pub struct Models {
+    list: Vec<kalypso_lib::providers::ModelProvider>,
+    sel: usize,
+    /// Models each provider offers, once asked: provider id → names.
+    pub models: std::collections::HashMap<String, Vec<String>>,
+    /// In the model list (l) rather than the providers.
+    inside: bool,
+    msel: usize,
+    /// kalypso's model now.
+    pub current: String,
+}
+
+impl Models {
+    pub fn load(&mut self, st: &AppState, ns: &str) -> Res<()> {
+        let mut list = ipc::provider_list(Core(st), ns.into())?;
+        list.sort_by_key(|p| (!p.connected, p.local, p.name.to_lowercase()));
+        self.list = list;
+        self.current = kalypso_lib::agent::master::get(&st.db, ns).ok().flatten().map(|m| m.model).unwrap_or_default();
+        Ok(())
+    }
+
+    /// `provider/model` names of every model loaded so far, for `:model`.
+    pub fn names(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.models.iter().flat_map(|(p, ms)| ms.iter().map(move |m| full_name(p, m))).collect();
+        v.sort();
+        v
+    }
+
+    pub fn click(&mut self, row: usize) {
+        if row < self.list.len() {
+            (self.sel, self.inside) = (row, false);
+        }
+    }
+
+    pub fn key(&mut self, k: &KeyEvent) -> Out {
+        let Some(p) = self.list.get(self.sel) else { return Out::None };
+        let models = self.models.get(&p.id).cloned().unwrap_or_default();
+        if self.inside {
+            if up_down(k, &mut self.msel, models.len()) {
+                return Out::None;
+            }
+            return match k.code {
+                KeyCode::Char('h') | KeyCode::Left | KeyCode::Esc => {
+                    self.inside = false;
+                    Out::None
+                }
+                KeyCode::Char('u') | KeyCode::Enter => match models.get(self.msel) {
+                    Some(m) => Out::Op(Op::UseModel { model: full_name(&p.id, m) }),
+                    None => Out::None,
+                },
+                _ => Out::None,
+            };
+        }
+        if up_down(k, &mut self.sel, self.list.len()) {
+            return Out::None;
+        }
+        match k.code {
+            KeyCode::Char('K') | KeyCode::Char('c') => Out::Ask(Ask::ProviderKey { id: p.id.clone(), name: p.name.clone() }),
+            KeyCode::Char('x') if p.connected => Out::Op(Op::ProviderRemove { id: p.id.clone() }),
+            KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter if p.connected || !p.needs_key => {
+                if models.is_empty() {
+                    return Out::Models(p.id.clone());
+                }
+                (self.inside, self.msel) = (true, 0);
+                Out::None
+            }
+            KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter => Out::Ask(Ask::ProviderKey { id: p.id.clone(), name: p.name.clone() }),
+            _ => Out::None,
+        }
+    }
+
+    pub fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        if self.inside {
+            return vec![("j/k", "pick"), ("u", "use for kalypso"), ("h", "back")];
+        }
+        vec![("j/k", "pick"), ("enter", "models"), ("c", "connect key"), ("x", "remove")]
+    }
+
+    pub fn draw(&self, f: &mut ratatui::Frame, area: Rect) {
+        let t = th();
+        let [list, detail] = Layout::horizontal([Constraint::Length(40), Constraint::Min(30)]).spacing(1).areas(area);
+        let connected = self.list.iter().filter(|p| p.connected).count();
+        let rows = self.list.iter().enumerate().map(|(i, p)| {
+            let picked = i == self.sel;
+            let (dot, color) = if p.connected { ("●", t.green) } else { ("○", t.faint) };
+            let name = if picked { Span::from(p.name.clone()).bold() } else { Span::from(p.name.clone()) };
+            let tag = if p.local {
+                "local"
+            } else if !p.free.is_empty() {
+                "free tier"
+            } else {
+                ""
+            };
+            Row::new(vec![
+                Cell::from(Line::from(vec![
+                    Span::styled(if picked { "▌" } else { " " }, Style::new().fg(t.accent)),
+                    Span::styled(format!("{dot} "), Style::new().fg(color)),
+                    name,
+                ])),
+                Cell::from(dim(tag)),
+            ])
+        });
+        let title = format!("Providers · {connected} connected");
+        f.render_widget(Table::new(rows, [Constraint::Min(20), Constraint::Length(10)]).block(panel(&title, !self.inside)), list);
+
+        let Some(p) = self.list.get(self.sel) else { return };
+        let field = |k: &str, v: String| Line::from(vec![dim(format!("{k:<10}")), Span::from(v)]);
+        let mut lines = vec![Line::from(gradient(&p.name, true))];
+        lines.push(if p.connected {
+            Line::from(Span::styled("● connected", Style::new().fg(t.green)))
+        } else if p.needs_key {
+            Line::from(vec![Span::styled("○ not connected", Style::new().fg(t.dim)), dim("  press c to paste a key")])
+        } else {
+            Line::from(Span::styled("○ needs no key: enter lists its models", Style::new().fg(t.dim)))
+        });
+        if !p.note.is_empty() {
+            lines.push(Line::from(dim(p.note.clone())));
+        }
+        lines.push(Line::default());
+        if !p.keys_url.is_empty() {
+            lines.push(Line::from(vec![
+                dim(format!("{:<10}", "keys at")),
+                Span::styled(p.keys_url.clone(), Style::new().fg(t.accent2).underlined()),
+            ]));
+        }
+        if !p.free.is_empty() {
+            lines.push(field("free", p.free.clone()));
+        }
+        if !p.base_url.is_empty() {
+            lines.push(field("address", p.base_url.clone()));
+        }
+        lines.push(field("runs on", p.runtime.clone()));
+        if !self.current.is_empty() {
+            lines.push(field("kalypso", self.current.clone()));
+        }
+        lines.push(Line::default());
+        match self.models.get(&p.id) {
+            None => lines.push(Line::from(dim("Models: press enter to list them."))),
+            Some(ms) if ms.is_empty() => lines.push(Line::from(dim("It lists no models."))),
+            Some(ms) => {
+                lines.push(Line::from(Span::from(format!("Models · {}", ms.len())).bold()));
+                let skip = self.msel.saturating_sub(detail.height.saturating_sub(lines.len() as u16 + 4) as usize);
+                for (i, m) in ms.iter().enumerate().skip(skip) {
+                    let picked = self.inside && i == self.msel;
+                    let using = full_name(&p.id, m) == self.current || *m == self.current;
+                    let mut l = vec![Span::styled(if picked { "▌ " } else { "  " }, Style::new().fg(t.accent))];
+                    l.push(if picked { Span::styled(m.clone(), Style::new().fg(t.accent).bold()) } else { Span::from(m.clone()) });
+                    if using {
+                        l.push(Span::styled("  ✻ kalypso", Style::new().fg(t.accent2)));
+                    }
+                    lines.push(Line::from(l));
+                }
+            }
+        }
+        f.render_widget(Paragraph::new(lines).block(panel("", self.inside)), detail);
+    }
+}
+
+/// How agents name a model: Anthropic's plainly, the rest as `provider/model`.
+fn full_name(provider: &str, model: &str) -> String {
+    if provider == "anthropic" || model.starts_with(&format!("{provider}/")) {
+        model.to_string()
+    } else {
+        format!("{provider}/{model}")
     }
 }

@@ -26,11 +26,14 @@ use std::time::{Duration, Instant};
 
 use kalypso_lib::ipc::{self, AppState, Core};
 use kalypso_lib::{events, server};
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
+};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -39,7 +42,9 @@ use pages::{Ask, Op, Out};
 use theme::*;
 
 pub const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-const PAGES: [&str; 7] = ["Chat", "Crew", "Board", "Playbooks", "Inbox", "Sandboxes", "Spend"];
+const PAGES: [&str; 9] = ["Chat", "Crew", "Board", "Playbooks", "Inbox", "Sandboxes", "Spend", "Proofs", "Models"];
+const PROOFS: usize = 7;
+const MODELS: usize = 8;
 const INBOX: usize = 4;
 
 pub enum Msg {
@@ -55,6 +60,9 @@ pub enum Msg {
     ShellDone(Option<i32>),
     /// Load the namespace again (a new conversation started).
     Reopen,
+    Mouse(MouseEvent),
+    /// A provider's models, or why they couldn't be listed.
+    Models(String, Result<Vec<String>, String>),
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -86,10 +94,14 @@ struct App {
     inbox: pages::Inbox,
     boxes: pages::Sandboxes,
     spend: pages::Spend,
+    proofs: pages::Proofs,
+    models: pages::Models,
+    /// The page drawn last: a page reloads when you open it.
+    last_page: usize,
     shell: shell::Shell,
     stats: status::Stats,
     /// Pages whose data changed since they last loaded.
-    stale: [bool; 7],
+    stale: [bool; PAGES.len()],
     /// Calls waiting for the user, oldest first: `ApprovalRequest`s as JSON.
     approvals: Vec<Value>,
     overlay: Option<Overlay>,
@@ -104,7 +116,6 @@ struct App {
     pending_g: bool,
     frame: usize,
     busy_ops: usize,
-    started: Instant,
 }
 
 impl App {
@@ -124,9 +135,12 @@ impl App {
             inbox: Default::default(),
             boxes: Default::default(),
             spend: Default::default(),
+            proofs: Default::default(),
+            models: Default::default(),
+            last_page: 0,
             shell: Default::default(),
             stats: Default::default(),
-            stale: [true; 7],
+            stale: [true; PAGES.len()],
             approvals: Vec::new(),
             overlay: None,
             toast: None,
@@ -137,7 +151,6 @@ impl App {
             pending_g: false,
             frame: 0,
             busy_ops: 0,
-            started: Instant::now(),
         }
     }
 
@@ -146,7 +159,7 @@ impl App {
         let st = self.state.clone();
         self.ns = ns.clone();
         self.chat = Chat::default();
-        self.stale = [true; 7];
+        self.stale = [true; PAGES.len()];
         self.stats.stale = true;
         if let Some(m) = kalypso_lib::agent::master::get(&st.db, &ns)? {
             self.chat.status = m.status.clone();
@@ -188,7 +201,7 @@ impl App {
                     self.stale[1] = true;
                 }
             }
-            events::TASK_CHANGED => (self.stale[2], self.stale[3]) = (true, true),
+            events::TASK_CHANGED => (self.stale[2], self.stale[3], self.stale[PROOFS]) = (true, true, true),
             events::INBOX => self.stale[INBOX] = true,
             events::SANDBOX_STATUS => self.stale[5] = true,
             events::USAGE | events::BUDGET_ALERT => {
@@ -207,6 +220,9 @@ impl App {
     fn refresh(&mut self) {
         let (st, ns) = (self.state.clone(), self.ns.clone());
         self.stats.refresh(&st, &ns);
+        if self.page != self.last_page {
+            (self.last_page, self.stale[self.page]) = (self.page, true);
+        }
         if !self.stale[self.page] {
             return;
         }
@@ -218,6 +234,8 @@ impl App {
             4 => self.inbox.load(&st, &ns),
             5 => self.boxes.load(&st, &ns),
             6 => self.spend.load(&st, &ns),
+            PROOFS => self.proofs.load(&st, &ns),
+            MODELS => self.models.load(&st, &ns),
             _ => Ok(()),
         };
         if let Err(e) = loaded {
@@ -239,10 +257,11 @@ impl App {
             Constraint::Length(2),
             Constraint::Min(5),
             Constraint::Length(term),
-            Constraint::Length(2),
+            Constraint::Length(1),
             Constraint::Length(1),
         ])
         .areas(f.area());
+        f.render_widget(Block::new().style(Style::new().bg(th().bg)), f.area());
         self.header(f, header);
         let body = Rect { x: body.x + 1, width: body.width.saturating_sub(2), ..body };
         match self.page {
@@ -260,7 +279,9 @@ impl App {
             3 => self.books.draw(f, body),
             4 => self.inbox.draw(f, body, &self.approvals),
             5 => self.boxes.draw(f, body),
-            _ => self.spend.draw(f, body),
+            6 => self.spend.draw(f, body),
+            PROOFS => self.proofs.draw(f, body),
+            _ => self.models.draw(f, body),
         }
         if self.shell.open {
             self.shell.draw(f, Rect { x: shell.x + 1, width: shell.width.saturating_sub(2), ..shell }, self.frame);
@@ -268,10 +289,8 @@ impl App {
         let here = status::Here {
             mode: self.mode_name(),
             ns: &self.ns,
-            engine: &self.engine,
             running: self.crew.agents.iter().filter(|a| a.status == "running").count(),
             waiting: self.approvals.len(),
-            up: self.started.elapsed(),
         };
         self.stats.draw(f, status, &here);
         self.bottom_line(f, line);
@@ -304,7 +323,10 @@ impl App {
                     Ask::NewTask { .. } => "New task".to_string(),
                     Ask::SendBack { .. } => "Send back: what should change?".to_string(),
                     Ask::RunPlaybook { name, .. } => format!("Run {name}: what should it do?"),
+                    Ask::ProviderKey { name, .. } => format!("{name}: paste the API key (kept in the vault)"),
                 };
+                // A key shows as dots.
+                let text = if matches!(ask, Ask::ProviderKey { .. }) { "•".repeat(text.chars().count()) } else { text.clone() };
                 let area = centered(f.area(), 72, 3);
                 f.render_widget(Clear, area);
                 let line = Line::from(vec![Span::styled("› ", Style::new().fg(th().accent)), Span::from(text.clone())]);
@@ -317,6 +339,7 @@ impl App {
 
     fn header(&self, f: &mut ratatui::Frame, area: Rect) {
         let [tabs_area, rule_area] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
+        aura(f.buffer_mut(), tabs_area, 0.3, false);
         let name = " ✻ kalypso ";
         let n = name.chars().count() as f64;
         let mut tabs: Vec<Span> = name
@@ -326,8 +349,8 @@ impl App {
             .collect();
         tabs.push(Span::from("  "));
         for (i, page) in PAGES.iter().enumerate() {
+            let num = if i < 9 { format!("{}", i + 1) } else { String::new() };
             let badge = if i == INBOX && !self.approvals.is_empty() { format!(" {}", self.approvals.len()) } else { String::new() };
-            let num = format!("{}", i + 1);
             if i == self.page {
                 tabs.push(Span::styled(format!(" {num} {page}"), Style::new().fg(th().accent).bg(th().raised).bold()));
                 tabs.push(Span::styled(format!("{badge} "), Style::new().fg(th().yellow).bg(th().raised).bold()));
@@ -339,7 +362,10 @@ impl App {
         }
         f.render_widget(Paragraph::new(Line::from(tabs)), tabs_area);
         let plugins = if self.plugins.is_empty() { String::new() } else { format!("{} plugins  ", self.plugins.len()) };
-        f.render_widget(Paragraph::new(Line::from(dim(format!("{plugins}? help  ")))).alignment(Alignment::Right), tabs_area);
+        f.render_widget(
+            Paragraph::new(Line::from(dim(format!("{plugins}{}  ? help  ", self.engine)))).alignment(Alignment::Right),
+            tabs_area,
+        );
         f.render_widget(Paragraph::new(rule(rule_area.width)), rule_area);
     }
 
@@ -377,7 +403,13 @@ impl App {
     }
 
     fn suggestions(&self, f: &mut ratatui::Frame, body: Rect) {
-        let list = commands::suggest(self.cmdline.trim_start_matches(':'), &self.plugins, &self.books.names(), &self.namespaces);
+        let list = commands::suggest(
+            self.cmdline.trim_start_matches(':'),
+            &self.plugins,
+            &self.books.names(),
+            &self.namespaces,
+            &self.models.names(),
+        );
         if list.is_empty() || self.cmdline.starts_with('!') {
             return;
         }
@@ -407,6 +439,8 @@ impl App {
             3 => vec![("j/k", "pick"), ("r", "run"), ("A", "approve"), ("x", "stop")],
             4 => vec![("j/k", "pick"), ("y/n", "approve/deny"), ("m", "read")],
             5 => vec![("j/k", "pick"), ("s", "start/stop")],
+            PROOFS => vec![("j/k", "pick")],
+            MODELS => self.models.hints(),
             _ => vec![],
         };
         k.extend([("H/L", "page"), (":", "command"), ("!", "shell"), ("ctrl-t", "terminal")]);
@@ -484,6 +518,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let msg = match event::read() {
                 Ok(Event::Key(k)) if k.kind == KeyEventKind::Press => Msg::Key(k),
                 Ok(Event::Resize(..)) => Msg::Redraw,
+                Ok(Event::Mouse(m)) if !matches!(m.kind, MouseEventKind::Moved | MouseEventKind::Drag(_)) => Msg::Mouse(m),
                 Ok(_) => continue,
                 Err(_) => return,
             };
@@ -520,8 +555,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut term = ratatui::init();
+    let _ = ratatui::crossterm::execute!(std::io::stdout(), EnableMouseCapture);
     let result = run(&mut term, &mut app, &tx, &mut rx).await;
     app.shell.kill();
+    let _ = ratatui::crossterm::execute!(std::io::stdout(), DisableMouseCapture);
     ratatui::restore();
     result
 }
@@ -555,7 +592,7 @@ async fn run(
                 if error {
                     app.chat.busy = false;
                 }
-                app.stale = [true; 7];
+                app.stale = [true; PAGES.len()];
                 app.toast(text, error);
             }
             Msg::ShellLine(l, err) => app.shell.push(l, err),
@@ -572,6 +609,22 @@ async fn run(
             Msg::Key(k) => {
                 if key(app, k, tx) {
                     return Ok(());
+                }
+            }
+            Msg::Mouse(m) => {
+                let size = term.size()?;
+                if mouse(app, m, Rect::new(0, 0, size.width, size.height), tx) {
+                    return Ok(());
+                }
+            }
+            Msg::Models(id, got) => {
+                app.busy_ops = app.busy_ops.saturating_sub(1);
+                match got {
+                    Ok(list) => {
+                        app.toast(format!("{id}: {} models", list.len()), false);
+                        app.models.models.insert(id, list);
+                    }
+                    Err(e) => app.toast(e, true),
                 }
             }
         }
@@ -651,6 +704,7 @@ fn overlay_key(app: &mut App, overlay: Overlay, k: KeyEvent, tx: &mpsc::Unbounde
                     Ask::NewTask { agent } => Op::TaskCreate { agent, title: text },
                     Ask::SendBack { id } => Op::TaskReview { id, approve: false, note: text },
                     Ask::RunPlaybook { source, name } => Op::PlaybookStart { source, name, request: text },
+                    Ask::ProviderKey { id, .. } => Op::ProviderKey { id, key: text.trim().to_string() },
                 };
                 spawn_op(app, op, tx);
             }
@@ -681,7 +735,7 @@ fn command_key(app: &mut App, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) -> b
             }
         }
         KeyCode::Tab => {
-            let list = commands::suggest(&app.cmdline, &app.plugins, &app.books.names(), &app.namespaces);
+            let list = commands::suggest(&app.cmdline, &app.plugins, &app.books.names(), &app.namespaces, &app.models.names());
             if let Some((cmd, _)) = list.first() {
                 app.cmdline = format!("{cmd} ");
             }
@@ -716,6 +770,11 @@ fn insert_key(app: &mut App, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) -> bo
         }
         KeyCode::Char('w') if ctrl => delete_word(&mut c.input),
         KeyCode::Char('u') if ctrl => c.input.clear(),
+        // Claude-style: a line starting with / is a command.
+        KeyCode::Enter if c.input.starts_with('/') && c.input.len() > 1 => {
+            let line = std::mem::take(&mut c.input);
+            return command(app, line[1..].trim(), tx);
+        }
         KeyCode::Enter if !c.input.trim().is_empty() => {
             let text = std::mem::take(&mut c.input);
             (c.back, c.busy, c.pending) = (0, true, Some(text.clone()));
@@ -751,7 +810,7 @@ fn normal_key(app: &mut App, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) -> bo
         KeyCode::Char('q') => return true,
         KeyCode::Tab | KeyCode::Char('L') => app.page = (app.page + 1) % PAGES.len(),
         KeyCode::BackTab | KeyCode::Char('H') => app.page = (app.page + PAGES.len() - 1) % PAGES.len(),
-        KeyCode::Char(c @ '1'..='7') => app.page = c as usize - '1' as usize,
+        KeyCode::Char(c @ '1'..='9') => app.page = c as usize - '1' as usize,
         KeyCode::Char('i' | 'a') | KeyCode::Enter if app.page == 0 => app.mode = Mode::Insert,
         _ if app.page == 0 => {
             let c = &mut app.chat;
@@ -776,12 +835,85 @@ fn normal_key(app: &mut App, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) -> bo
                 3 => app.books.key(&k, &st, &ns),
                 4 => app.inbox.key(&k, &app.approvals, &st, &ns),
                 5 => app.boxes.key(&k),
+                PROOFS => app.proofs.key(&k),
+                MODELS => app.models.key(&k),
                 _ => Out::None,
             };
             act(app, out, tx);
         }
     }
     false
+}
+
+/// Where each tab sits on the top row: (first column, one past the last).
+fn tab_spans(app: &App) -> Vec<(u16, u16)> {
+    let mut x = " ✻ kalypso ".chars().count() as u16 + 2;
+    PAGES
+        .iter()
+        .enumerate()
+        .map(|(i, page)| {
+            let badge = if i == INBOX && !app.approvals.is_empty() { format!(" {}", app.approvals.len()) } else { String::new() };
+            let w = (format!(" {} {page}{badge} ", i + 1)).chars().count() as u16;
+            x += w;
+            (x - w, x)
+        })
+        .collect()
+}
+
+/// The mouse: the wheel scrolls, a click picks a tab, a row, or starts writing. True quits.
+fn mouse(app: &mut App, m: MouseEvent, area: Rect, tx: &mpsc::UnboundedSender<Msg>) -> bool {
+    if app.overlay.is_some() || app.mode == Mode::Command {
+        if matches!(m.kind, MouseEventKind::Down(_)) && matches!(app.overlay, Some(Overlay::Help)) {
+            app.overlay = None;
+        }
+        return false;
+    }
+    let term = if app.shell.open { (area.height / 3).clamp(6, 14) } else { 0 };
+    let body = Rect { x: 1, y: 2, width: area.width.saturating_sub(2), height: area.height.saturating_sub(4 + term) };
+    let (x, y) = (m.column, m.row);
+    let arrow = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    match m.kind {
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+            let up = m.kind == MouseEventKind::ScrollUp;
+            if app.page == 0 {
+                let c = &mut app.chat;
+                c.back = if up { c.back.saturating_add(3) } else { c.back.saturating_sub(3) };
+                return false;
+            }
+            let mode = std::mem::replace(&mut app.mode, Mode::Normal);
+            let quit = normal_key(app, arrow(if up { KeyCode::Up } else { KeyCode::Down }), tx);
+            app.mode = mode;
+            quit
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            if y == 0 {
+                if let Some(i) = tab_spans(app).iter().position(|(a, b)| (*a..*b).contains(&x)) {
+                    app.page = i;
+                    app.mode = if i == 0 { Mode::Insert } else { Mode::Normal };
+                }
+                return false;
+            }
+            if !(body.y..body.bottom()).contains(&y) {
+                return false;
+            }
+            // Rows start under the panel's top border.
+            let row = (y - body.y).saturating_sub(1) as usize;
+            let (st, ns) = (app.state.clone(), app.ns.clone());
+            match app.page {
+                0 => app.mode = Mode::Insert,
+                1 => app.crew.click(row, &st, &ns),
+                2 => app.board.click(x.saturating_sub(body.x), body.width),
+                3 => app.books.click(row),
+                4 => app.inbox.click(row, app.approvals.len() + usize::MAX / 2),
+                5 => app.boxes.click(row.saturating_sub(1)),
+                PROOFS => app.proofs.click(row),
+                MODELS => app.models.click(row),
+                _ => {}
+            }
+            false
+        }
+        _ => false,
+    }
 }
 
 fn act(app: &mut App, out: Out, tx: &mpsc::UnboundedSender<Msg>) {
@@ -791,6 +923,14 @@ fn act(app: &mut App, out: Out, tx: &mpsc::UnboundedSender<Msg>) {
         Out::Ask(ask) => app.overlay = Some(Overlay::Prompt(ask, String::new())),
         Out::Decide { id, approve, remember } => decide(app, id, approve, remember),
         Out::Toast(t) => app.toast(t, false),
+        Out::Models(id) => {
+            app.busy_ops += 1;
+            let (st, ns, tx) = (app.state.clone(), app.ns.clone(), tx.clone());
+            tokio::spawn(async move {
+                let got = ipc::provider_models(Core(&st), ns, id.clone()).await.map_err(|e| e.to_string());
+                let _ = tx.send(Msg::Models(id, got));
+            });
+        }
     }
 }
 
@@ -816,6 +956,24 @@ fn command(app: &mut App, line: &str, tx: &mpsc::UnboundedSender<Msg>) -> bool {
     match head {
         "q" | "q!" | "qa" | "quit" | "wq" => return true,
         "help" | "h" | "keys" => app.overlay = Some(Overlay::Help),
+        "model" if rest.is_empty() => app.page = MODELS,
+        "model" => spawn_op(app, Op::UseModel { model: rest.to_string() }, tx),
+        "export" => {
+            let path = app.dir.join("exports").join(format!("chat-{}.md", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+            let mut md = String::new();
+            for (kind, text) in &app.chat.lines {
+                match kind.as_str() {
+                    "input" => md.push_str(&format!("## You\n\n{text}\n\n")),
+                    "text" | "result" => md.push_str(&format!("## kalypso\n\n{text}\n\n")),
+                    _ => {}
+                }
+            }
+            let saved = std::fs::create_dir_all(path.parent().unwrap()).and_then(|_| std::fs::write(&path, md));
+            match saved {
+                Ok(()) => app.toast(format!("Saved {}", path.display()), false),
+                Err(e) => app.toast(e.to_string(), true),
+            }
+        }
         "new" => {
             let (st, ns, tx) = (app.state.clone(), app.ns.clone(), tx.clone());
             app.busy_ops += 1;
@@ -950,6 +1108,21 @@ fn spawn_op(app: &mut App, op: Op, tx: &mpsc::UnboundedSender<Msg>) {
                     format!("{}: started", r.name)
                 }
                 Op::PlaybookStop { id } => format!("{}: stopped", ipc::playbook_stop(c(), ns, id).await?.name),
+                Op::ProviderKey { id, key } => {
+                    let input = serde_json::from_value(serde_json::json!({ "id": id, "api_key": key }))
+                        .map_err(|e| kalypso_lib::error::KalypsoError::Invalid(e.to_string()))?;
+                    format!("{}: connected", ipc::provider_save(c(), ns, input)?.name)
+                }
+                Op::ProviderRemove { id } => {
+                    ipc::provider_remove(c(), ns, id.clone())?;
+                    format!("{id}: removed")
+                }
+                Op::UseModel { model } => {
+                    let m = ipc::master_ensure(c(), ns.clone(), None).await?;
+                    let patch = kalypso_lib::agent::AgentPatch { model: Some(model.clone()), ..Default::default() };
+                    ipc::agent_update(c(), ns, m.id, patch).await?;
+                    format!("kalypso now uses {model}")
+                }
             })
         }
         .await;

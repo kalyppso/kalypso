@@ -467,7 +467,8 @@ The gateway (§4.5) checks the applicable caps before forwarding each request; w
 ### 4.24 Terminal app (`kalypso-tui`)
 
 - **What it is** (`src-tauri/src/bin/kalypso-tui/`, built with `--features tui`): KALYPSO in a terminal, drawn with ratatui. Like `kalypso-server` it runs the core in its own process (`boot`), so it works over SSH on a machine with no desktop. It keeps its data in `~/.local/share/kalypso-tui` (`KALYPSO_DATA_DIR`); pointing it at the desktop app's folder while the app runs would put two cores on one database and one gateway port.
-- **Pages**: Chat (kalypso, replies as they're written), Crew (agents and their latest run; start, stop, pause, new task), Board (task columns; add, approve, send back), Playbooks (workflows: phases and gates, runs; approve a version, run, stop), Inbox (approvals with the full call, notifications), Sandboxes (start, stop) and Spend (the month against the budget, spend per day and per model).
+- **Pages**: Chat (kalypso, replies as they're written), Crew (agents and their latest run; start, stop, pause, new task), Board (task columns; add, approve, send back), Playbooks (workflows: phases and gates, runs; approve a version, run, stop), Inbox (approvals with the full call, notifications), Sandboxes (start, stop), Spend (the month against the budget, spend per day and per model), Proofs (below) and Models (every provider: connect it with a key, list its models, and pick one for kalypso; `:model provider/model` does the same).
+- **Mouse**: the wheel scrolls, a click picks a tab or a row, a click in Chat starts writing. In Chat a line starting with `/` runs as a command, as `:` does in normal mode; `:export` saves the conversation as Markdown.
 - **Vim-style keys**: Normal mode moves and acts (`H`/`L` pages, `j`/`k`, `gg`/`G`), `i` writes to kalypso, `:` opens the command line (completion with Tab, history with ↑↓; `commands.rs`), `!cmd` runs a shell command. The status line shows kalypso's model and effort, the month's budget as a gauge, today's spend, tokens and cache share, the crew and what waits.
 - **Terminal box** (`shell.rs`): `!cmd` and plugins run on this machine with the user's shell, output in a pane of the same window (colour codes taken out, the last 2000 lines kept). Ctrl-C or `:kill` stops it.
 - **Plugins**: any executable file in `<data>/plugins/` is a `:name` command, run in the terminal box with `KALYPSO_NS`, `KALYPSO_DATA_DIR` and `KALYPSO_PAGE` set. Built-in commands are one row in `COMMANDS` and one match arm.
@@ -475,6 +476,16 @@ The gateway (§4.5) checks the applicable caps before forwarding each request; w
 - **How it talks to the core**: it calls the same functions as the desktop's commands (`ipc::*` with `Core(&state)`) and follows the same events, through `server::Hub::subscribe`. Approvals are answered with `policy_decide`, so they're audited as the user's.
 - **Settings**: `KALYPSO_NS` opens a namespace; `ANTHROPIC_API_KEY` connects Anthropic if it isn't yet. Logs go to `<data>/logs/kalypso-tui*.log`, never the screen.
 - **Not yet**: connecting other providers, sandbox terminals, Settings, policies and memory.
+
+### 4.25 Proofs
+
+Evidence, from the agents' own work, that something works (`proofs` table, `src-tauri/src/proofs.rs`). Three kinds:
+
+- `check`: every task check (`verify`) KALYPSO runs is kept with its command, exit code and the end of its output.
+- `run`: an agent runs `kx-proof run "what it shows" -- command` (`POST /_kalypso/proofs`). KALYPSO checks the command against the namespace's policies, runs it in the agent's sandbox itself (as the task check does: `task::run_in_agent`), hides secret values in the output, and keeps it. The output is what KALYPSO saw, not what the agent says.
+- `note`: `kx-proof note "what it is" --link URL`: what the agent says, with an http(s) link. Not checked, and shown as such.
+
+A proof belongs to the task its agent is running, if any. Agents learn the command from their task brief. The terminal app shows them on its Proofs page; the desktop app doesn't yet.
 
 ## 5. Data model (SQLite)
 

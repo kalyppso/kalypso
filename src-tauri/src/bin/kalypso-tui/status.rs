@@ -1,11 +1,11 @@
-//! The status line: kalypso's model, where you are, the month's budget as a gauge, today's
-//! spend and tokens, the crew, and the editing mode.
+//! The status line, one calm row: the mode, where you are and kalypso's model on the left;
+//! the crew, what waits, and the money on the right.
 
 use std::time::{Duration, Instant};
 
 use kalypso_lib::gateway::UsageTotals;
 use kalypso_lib::ipc::{self, AppState, Core};
-use ratatui::layout::Rect;
+use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
@@ -28,10 +28,8 @@ pub struct Stats {
 pub struct Here<'a> {
     pub mode: &'a str,
     pub ns: &'a str,
-    pub engine: &'a str,
     pub running: usize,
     pub waiting: usize,
-    pub up: Duration,
 }
 
 impl Stats {
@@ -54,60 +52,48 @@ impl Stats {
 
     pub fn draw(&self, f: &mut ratatui::Frame, area: Rect, h: &Here) {
         let t = th();
-        let sep = || Span::styled("  │  ", Style::new().fg(t.faint));
-
-        // Line one: model, where, the month, today.
-        let model = if self.model.is_empty() { "kalypso".to_string() } else { self.model.clone() };
-        let mut one = vec![Span::styled(format!(" ✻ {model} "), Style::new().fg(Color::Black).bg(t.accent).bold()), Span::from(" ")];
-        one.push(Span::styled(format!("◆ {}", h.ns), Style::new().fg(t.accent2).bold()));
-        one.push(dim(format!("  ⎔ {}", h.engine)));
-        one.push(sep());
-        if self.limit > 0 {
-            let ratio = self.month_spent as f64 / self.limit as f64;
-            one.extend(gauge(ratio, 14, self.alert_at));
-            let color = if ratio >= self.alert_at { t.yellow } else { t.accent };
-            one.push(Span::styled(format!(" {:.0}% ", ratio * 100.0), Style::new().fg(color).bold()));
-            one.push(dim(format!("{}/{}", money(self.month_spent), money(self.limit))));
-        } else {
-            one.push(dim(format!("{} this month · no limit", money(self.month_spent))));
-        }
-        if let Some(u) = &self.today {
-            one.push(sep());
-            one.push(Span::styled(money(u.cost_micros), Style::new().fg(t.green).bold()));
-            one.push(dim(" today  "));
-            one.push(Span::from(format!("↑{} ↓{}", tokens(u.input_tokens + u.cache_read + u.cache_write), tokens(u.output_tokens))));
-            let read = u.input_tokens + u.cache_read + u.cache_write;
-            if read > 0 {
-                one.push(dim(format!("  cache {:.0}%", u.cache_read as f64 * 100.0 / read as f64)));
-            }
-            one.push(dim(format!("  {} calls", u.requests)));
-        }
-        one.push(sep());
-        let m = h.up.as_secs() / 60;
-        one.push(dim(format!("◷ {}h{:02}m", m / 60, m % 60)));
-
-        // Line two: the mode, the crew, what waits.
-        let mode_bg = match h.mode {
+        aura(f.buffer_mut(), area, 0.22, true);
+        let gap = || Span::from("   ");
+        let mode_color = match h.mode {
             "INSERT" => t.green,
             "COMMAND" => t.yellow,
             _ => t.accent,
         };
-        let mut two = vec![pill(h.mode, mode_bg), Span::from(" ")];
-        two.push(Span::styled(format!("● {} running", h.running), Style::new().fg(if h.running > 0 { t.accent } else { t.dim })));
-        two.push(sep());
-        if h.waiting > 0 {
-            two.push(Span::styled(format!("◐ {} waiting", h.waiting), Style::new().fg(t.yellow).bold()));
-            two.push(dim("  ctrl-y / ctrl-n"));
-        } else {
-            two.push(Span::styled("✓ nothing waiting", Style::new().fg(t.green)));
-        }
+        let mut left = vec![Span::styled(format!(" {} ", h.mode), Style::new().fg(Color::Black).bg(mode_color).bold()), Span::from("  ")];
+        left.push(Span::styled(h.ns.to_string(), Style::new().fg(t.accent2).bold()));
+        left.push(gap());
+        left.push(Span::styled("✻ ", Style::new().fg(t.accent)));
+        left.push(Span::from(if self.model.is_empty() { "kalypso".to_string() } else { self.model.clone() }));
         if !self.effort.is_empty() {
-            two.push(sep());
-            two.push(Span::styled(format!("◆ {}", self.effort), Style::new().fg(t.accent2)));
+            left.push(dim(format!(" · {}", self.effort)));
         }
-        two.push(sep());
-        two.push(dim(format!("theme {}", t.name)));
+        f.render_widget(Paragraph::new(Line::from(left)), area);
 
-        f.render_widget(Paragraph::new(vec![Line::from(one), Line::from(two)]), area);
+        let mut right = Vec::new();
+        if h.running > 0 {
+            right.push(Span::styled(format!("● {} running", h.running), Style::new().fg(t.accent)));
+            right.push(gap());
+        }
+        if h.waiting > 0 {
+            right.push(Span::styled(format!("◐ {} waiting", h.waiting), Style::new().fg(t.yellow).bold()));
+            right.push(gap());
+        }
+        if let Some(u) = self.today.as_ref().filter(|u| u.requests > 0) {
+            let read = u.input_tokens + u.cache_read + u.cache_write;
+            right.push(dim(format!("↑{} ↓{}", tokens(read), tokens(u.output_tokens))));
+            right.push(gap());
+            right.push(Span::from(money(u.cost_micros)).bold());
+            right.push(dim(" today"));
+            right.push(gap());
+        }
+        if self.limit > 0 {
+            let ratio = self.month_spent as f64 / self.limit as f64;
+            right.extend(gauge(ratio, 10, self.alert_at));
+            right.push(dim(format!(" {} of {}", money(self.month_spent), money(self.limit))));
+        } else {
+            right.push(dim(format!("{} this month", money(self.month_spent))));
+        }
+        right.push(Span::from(" "));
+        f.render_widget(Paragraph::new(Line::from(right)).alignment(Alignment::Right), area);
     }
 }

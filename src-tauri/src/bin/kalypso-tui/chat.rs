@@ -134,7 +134,9 @@ impl Chat {
 }
 
 fn welcome(f: &mut ratatui::Frame, area: Rect, frame: usize) {
-    let mut lines = figure(frame);
+    // The figure only when she fits with the rest.
+    let mut lines = if area.height >= 30 { figure(frame) } else { Vec::new() };
+    let top = lines.len() + 3;
     lines.push(Line::default());
     lines.push(Line::from(gradient("kalypso", true)));
     lines.push(Line::from(dim("Ask for something. It plans, starts agents and reports back.")));
@@ -150,7 +152,7 @@ fn welcome(f: &mut ratatui::Frame, area: Rect, frame: usize) {
     let h = lines.len() as u16;
     // The figure and title centred; the starters line up on the left.
     let n = lines.len();
-    let lines: Vec<Line> = lines.into_iter().enumerate().map(|(i, l)| if i < 10 || i == n - 1 { l.centered() } else { l }).collect();
+    let lines: Vec<Line> = lines.into_iter().enumerate().map(|(i, l)| if i < top || i == n - 1 { l.centered() } else { l }).collect();
     f.render_widget(Paragraph::new(lines), centered(area, 80, h));
 }
 

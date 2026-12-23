@@ -27,6 +27,7 @@ pub mod playbook;
 pub mod policy;
 pub mod presets;
 pub mod prompts;
+pub mod proofs;
 pub mod providers;
 pub mod repo;
 pub mod sandbox;

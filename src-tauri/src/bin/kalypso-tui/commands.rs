@@ -24,6 +24,10 @@ pub const COMMANDS: &[Cmd] = &[
     c("inbox", "", "go to the Inbox"),
     c("sandboxes", "", "go to Sandboxes"),
     c("spend", "", "go to Spend"),
+    c("proofs", "", "go to Proofs: what the agents showed works"),
+    c("models", "", "go to Models: providers, keys and models"),
+    c("model", "<provider/model>", "change kalypso's model"),
+    c("export", "", "save this conversation as Markdown"),
     c("new", "", "start a new conversation with kalypso"),
     c("task", "<title>", "add a task for the selected or first crew member"),
     c("run", "<playbook> [request]", "start a playbook"),
@@ -65,7 +69,7 @@ fn executable(p: &Path) -> bool {
 }
 
 /// What could complete `input`: (the whole line it completes to, a note).
-pub fn suggest(input: &str, plugins: &[String], playbooks: &[String], namespaces: &[String]) -> Vec<(String, String)> {
+pub fn suggest(input: &str, plugins: &[String], playbooks: &[String], namespaces: &[String], models: &[String]) -> Vec<(String, String)> {
     let (head, rest) = input.split_once(' ').unwrap_or((input, ""));
     let values = |list: Vec<String>| -> Vec<(String, String)> {
         list.into_iter().filter(|v| v.starts_with(rest)).map(|v| (format!("{head} {v}"), String::new())).collect()
@@ -76,6 +80,7 @@ pub fn suggest(input: &str, plugins: &[String], playbooks: &[String], namespaces
             "ns" => values(namespaces.to_vec()),
             "run" if !rest.contains(' ') => values(playbooks.to_vec()),
             "approve" | "deny" => values(vec!["all".into()]),
+            "model" => values(models.to_vec()),
             _ => vec![],
         };
     }
@@ -95,9 +100,9 @@ mod tests {
     #[test]
     fn completes_commands_and_their_values() {
         let names = |v: Vec<(String, String)>| v.into_iter().map(|(n, _)| n).collect::<Vec<_>>();
-        assert_eq!(names(suggest("th", &[], &[], &[])), ["theme"]);
-        assert_eq!(names(suggest("theme oc", &[], &[], &[])), ["theme ocean"]);
-        assert_eq!(names(suggest("run re", &[], &["release".into(), "review".into()], &[])), ["run release", "run review"]);
-        assert_eq!(names(suggest("gi", &["gitlog".into()], &[], &[])), ["gitlog"]);
+        assert_eq!(names(suggest("th", &[], &[], &[], &[])), ["theme"]);
+        assert_eq!(names(suggest("theme oc", &[], &[], &[], &[])), ["theme ocean"]);
+        assert_eq!(names(suggest("run re", &[], &["release".into(), "review".into()], &[], &[])), ["run release", "run review"]);
+        assert_eq!(names(suggest("gi", &["gitlog".into()], &[], &[], &[])), ["gitlog"]);
     }
 }

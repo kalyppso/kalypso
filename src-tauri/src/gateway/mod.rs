@@ -42,6 +42,7 @@ pub mod git;
 pub mod kx;
 pub mod links;
 pub mod loops;
+pub mod proofs;
 pub mod secrets;
 pub mod servers;
 pub mod sessions;
@@ -800,6 +801,7 @@ impl Gateway {
             .route("/_kalypso/git/credential", post(git::credential))
             .route("/_kalypso/servers", get(servers::list))
             .route("/_kalypso/servers/exec", post(servers::exec))
+            .route("/_kalypso/proofs", post(proofs::give))
             .route("/_kalypso/github/{*path}", axum::routing::any(git::api))
             .route("/_kalypso/agents", get(agents::list).post(agents::create))
             .route("/_kalypso/agents/{name}", get(agents::show).delete(agents::remove))
