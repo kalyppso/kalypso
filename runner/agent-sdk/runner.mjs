@@ -196,7 +196,7 @@ if (task) push(task);
 async function* messages() {
   for (;;) {
     while (queue.length) {
-      const text = queue.shift();
+      const text = queue.splice(0).join("\n\n"); // what arrived together goes in as one message
       store.record([{ role: "user", text }]);
       yield { type: "user", message: { role: "user", content: text }, parent_tool_use_id: null, session_id: "" };
     }

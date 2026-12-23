@@ -311,6 +311,10 @@ impl App {
     /// Reload the open page if its data changed, and the status line's numbers.
     fn refresh(&mut self) {
         let (st, ns) = (self.state.clone(), self.ns.clone());
+        let agent = self.chat.with.as_ref().and(self.chat.master.clone());
+        if agent != self.stats.agent {
+            (self.stats.agent, self.stats.stale) = (agent, true);
+        }
         self.stats.refresh(&st, &ns);
         if self.page != self.last_page {
             (self.last_page, self.stale[self.page]) = (self.page, true);
@@ -613,8 +617,15 @@ impl App {
             2 => self.board.hints(),
             3 => vec![("j/k", "pick"), ("r", "run"), ("A", "approve"), ("x", "stop")],
             4 => vec![("j/k", "pick"), ("y/n", "approve/deny"), ("m", "read")],
-            5 => vec![("j/k", "pick"), ("o", "open shell"), ("s", "start/stop"), ("R R", "make again")],
-            PROOFS => vec![("j/k", "pick")],
+            5 => vec![
+                ("j/k", "pick"),
+                ("o", "open shell"),
+                ("s", "start/stop"),
+                ("R R", "make again"),
+                ("n n", "internet"),
+                ("t t", "tools"),
+            ],
+            PROOFS => vec![("j/k", "pick"), ("J/K", "scroll"), ("enter", "full width")],
             MODELS => self.models.hints(),
             VAULT => vec![("j/k", "pick"), ("n", "add"), ("X X", "delete")],
             _ => vec![],
@@ -830,7 +841,13 @@ async fn run(
                 }
                 app.frame += 1;
             }
-            Msg::Core(v) => app.apply(&v),
+            Msg::Core(v) => {
+                app.apply(&v);
+                if std::mem::take(&mut app.chat.turn_done) && !app.chat.queued.is_empty() {
+                    let text = std::mem::take(&mut app.chat.queued).join("\n\n");
+                    send_now(app, text, tx);
+                }
+            }
             Msg::Master(id) => app.chat.master = Some(id),
             Msg::Toast(text, error) => {
                 app.busy_ops = app.busy_ops.saturating_sub(1);
@@ -1249,14 +1266,13 @@ fn insert_key(app: &mut App, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) -> bo
         }
         KeyCode::Enter if !c.input.trim().is_empty() => {
             let text = std::mem::take(&mut c.input);
-            (c.back, c.busy, c.pending, c.since) = (0, true, Some(text.clone()), Some(Instant::now()));
-            let (state, ns, tx) = (app.state.clone(), app.ns.clone(), tx.clone());
-            let to = c.with.is_some().then(|| c.master.clone()).flatten();
-            tokio::spawn(async move {
-                if let Err(e) = send(&state, &ns, to, text, &tx).await {
-                    let _ = tx.send(Msg::Toast(e.to_string(), true));
-                }
-            });
+            // While it works, hold the message: what piles up goes in as one when the turn ends.
+            if c.busy {
+                c.queued.push(text);
+                c.back = 0;
+                return false;
+            }
+            send_now(app, text, tx);
         }
         KeyCode::Char(n @ '1'..='4') if c.input.is_empty() && c.lines.is_empty() && c.pending.is_none() => {
             c.input = STARTERS[n as usize - '1' as usize].to_string();
@@ -1547,8 +1563,16 @@ fn command(app: &mut App, line: &str, tx: &mpsc::UnboundedSender<Msg>) -> bool {
             _ if rest == "kalypso" => chat_with(app, None, tx),
             _ => app.toast(format!("There is no agent called {rest}"), true),
         },
+        // For the agent chat talks to: kalypso, or the one picked with :talk.
+        "model" if rest.is_empty() && app.chat.with.is_some() => {
+            app.model_for = app.chat.master.clone();
+            pick_model(app, "agent-model", tx);
+        }
         "model" if rest.is_empty() => pick_model(app, "model", tx),
-        "model" => spawn_op(app, Op::UseModel { agent: None, model: rest.to_string() }, tx),
+        "model" => {
+            let agent = app.chat.with.as_ref().and(app.chat.master.clone());
+            spawn_op(app, Op::UseModel { agent, model: rest.to_string() }, tx);
+        }
         "agent-model" if !rest.is_empty() => {
             let agent = app.model_for.take();
             spawn_op(app, Op::UseModel { agent, model: rest.to_string() }, tx)
@@ -1691,6 +1715,14 @@ fn spawn_op(app: &mut App, op: Op, tx: &mpsc::UnboundedSender<Msg>) {
                     };
                     format!("{}: {}", a.name, a.status)
                 }
+                Op::SandboxNetwork { id, network } => {
+                    let b = ipc::sandbox_set_network(c(), ns, id, network).await?;
+                    format!("{} made again, internet {}; start its agent", b.name, pages::net_label(&b.network))
+                }
+                Op::SandboxProfile { id, profile } => {
+                    let b = ipc::sandbox_set_profile(c(), ns, id, profile).await?;
+                    format!("{} made again with the {} tools; start its agent", b.name, b.profile.as_str())
+                }
                 Op::SandboxRebuild { id } => {
                     let b = ipc::sandbox_rebuild(c(), ns, id).await?;
                     format!("{} made again; start its agent", b.name)
@@ -1750,6 +1782,19 @@ fn spawn_op(app: &mut App, op: Op, tx: &mpsc::UnboundedSender<Msg>) {
 }
 
 /// As the desktop chat sends: make kalypso if needed, start it if it's stopped, then send.
+/// Send a chat message now, to kalypso or the agent chat talks to.
+fn send_now(app: &mut App, text: String, tx: &mpsc::UnboundedSender<Msg>) {
+    let c = &mut app.chat;
+    (c.back, c.busy, c.pending, c.since) = (0, true, Some(text.clone()), Some(Instant::now()));
+    let (state, ns, tx) = (app.state.clone(), app.ns.clone(), tx.clone());
+    let to = c.with.is_some().then(|| c.master.clone()).flatten();
+    tokio::spawn(async move {
+        if let Err(e) = send(&state, &ns, to, text, &tx).await {
+            let _ = tx.send(Msg::Toast(e.to_string(), true));
+        }
+    });
+}
+
 /// `to`: an agent talked to directly (c on Crew); None is kalypso.
 async fn send(
     state: &AppState,

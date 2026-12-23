@@ -220,7 +220,7 @@ impl SandboxProvider for MicrosandboxProvider {
             kind: KIND.into(),
             label: "Microsandbox".into(),
             isolation: "microvm".into(),
-            network_modes: vec!["isolated".into(), "internet".into()],
+            network_modes: vec!["isolated".into(), "internet".into(), "open".into()],
             resource_limits: true,
             remote: false,
         }
@@ -284,6 +284,11 @@ impl SandboxProvider for MicrosandboxProvider {
             };
             args.extend(["--net-rule".into(), format!("allow@host:tcp:{port}")]);
             env.extend(egress_env(id, port));
+        }
+        // Straight out, with DNS, for tools the proxy can't carry (nmap, dig, raw sockets). Your
+        // machine and network stay out of reach: only public addresses are allowed.
+        if spec.network == "open" {
+            args.extend(["--net-rule".into(), "allow@public".into(), "--net-rule".into(), "allow@dns".into()]);
         }
         // shortcut: the ports are fixed when the sandbox is made; if KALYPSO later falls back to
         // other ports (the usual ones taken), make the sandbox again.

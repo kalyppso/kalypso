@@ -94,6 +94,14 @@ pub enum Op {
     SandboxRebuild {
         id: String,
     },
+    SandboxNetwork {
+        id: String,
+        network: String,
+    },
+    SandboxProfile {
+        id: String,
+        profile: kalypso_lib::sandbox::Profile,
+    },
 }
 
 pub enum Ask {
@@ -646,13 +654,26 @@ impl Sandboxes {
         match (k.code, self.list.get(self.sel)) {
             (KeyCode::Char('s'), Some(b)) => Out::Op(Op::Sandbox { id: b.id.clone(), start: b.status != "running" }),
             (KeyCode::Char('o') | KeyCode::Enter, Some(b)) => Out::SandboxShell { id: b.id.clone(), start: b.status != "running" },
-            (KeyCode::Char('R'), Some(b)) if self.armed.as_deref() == Some(b.id.as_str()) => {
+            // Both make the sandbox again, so each asks for a second press; armed is "key:id".
+            (KeyCode::Char(c @ ('R' | 'n' | 't')), Some(b)) if self.armed.as_deref() == Some(format!("{c}:{}", b.id).as_str()) => {
                 self.armed = None;
-                Out::Op(Op::SandboxRebuild { id: b.id.clone() })
+                match c {
+                    'R' => Out::Op(Op::SandboxRebuild { id: b.id.clone() }),
+                    'n' => Out::Op(Op::SandboxNetwork { id: b.id.clone(), network: flip(&b.network).into() }),
+                    _ => Out::Op(Op::SandboxProfile { id: b.id.clone(), profile: next_tools(b.profile) }),
+                }
             }
             (KeyCode::Char('R'), Some(b)) => {
-                self.armed = Some(b.id.clone());
+                self.armed = Some(format!("R:{}", b.id));
                 Out::Toast(format!("R again to make {} again: its files, /work included, are lost", b.name))
+            }
+            (KeyCode::Char('n'), Some(b)) => {
+                self.armed = Some(format!("n:{}", b.id));
+                Out::Toast(format!("n again to make {} again with internet {}: /work is lost", b.name, net_label(flip(&b.network))))
+            }
+            (KeyCode::Char('t'), Some(b)) => {
+                self.armed = Some(format!("t:{}", b.id));
+                Out::Toast(format!("t again to make {} again with the {} tools: /work is lost", b.name, next_tools(b.profile).as_str()))
             }
             _ => Out::None,
         }
@@ -662,8 +683,8 @@ impl Sandboxes {
         if self.list.is_empty() {
             return empty(f, area, "No sandboxes", "Agents get one when they start.");
         }
-        let head =
-            Row::new(["", "name", "status", "provider", "network", "cpu · memory", "image"].map(|h| Cell::from(dim(h)))).bottom_margin(1);
+        let head = Row::new(["", "name", "status", "provider", "internet", "tools", "cpu · memory", "image"].map(|h| Cell::from(dim(h))))
+            .bottom_margin(1);
         let rows = self.list.iter().enumerate().map(|(i, b)| {
             let picked = i == self.sel;
             let name = if picked { Span::from(b.name.clone()).bold() } else { Span::from(b.name.clone()) };
@@ -672,7 +693,11 @@ impl Sandboxes {
                 Cell::from(name),
                 Cell::from(Line::from(status(&b.status))),
                 Cell::from(b.runtime.clone()),
-                Cell::from(b.network.clone()),
+                Cell::from(match b.network.as_str() {
+                    "isolated" | "namespace" => Span::styled("○ off", Style::new().fg(th().dim)),
+                    n => Span::styled(format!("● {}", net_label(n)), Style::new().fg(th().green).bold()),
+                }),
+                Cell::from(Span::styled(b.profile.as_str(), Style::new().fg(if b.profile.is_standard() { th().dim } else { th().accent }))),
                 Cell::from(format!("{} · {} MB", b.cpu, b.mem_mb)),
                 Cell::from(dim(b.image.clone())),
             ])
@@ -682,7 +707,8 @@ impl Sandboxes {
             Constraint::Min(16),
             Constraint::Length(13),
             Constraint::Length(14),
-            Constraint::Length(10),
+            Constraint::Length(13),
+            Constraint::Length(9),
             Constraint::Length(14),
             Constraint::Min(20),
         ];
@@ -883,6 +909,9 @@ impl Vault {
 pub struct Proofs {
     list: Vec<kalypso_lib::proofs::Proof>,
     sel: usize,
+    /// How far the proof's output is scrolled, and whether it fills the page.
+    scroll: u16,
+    wide: bool,
 }
 
 impl Proofs {
@@ -901,13 +930,26 @@ impl Proofs {
     }
 
     pub fn key(&mut self, k: &KeyEvent) -> Out {
-        up_down(k, &mut self.sel, self.list.len());
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        match k.code {
+            KeyCode::Char('d') if ctrl => self.scroll = self.scroll.saturating_add(15),
+            KeyCode::Char('u') if ctrl => self.scroll = self.scroll.saturating_sub(15),
+            KeyCode::Char('J') | KeyCode::PageDown | KeyCode::Char(' ') => self.scroll = self.scroll.saturating_add(3),
+            KeyCode::Char('K') | KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(3),
+            KeyCode::Enter | KeyCode::Char('f') => self.wide = !self.wide,
+            KeyCode::Esc if self.wide => self.wide = false,
+            _ => {
+                if up_down(k, &mut self.sel, self.list.len()) {
+                    self.scroll = 0;
+                }
+            }
+        }
         Out::None
     }
 
     pub fn click(&mut self, row: usize) {
-        if row < self.list.len() {
-            self.sel = row;
+        if row < self.list.len() && !self.wide {
+            (self.sel, self.scroll) = (row, 0);
         }
     }
 
@@ -921,7 +963,9 @@ impl Proofs {
             );
         }
         let t = th();
-        let [list, detail] = Layout::horizontal([Constraint::Percentage(42), Constraint::Min(30)]).spacing(1).areas(area);
+        let split =
+            if self.wide { [Constraint::Length(0), Constraint::Min(30)] } else { [Constraint::Percentage(42), Constraint::Min(30)] };
+        let [list, detail] = Layout::horizontal(split).spacing(1).areas(area);
         let passed = self.list.iter().filter(|p| p.passed()).count();
         let rows = self.list.iter().enumerate().map(|(i, p)| {
             let picked = i == self.sel;
@@ -981,13 +1025,21 @@ impl Proofs {
             lines.push(Line::default());
             lines.push(Line::from(vec![Span::styled("$ ", Style::new().fg(t.accent)), Span::from(p.command.clone()).bold()]));
         }
-        if !p.output.is_empty() {
+        // The output reads like a chat message: Markdown rendered, code and diffs coloured, full brightness.
+        let output = p.output.lines().map(crate::shell::strip_ansi).collect::<Vec<_>>().join("\n");
+        if !output.is_empty() {
             lines.push(Line::default());
-            for l in p.output.lines().rev().take(200).collect::<Vec<_>>().into_iter().rev() {
-                lines.push(Line::from(Span::styled(crate::shell::strip_ansi(l), Style::new().fg(t.dim))));
+            let mut body = Vec::new();
+            crate::chat::message(&mut body, "kalypso", t.faint, &output);
+            for mut l in body.into_iter().skip(1) {
+                if l.spans.first().is_some_and(|s| s.content.contains('▎')) {
+                    l.spans.remove(0); // the chat's message bar
+                }
+                lines.push(l);
             }
         }
-        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(panel("", false)), detail);
+        let hint = if self.wide { " J/K ctrl-d/u scroll · enter back " } else { " J/K ctrl-d/u scroll · enter full width " };
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((self.scroll, 0)).block(panel(hint, false)), detail);
     }
 }
 
@@ -1172,5 +1224,33 @@ fn full_name(provider: &str, model: &str) -> String {
         model.to_string()
     } else {
         format!("{provider}/{model}")
+    }
+}
+
+/// The next network: none, through the egress proxy (every host checked against your policies),
+/// or open (straight out with DNS, for tools the proxy can't carry; your network stays blocked).
+fn flip(network: &str) -> &'static str {
+    match network {
+        "internet" => "open",
+        "open" => "isolated",
+        _ => "internet",
+    }
+}
+
+pub fn net_label(network: &str) -> &'static str {
+    match network {
+        "internet" => "via proxy",
+        "open" => "open",
+        _ => "off",
+    }
+}
+
+/// The next toolset: standard, pentest (nmap and friends), debug.
+fn next_tools(p: kalypso_lib::sandbox::Profile) -> kalypso_lib::sandbox::Profile {
+    use kalypso_lib::sandbox::Profile::*;
+    match p {
+        Standard => Pentest,
+        Pentest => Debug,
+        Debug => Standard,
     }
 }

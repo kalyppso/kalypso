@@ -2,6 +2,7 @@
 
 /**
  * Which extra capabilities a sandbox's tools may reach through their file capabilities. Anything
- * but `Standard` is made only after the user says yes, and only on Docker or Podman on this machine.
+ * but `Standard` is made only after the user says yes, and only on this machine: in a container
+ * (Docker, Podman) or a microVM, whose own kernel keeps the capabilities away from yours.
  */
 export type Profile = "standard" | "debug" | "pentest";

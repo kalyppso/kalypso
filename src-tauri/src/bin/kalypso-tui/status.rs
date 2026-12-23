@@ -23,6 +23,8 @@ pub struct Stats {
     alert_at: f64,
     loaded: Option<Instant>,
     pub stale: bool,
+    /// The agent chat talks to directly, whose model the sidebar shows; None is kalypso.
+    pub agent: Option<String>,
 }
 
 /// What the block shows besides the numbers.
@@ -79,7 +81,11 @@ impl Stats {
         }
         self.stale = false;
         self.loaded = Some(Instant::now());
-        if let Ok(Some(m)) = kalypso_lib::agent::master::get(&st.db, ns) {
+        let who = match &self.agent {
+            Some(id) => kalypso_lib::agent::get(&st.db, ns, id).ok(),
+            None => kalypso_lib::agent::master::get(&st.db, ns).ok().flatten(),
+        };
+        if let Some(m) = who {
             self.model = m.model;
             self.effort = if m.effort_now.is_empty() { m.effort } else { m.effort_now };
         }

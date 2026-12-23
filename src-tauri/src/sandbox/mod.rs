@@ -72,7 +72,8 @@ pub const DEBUG_CAPS: &[&str] = &["BPF", "PERFMON", "NET_RAW", "NET_ADMIN", "SYS
 pub const PENTEST_CAPS: &[&str] = &["NET_RAW", "NET_ADMIN"];
 
 /// Which extra capabilities a sandbox's tools may reach through their file capabilities. Anything
-/// but `Standard` is made only after the user says yes, and only on Docker or Podman on this machine.
+/// but `Standard` is made only after the user says yes, and only on this machine: in a container
+/// (Docker, Podman) or a microVM, whose own kernel keeps the capabilities away from yours.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "lowercase")]
 #[ts(export)]
@@ -440,7 +441,7 @@ pub fn validate(spec: &NewSandbox) -> Result<()> {
     if !(0.25..=64.0).contains(&spec.cpu) || !(128..=262_144).contains(&spec.mem_mb) {
         return Err(KalypsoError::Invalid("cpu must be 0.25 to 64 and memory 128 MB to 256 GB".into()));
     }
-    if !["isolated", "namespace", "internet"].contains(&spec.network.as_str()) {
+    if !["isolated", "namespace", "internet", "open"].contains(&spec.network.as_str()) {
         return Err(KalypsoError::Invalid(format!("unknown network mode {}", spec.network)));
     }
     Ok(())
@@ -462,9 +463,9 @@ pub async fn create(db: &Db, rt: &Runtime, ns: &str, mut spec: NewSandbox) -> Re
     if !info.network_modes.contains(&spec.network) {
         return Err(KalypsoError::Invalid(format!("{} sandboxes don't support the {} network mode", info.label, spec.network)));
     }
-    if spec.profile != Profile::Standard && (info.isolation != "container" || info.remote) {
+    if spec.profile != Profile::Standard && (!matches!(info.isolation.as_str(), "container" | "microvm") || info.remote) {
         return Err(KalypsoError::Invalid(format!(
-            "{} sandboxes need Docker or Podman on this machine, not {}",
+            "{} sandboxes need Docker, Podman or microsandbox on this machine, not {}",
             spec.profile.as_str(),
             info.label
         )));
@@ -498,6 +499,47 @@ pub async fn create(db: &Db, rt: &Runtime, ns: &str, mut spec: NewSandbox) -> Re
 /// Make a sandbox again from its record, keeping its id, so what KALYPSO sets only when it makes
 /// one is current again: a microsandbox's gateway and egress ports (they move when another KALYPSO
 /// app holds the usual ones). Everything inside it, /work included, is lost; it comes back stopped.
+/// Change a sandbox's network. Its rules are set when it is made, so it is made again: /work is lost.
+pub async fn set_network(db: &Db, rt: &Runtime, ns: &str, id: &str, network: &str) -> Result<SandboxRecord> {
+    let rec = get(db, ns, id)?;
+    if !provider_for(rt, &rec)?.info().network_modes.iter().any(|m| m == network) {
+        return Err(KalypsoError::Invalid(format!("{} can't have a {network} network", rec.runtime)));
+    }
+    let set = |n: &str| db.with(|c| Ok(c.execute("UPDATE sandboxes SET network = ?2 WHERE id = ?1", (id, n))?));
+    set(network)?;
+    remake(db, rt, ns, id, || set(&rec.network).map(drop)).await
+}
+
+/// Make a sandbox again with its changed settings; if that fails (an image that can't be pulled),
+/// put the old settings back and make it again with them, so the sandbox isn't left gone.
+async fn remake(db: &Db, rt: &Runtime, ns: &str, id: &str, restore: impl Fn() -> Result<()>) -> Result<SandboxRecord> {
+    match rebuild(db, rt, ns, id).await {
+        Ok(rec) => Ok(rec),
+        Err(e) => {
+            restore()?;
+            match rebuild(db, rt, ns, id).await {
+                Ok(_) => Err(KalypsoError::Runtime(format!("{e}; it was made again as it was"))),
+                Err(again) => Err(KalypsoError::Runtime(format!("{e}; making it again as it was failed too: {again}"))),
+            }
+        }
+    }
+}
+
+/// Change a sandbox's toolset: its profile and that profile's image. It is made again: /work is lost.
+pub async fn set_profile(db: &Db, rt: &Runtime, ns: &str, id: &str, profile: Profile) -> Result<SandboxRecord> {
+    let rec = get(db, ns, id)?;
+    let info = provider_for(rt, &rec)?.info();
+    if profile != Profile::Standard && (!matches!(info.isolation.as_str(), "container" | "microvm") || info.remote) {
+        return Err(KalypsoError::Invalid(format!("{} can't run {} sandboxes", info.label, profile.as_str())));
+    }
+    let set = |p: Profile, image: &str| {
+        db.with(|c| Ok(c.execute("UPDATE sandboxes SET profile = ?2, image = ?3 WHERE id = ?1", (id, p.as_str(), image))?))
+    };
+    set(profile, profile.image())?;
+    db.audit(Some(ns), "user", "sandbox.profile", &format!("{} {}", rec.name, profile.as_str()))?;
+    remake(db, rt, ns, id, || set(rec.profile, &rec.image).map(drop)).await
+}
+
 pub async fn rebuild(db: &Db, rt: &Runtime, ns: &str, id: &str) -> Result<SandboxRecord> {
     let rec = get(db, ns, id)?;
     let p = provider_for(rt, &rec)?;
@@ -860,7 +902,10 @@ pub(crate) mod tests {
         async fn teardown_namespace(&self, _: &str) -> Result<()> {
             Ok(())
         }
-        async fn create(&self, _: &str, id: &str, _: &NewSandbox) -> Result<String> {
+        async fn create(&self, _: &str, id: &str, spec: &NewSandbox) -> Result<String> {
+            if spec.image.contains("unpullable") {
+                return Err(KalypsoError::Runtime("can't pull".into()));
+            }
             self.boxes.lock().unwrap().insert(id.into(), "stopped");
             Ok(format!("fake-{id}"))
         }
@@ -965,6 +1010,24 @@ pub(crate) mod tests {
         assert_eq!((again.id.as_str(), again.name.as_str(), again.network.as_str()), (b.id.as_str(), "vm", "isolated"));
         assert_eq!(again.status, "stopped");
         assert_eq!(list(&db, "lab").unwrap().len(), 1);
+        // A network the provider can't give is refused, and the sandbox keeps its own.
+        assert_eq!(set_network(&db, &rt, "lab", &b.id, "internet").await.unwrap_err().code(), "invalid");
+        assert_eq!(get(&db, "lab", &b.id).unwrap().network, "isolated");
+
+        // The store takes an open network (the CHECK was widened in 0050).
+        db.with(|c| Ok(c.execute("UPDATE sandboxes SET network = 'open' WHERE id = ?1", [&b.id])?)).unwrap();
+        assert_eq!(get(&db, "lab", &b.id).unwrap().network, "open");
+
+        // A failed remake leaves the sandbox made again as it was, not gone.
+        db.with(|c| Ok(c.execute("UPDATE sandboxes SET image = 'x/unpullable' WHERE id = ?1", [&b.id])?)).unwrap();
+        fake.boxes.lock().unwrap().clear();
+        let err = remake(&db, &rt, "lab", &b.id, || {
+            db.with(|c| Ok(c.execute("UPDATE sandboxes SET image = 'x/ok' WHERE id = ?1", [&b.id])?)).map(drop)
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("made again as it was"), "{err}");
+        assert!(fake.boxes.lock().unwrap().contains_key(&b.id));
     }
 
     #[tokio::test]
@@ -995,11 +1058,13 @@ pub(crate) mod tests {
         assert!(list(&db, "lab").unwrap().is_empty());
         assert!(fake.boxes.lock().unwrap().is_empty());
 
-        // Debug and pentest modes are for Docker and Podman on this machine only.
+        // Debug and pentest modes run in a container or microVM on this machine: the fake is a
+        // local microVM, so it may; their tools come with them.
         for profile in [Profile::Debug, Profile::Pentest] {
             let elevated = NewSandbox { network: "isolated".into(), profile, ..spec("dbg") };
-            assert_eq!(create(&db, &rt, "lab", elevated).await.unwrap_err().code(), "invalid");
-            assert!(list(&db, "lab").unwrap().is_empty());
+            let b = create(&db, &rt, "lab", elevated).await.unwrap();
+            assert_eq!(b.profile, profile);
+            remove(&db, &rt, "lab", &b.id).await.unwrap();
         }
 
         // Asking for a provider that isn't installed is a clear error.
