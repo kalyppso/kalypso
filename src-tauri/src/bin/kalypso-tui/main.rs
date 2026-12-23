@@ -47,7 +47,7 @@ use pages::{Ask, Op, Out};
 use theme::*;
 
 pub const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-const PAGES: [&str; 9] = ["Chat", "Crew", "Board", "Playbooks", "Inbox", "Sandboxes", "Spend", "Proofs", "Models"];
+const PAGES: [&str; 10] = ["Chat", "Crew", "Board", "Playbooks", "Inbox", "Sandboxes", "Spend", "Proofs", "Models", "Vault"];
 const PROOFS: usize = 7;
 /// The sidebar's width, its edge included, for a terminal `width` wide: narrower on medium
 /// terminals, and none on narrow ones (pages still open with their number keys).
@@ -65,8 +65,9 @@ fn sidebar(width: u16) -> u16 {
 }
 /// The first page's row in the sidebar.
 const NAV_TOP: u16 = 3;
-const ICONS: [&str; 9] = ["✻", "◉", "▦", "⟳", "◐", "⎔", "$", "✓", "◇"];
+const ICONS: [&str; 10] = ["✻", "◉", "▦", "⟳", "◐", "⎔", "$", "✓", "◇", "⚿"];
 const MODELS: usize = 8;
+const VAULT: usize = 9;
 const INBOX: usize = 4;
 
 pub enum Msg {
@@ -140,6 +141,7 @@ struct App {
     boxes: pages::Sandboxes,
     spend: pages::Spend,
     proofs: pages::Proofs,
+    vault: pages::Vault,
     /// An agent's questions, as a form, while one waits for you.
     form: Option<form::Form>,
     models: pages::Models,
@@ -191,6 +193,7 @@ impl App {
             boxes: Default::default(),
             spend: Default::default(),
             proofs: Default::default(),
+            vault: Default::default(),
             form: None,
             models: Default::default(),
             last_page: 0,
@@ -320,6 +323,7 @@ impl App {
             6 => self.spend.load(&st, &ns),
             PROOFS => self.proofs.load(&st, &ns),
             MODELS => self.models.load(&st, &ns),
+            VAULT => self.vault.load(&st, &ns),
             _ => Ok(()),
         };
         if let Err(e) = loaded {
@@ -362,6 +366,7 @@ impl App {
             5 => self.boxes.draw(f, body),
             6 => self.spend.draw(f, body),
             PROOFS => self.proofs.draw(f, body),
+            VAULT => self.vault.draw(f, body),
             _ => self.models.draw(f, body),
         }
         if self.shell.open {
@@ -456,10 +461,16 @@ impl App {
                     Ask::SendBack { .. } => "Send back: what should change?".to_string(),
                     Ask::RunPlaybook { name, .. } => format!("Run {name}: what should it do?"),
                     Ask::ProviderKey { name, .. } => format!("{name}: paste the API key (kept in the vault)"),
+                    Ask::SecretName => "The secret's name, like GITHUB_TOKEN".to_string(),
+                    Ask::SecretValue { name } => format!("{name}: paste its value (encrypted, never shown again)"),
                     Ask::Budget => "Monthly budget in dollars (0 for no limit)".to_string(),
                 };
                 // A key shows as dots.
-                let text = if matches!(ask, Ask::ProviderKey { .. }) { "•".repeat(text.chars().count()) } else { text.clone() };
+                let text = if matches!(ask, Ask::ProviderKey { .. } | Ask::SecretValue { .. }) {
+                    "•".repeat(text.chars().count())
+                } else {
+                    text.clone()
+                };
                 let area = centered(f.area(), 72, 3);
                 f.render_widget(Clear, area);
                 let line = Line::from(vec![Span::styled("› ", Style::new().fg(th().accent)), Span::from(text.clone())]);
@@ -484,6 +495,7 @@ impl App {
                     Span::styled(format!("{} ", self.approvals.len()), Style::new().fg(Color::Black).bg(t.yellow).bold())
                 }
                 PROOFS if !self.proofs.is_empty() => dim(self.proofs.len().to_string()),
+                VAULT if self.vault.len() > 0 => dim(self.vault.len().to_string()),
                 _ => Span::from(""),
             };
             let (bar, icon, name) = if open {
@@ -501,7 +513,7 @@ impl App {
             let mut row = label;
             row.push(Span::from(" ".repeat(pad)));
             row.push(count);
-            row.push(Span::styled(format!(" {}", i + 1), Style::new().fg(t.faint)));
+            row.push(Span::styled(format!(" {}", (i + 1) % 10), Style::new().fg(t.faint)));
             let line = Line::from(row);
             lines.push(if open { line.style(Style::new().bg(t.raised)) } else { line });
         }
@@ -592,13 +604,14 @@ impl App {
         }
         let mut k = match self.page {
             0 => vec![("i", "write"), ("j/k", "scroll"), ("G", "latest")],
-            1 => vec![("j/k", "pick"), ("s", "start/stop"), ("p", "pause"), ("t", "task"), ("m", "model")],
+            1 => vec![("j/k", "pick"), ("s", "start/stop"), ("r", "restart"), ("p", "pause"), ("t", "task"), ("m", "model")],
             2 => self.board.hints(),
             3 => vec![("j/k", "pick"), ("r", "run"), ("A", "approve"), ("x", "stop")],
             4 => vec![("j/k", "pick"), ("y/n", "approve/deny"), ("m", "read")],
             5 => vec![("j/k", "pick"), ("s", "start/stop")],
             PROOFS => vec![("j/k", "pick")],
             MODELS => self.models.hints(),
+            VAULT => vec![("j/k", "pick"), ("n", "add"), ("X X", "delete")],
             _ => vec![],
         };
         k.extend([("H/L", "page"), (":", "command"), ("!", "shell"), ("ctrl-t", "terminal")]);
@@ -1003,6 +1016,14 @@ fn overlay_key(app: &mut App, overlay: Overlay, k: KeyEvent, tx: &mpsc::Unbounde
                     Ask::SendBack { id } => Op::TaskReview { id, approve: false, note: text },
                     Ask::RunPlaybook { source, name } => Op::PlaybookStart { source, name, request: text },
                     Ask::ProviderKey { id, .. } => Op::ProviderKey { id, key: text.trim().to_string() },
+                    Ask::SecretName => {
+                        let name = text.trim().to_string();
+                        if !name.is_empty() {
+                            app.overlay = Some(Overlay::Prompt(Ask::SecretValue { name }, String::new()));
+                        }
+                        return;
+                    }
+                    Ask::SecretValue { name } => Op::SecretSet { key: name, value: text },
                     Ask::Budget => {
                         match settings::set_budget(app, &text) {
                             Ok(m) => app.toast(m, false),
@@ -1163,6 +1184,7 @@ fn normal_key(app: &mut App, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) -> bo
         KeyCode::Tab | KeyCode::Char('L') => app.page = (app.page + 1) % PAGES.len(),
         KeyCode::BackTab | KeyCode::Char('H') => app.page = (app.page + PAGES.len() - 1) % PAGES.len(),
         KeyCode::Char(c @ '1'..='9') => app.page = c as usize - '1' as usize,
+        KeyCode::Char('0') => app.page = VAULT,
         KeyCode::Char('i' | 'a') | KeyCode::Enter if app.page == 0 => app.mode = Mode::Insert,
         _ if app.page == 0 => {
             let c = &mut app.chat;
@@ -1188,6 +1210,7 @@ fn normal_key(app: &mut App, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) -> bo
                 5 => app.boxes.key(&k),
                 PROOFS => app.proofs.key(&k),
                 MODELS => app.models.key(&k),
+                VAULT => app.vault.key(&k),
                 _ => Out::None,
             };
             act(app, out, tx);
@@ -1295,6 +1318,7 @@ fn mouse(app: &mut App, m: MouseEvent, area: Rect, tx: &mpsc::UnboundedSender<Ms
                 5 => app.boxes.click(row.saturating_sub(2)),
                 PROOFS => app.proofs.click(row),
                 MODELS => app.models.click(row),
+                VAULT => app.vault.click(row),
                 _ => {}
             }
             false
@@ -1487,10 +1511,22 @@ fn spawn_op(app: &mut App, op: Op, tx: &mpsc::UnboundedSender<Msg>) {
                     let a = match action {
                         "start" => ipc::agent_start(c(), ns, id).await?,
                         "stop" => ipc::agent_stop(c(), ns, id).await?,
+                        "restart" => {
+                            let _ = ipc::agent_stop(c(), ns.clone(), id.clone()).await; // already stopped is fine
+                            ipc::agent_start(c(), ns, id).await?
+                        }
                         "pause" => ipc::agent_pause(c(), ns, id).await?,
                         _ => ipc::agent_resume(c(), ns, id).await?,
                     };
                     format!("{}: {}", a.name, a.status)
+                }
+                Op::SecretSet { key, value } => {
+                    let m = ipc::secret_set(c(), ns, key, value, "namespace".into()).await?;
+                    format!("{} is in the vault", m.key)
+                }
+                Op::SecretDelete { id, key } => {
+                    ipc::secret_delete(c(), ns, id).await?;
+                    format!("{key} deleted")
                 }
                 Op::Sandbox { id, start } => {
                     let b = if start { ipc::sandbox_start(c(), ns, id).await? } else { ipc::sandbox_stop(c(), ns, id).await? };

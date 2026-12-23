@@ -76,14 +76,37 @@ pub enum Op {
         agent: Option<String>,
         model: String,
     },
+    SecretSet {
+        key: String,
+        value: String,
+    },
+    SecretDelete {
+        id: String,
+        key: String,
+    },
 }
 
 pub enum Ask {
-    NewTask { agent: String },
-    SendBack { id: String },
-    RunPlaybook { source: String, name: String },
-    ProviderKey { id: String, name: String },
+    NewTask {
+        agent: String,
+    },
+    SendBack {
+        id: String,
+    },
+    RunPlaybook {
+        source: String,
+        name: String,
+    },
+    ProviderKey {
+        id: String,
+        name: String,
+    },
     Budget,
+    /// A secret's name, then its value.
+    SecretName,
+    SecretValue {
+        name: String,
+    },
 }
 
 fn up_down(k: &KeyEvent, sel: &mut usize, len: usize) -> bool {
@@ -161,6 +184,7 @@ impl Crew {
             KeyCode::Char('p') if live => "pause",
             KeyCode::Char('t') if !a.master => return Out::Ask(Ask::NewTask { agent: a.id.clone() }),
             KeyCode::Char('m') => return Out::AgentModel(a.id.clone()),
+            KeyCode::Char('r') => "restart",
             _ => return Out::None,
         };
         Out::Op(Op::Agent { id: a.id.clone(), action })
@@ -752,6 +776,85 @@ mod tests {
 }
 
 // ---------- Proofs ----------
+
+/// The vault: secret names and where they may be used. Values never show here.
+#[derive(Default)]
+pub struct Vault {
+    list: Vec<kalypso_lib::vault::SecretMeta>,
+    sel: usize,
+    /// The secret `X` was pressed on once; a second `X` deletes it.
+    armed: Option<String>,
+}
+
+impl Vault {
+    pub fn load(&mut self, st: &AppState, ns: &str) -> Res<()> {
+        self.list = ipc::secret_list(Core(st), ns.into())?;
+        self.sel = self.sel.min(self.list.len().saturating_sub(1));
+        Ok(())
+    }
+
+    pub fn len(&self) -> usize {
+        self.list.len()
+    }
+
+    pub fn click(&mut self, row: usize) {
+        // Under the panel's edge, the header and its gap.
+        if row >= 3 && row - 3 < self.list.len() {
+            self.sel = row - 3;
+        }
+    }
+
+    pub fn key(&mut self, k: &KeyEvent) -> Out {
+        if up_down(k, &mut self.sel, self.list.len()) {
+            self.armed = None;
+            return Out::None;
+        }
+        match k.code {
+            KeyCode::Char('n') => Out::Ask(Ask::SecretName),
+            KeyCode::Char('X') => match self.list.get(self.sel) {
+                Some(s) if self.armed.as_deref() == Some(s.id.as_str()) => {
+                    self.armed = None;
+                    Out::Op(Op::SecretDelete { id: s.id.clone(), key: s.key.clone() })
+                }
+                Some(s) => {
+                    self.armed = Some(s.id.clone());
+                    Out::Toast(format!("X again to delete {}", s.key))
+                }
+                None => Out::None,
+            },
+            _ => Out::None,
+        }
+    }
+
+    pub fn draw(&self, f: &mut ratatui::Frame, area: Rect) {
+        if self.list.is_empty() {
+            return empty(
+                f,
+                area,
+                "The vault is empty",
+                "Press n to add a secret. Agents get it as a file, never its value in their prompt.",
+            );
+        }
+        let t = th();
+        let rows = self.list.iter().enumerate().map(|(i, s)| {
+            let style = if i == self.sel { Style::new().fg(t.accent).bold() } else { Style::new() };
+            Row::new(vec![
+                Cell::from(if i == self.sel { "▌" } else { " " }).style(Style::new().fg(t.accent)),
+                Cell::from(s.key.clone()).style(style),
+                Cell::from(s.scope.clone()).style(Style::new().fg(t.dim)),
+                Cell::from("••••••••").style(Style::new().fg(t.faint)),
+                Cell::from(s.updated_at.get(..16).unwrap_or(&s.updated_at).to_string()).style(Style::new().fg(t.dim)),
+            ])
+        });
+        let table = Table::new(
+            rows,
+            [Constraint::Length(1), Constraint::Min(20), Constraint::Length(12), Constraint::Length(10), Constraint::Length(17)],
+        )
+        .header(Row::new(vec!["", "name", "scope", "value", "changed"]).style(Style::new().fg(t.dim)).bottom_margin(1))
+        .block(panel(&format!("Vault · {}", self.list.len()), true));
+        f.render_widget(table, area);
+    }
+}
 
 #[derive(Default)]
 pub struct Proofs {
