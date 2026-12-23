@@ -30,7 +30,6 @@ pub struct Here<'a> {
     pub mode: &'a str,
     pub ns: &'a str,
     pub engine: &'a str,
-    pub running: usize,
     pub waiting: usize,
     pub up: Duration,
     pub frame: usize,
@@ -86,64 +85,58 @@ impl Stats {
         }
     }
 
+    /// The foot of the sidebar: Kalypso and who answers, then the money, then what waits.
     pub fn draw(&self, f: &mut ratatui::Frame, area: Rect, h: &Here) {
         let t = th();
-        let sep = || Span::styled("  │  ", Style::new().fg(t.faint));
-        let sprite_area = Rect { x: area.x + 2, width: 8.min(area.width), ..area };
-        f.render_widget(Paragraph::new(sprite(h.frame)), sprite_area);
-        let area = Rect { x: area.x + 12, width: area.width.saturating_sub(12), ..area };
-
-        // One: who answers, where, on what, and the crew.
         let model = if self.model.is_empty() { "kalypso".to_string() } else { self.model.clone() };
-        let mut one = vec![Span::styled(format!(" ✻ {model} "), Style::new().fg(Color::Black).bg(t.accent).bold()), Span::from(" ")];
-        one.push(Span::styled(format!(" ◆ {} ", h.ns), Style::new().fg(t.accent2).bg(t.raised).bold()));
-        one.push(Span::styled(format!(" ⎔ {} ", h.engine), Style::new().fg(t.dim).bg(t.raised)));
-        if h.running > 0 {
-            one.push(Span::styled(format!("  ● {} running", h.running), Style::new().fg(t.accent)));
-        }
+        let [face, rest] =
+            ratatui::layout::Layout::vertical([ratatui::layout::Constraint::Length(4), ratatui::layout::Constraint::Min(0)]).areas(area);
+        // Kalypso, and beside her the model, the namespace and the engine.
+        let [me, who] =
+            ratatui::layout::Layout::horizontal([ratatui::layout::Constraint::Length(11), ratatui::layout::Constraint::Min(0)]).areas(face);
+        f.render_widget(Paragraph::new(sprite(h.frame)), Rect { x: me.x + 2, y: me.y + 1, width: 8, height: 3 });
+        let w = who.width as usize;
+        let who_lines = vec![
+            Line::default(),
+            Line::from(Span::styled(short(&model, w), Style::new().fg(t.accent).bold())),
+            Line::from(Span::styled(short(&format!("◆ {}", h.ns), w), Style::new().fg(t.accent2))),
+            Line::from(dim(short(
+                &format!("{}{}", h.engine, if self.effort.is_empty() { String::new() } else { format!(" · {}", self.effort) }),
+                w,
+            ))),
+        ];
+        f.render_widget(Paragraph::new(who_lines), who);
 
-        // Two: the month against the budget, today's money and tokens, how long it's been up.
-        let mut two = Vec::new();
+        let u = self.today.clone().unwrap_or_default();
+        let read = u.input_tokens + u.cache_read + u.cache_write;
+        let width = area.width.saturating_sub(4) as usize;
+        let mut lines = vec![Line::default()];
+        lines.push(Line::from(vec![Span::styled(money(u.cost_micros), Style::new().fg(t.green).bold()), dim(" today")]));
+        lines.push(Line::from(vec![Span::from(format!("↑{} ↓{}", tokens(read), tokens(u.output_tokens))), dim(" tokens")]));
         if self.limit > 0 {
             let ratio = self.month_spent as f64 / self.limit as f64;
-            two.extend(gauge(ratio, 16, self.alert_at));
-            let color = if ratio >= self.alert_at { t.yellow } else { t.accent };
-            two.push(Span::styled(format!(" {:.0}% ", ratio * 100.0), Style::new().fg(color).bold()));
-            two.push(dim(format!("{}/{}", money(self.month_spent), money(self.limit))));
+            lines.push(Line::from(gauge(ratio, width, self.alert_at)));
+            lines.push(Line::from(dim(format!("{} of {} · {:.0}%", money(self.month_spent), money(self.limit), ratio * 100.0))));
         } else {
-            two.push(dim(format!("{} this month · no limit", money(self.month_spent))));
+            lines.push(Line::from(dim(format!("{} this month", money(self.month_spent)))));
         }
-        two.push(sep());
-        let u = self.today.clone().unwrap_or_default();
-        two.push(Span::styled(money(u.cost_micros), Style::new().fg(t.green).bold()));
-        two.push(dim(" today"));
-        let read = u.input_tokens + u.cache_read + u.cache_write;
-        two.push(Span::from(format!("  ↑{} ↓{}", tokens(read), tokens(u.output_tokens))));
-        if read > 0 {
-            two.push(dim(format!("  cache {:.0}%", u.cache_read as f64 * 100.0 / read as f64)));
-        }
-        two.push(sep());
-        let m = h.up.as_secs() / 60;
-        two.push(dim(format!("◷ {}h{:02}m", m / 60, m % 60)));
-
-        // Three: what waits for you, the mode, the effort.
-        let mut three = if h.waiting > 0 {
-            vec![Span::styled(format!("◆ needs you · {} waiting", h.waiting), Style::new().fg(t.yellow).bold()), dim("  ctrl-y / ctrl-n")]
+        lines.push(Line::default());
+        lines.push(if h.waiting > 0 {
+            Line::from(Span::styled(format!("◆ {} need you", h.waiting), Style::new().fg(t.yellow).bold()))
         } else {
-            vec![Span::styled("✓ nothing waiting", Style::new().fg(t.green))]
-        };
-        three.push(sep());
+            Line::from(Span::styled("✓ nothing waiting", Style::new().fg(t.green)))
+        });
         let mode_color = match h.mode {
             "INSERT" => t.green,
             "COMMAND" | "TERMINAL" => t.yellow,
             _ => t.accent,
         };
-        three.push(Span::styled(h.mode.to_lowercase(), Style::new().fg(mode_color).bold()));
-        if !self.effort.is_empty() {
-            three.push(sep());
-            three.push(Span::styled(format!("◆ {}", self.effort), Style::new().fg(t.accent2)));
-        }
-
-        f.render_widget(Paragraph::new(vec![Line::from(one), Line::from(two), Line::from(three)]), area);
+        let m = h.up.as_secs() / 60;
+        lines.push(Line::from(vec![
+            Span::styled(h.mode.to_lowercase(), Style::new().fg(mode_color).bold()),
+            dim(format!("  ◷ {}h{:02}m", m / 60, m % 60)),
+        ]));
+        let rest = Rect { x: rest.x + 2, width: rest.width.saturating_sub(2), ..rest };
+        f.render_widget(Paragraph::new(lines), rest);
     }
 }

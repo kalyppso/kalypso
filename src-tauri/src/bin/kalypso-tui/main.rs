@@ -44,6 +44,11 @@ use theme::*;
 pub const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const PAGES: [&str; 9] = ["Chat", "Crew", "Board", "Playbooks", "Inbox", "Sandboxes", "Spend", "Proofs", "Models"];
 const PROOFS: usize = 7;
+/// The sidebar's width, its edge included.
+const SIDEBAR: u16 = 28;
+/// The first page's row in the sidebar.
+const NAV_TOP: u16 = 3;
+const ICONS: [&str; 9] = ["✻", "◉", "▦", "⟳", "◐", "⎔", "$", "✓", "◇"];
 const MODELS: usize = 8;
 const INBOX: usize = 4;
 
@@ -275,16 +280,11 @@ impl App {
 
     fn draw(&self, f: &mut ratatui::Frame) {
         let term = if self.shell.open { (f.area().height / 3).clamp(6, 14) } else { 0 };
-        let [header, body, shell, status, line] = Layout::vertical([
-            Constraint::Length(2),
-            Constraint::Min(5),
-            Constraint::Length(term),
-            Constraint::Length(3),
-            Constraint::Length(1),
-        ])
-        .areas(f.area());
-        self.header(f, header);
-        let body = Rect { x: body.x + 1, width: body.width.saturating_sub(2), ..body };
+        let [side, main] = Layout::horizontal([Constraint::Length(SIDEBAR), Constraint::Min(20)]).areas(f.area());
+        let [body, shell, line] = Layout::vertical([Constraint::Min(5), Constraint::Length(term), Constraint::Length(1)]).areas(main);
+        let [nav, status] = Layout::vertical([Constraint::Min(12), Constraint::Length(13)]).areas(side);
+        self.sidebar(f, nav);
+        let body = Rect { x: body.x + 1, width: body.width.saturating_sub(2), y: body.y + 1, height: body.height.saturating_sub(1) };
         match self.page {
             0 => {
                 let asks = self.approvals.len().min(2) as u16;
@@ -315,13 +315,16 @@ impl App {
         let here = status::Here {
             mode: self.mode_name(),
             ns: &self.ns,
-            running: self.crew.agents.iter().filter(|a| a.status == "running").count(),
             waiting: self.approvals.len(),
             engine: &self.engine,
             up: self.started.elapsed(),
             frame: self.frame,
         };
-        self.stats.draw(f, status, &here);
+        self.stats.draw(f, Rect { width: status.width.saturating_sub(2), ..status }, &here);
+        // The sidebar's edge.
+        for y in side.top()..side.bottom() {
+            f.buffer_mut()[(side.right() - 1, y)].set_symbol("│").set_fg(th().faint);
+        }
         self.bottom_line(f, line);
 
         if self.mode == Mode::Command {
@@ -384,44 +387,42 @@ impl App {
         }
     }
 
-    fn header(&self, f: &mut ratatui::Frame, area: Rect) {
-        let [tabs_area, rule_area] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
-        let name = " ✻ kalypso ";
-        let n = name.chars().count() as f64;
-        let mut tabs: Vec<Span> = name
-            .chars()
-            .enumerate()
-            .map(|(i, c)| Span::styled(c.to_string(), Style::new().fg(Color::Black).bg(along(i as f64 / n)).bold()))
-            .collect();
-        tabs.push(Span::from("  "));
+    /// The sidebar: the name, then a row for each page.
+    fn sidebar(&self, f: &mut ratatui::Frame, area: Rect) {
+        let t = th();
+        let mut lines = vec![Line::default(), Line::from([vec![Span::from("  ")], gradient("✻ kalypso", true)].concat()), Line::default()];
+        let running = self.crew.agents.iter().filter(|a| a.status == "running").count();
         for (i, page) in PAGES.iter().enumerate() {
-            let num = if i < 9 { format!("{}", i + 1) } else { String::new() };
-            let badge = if i == INBOX && !self.approvals.is_empty() { format!(" {}", self.approvals.len()) } else { String::new() };
-            if i == self.page {
-                tabs.push(Span::styled(format!(" {num} "), Style::new().fg(th().accent2)));
-                tabs.push(Span::styled(page.to_string(), Style::new().fg(th().accent).bold()));
-                tabs.push(Span::styled(format!("{badge} "), Style::new().fg(th().yellow).bold()));
-            } else {
-                tabs.push(Span::styled(format!(" {num} "), Style::new().fg(th().faint)));
-                tabs.push(Span::styled(page.to_string(), Style::new().fg(th().dim)));
-                tabs.push(Span::styled(format!("{badge} "), Style::new().fg(th().yellow).bold()));
-            }
-        }
-        f.render_widget(Paragraph::new(Line::from(tabs)), tabs_area);
-        let plugins = if self.plugins.is_empty() { String::new() } else { format!("{} plugins  ", self.plugins.len()) };
-        f.render_widget(Paragraph::new(Line::from(dim(format!("{plugins}? help  ")))).alignment(Alignment::Right), tabs_area);
-        // A faint rule, lit with the gradient under the open tab.
-        let (a, b) = tab_spans(self).get(self.page).copied().unwrap_or((0, 0));
-        let line: Vec<Span> = (0..rule_area.width)
-            .map(|x| {
-                if (a..b).contains(&x) {
-                    Span::styled("━", Style::new().fg(along((x - a) as f64 / (b - a).max(2) as f64)))
-                } else {
-                    Span::styled("─", Style::new().fg(th().faint))
+            let open = i == self.page;
+            let count = match i {
+                1 if running > 0 => Span::styled(format!("● {running}"), Style::new().fg(t.accent)),
+                INBOX if !self.approvals.is_empty() => {
+                    Span::styled(format!("{} ", self.approvals.len()), Style::new().fg(Color::Black).bg(t.yellow).bold())
                 }
-            })
-            .collect();
-        f.render_widget(Paragraph::new(Line::from(line)), rule_area);
+                PROOFS if !self.proofs.is_empty() => dim(self.proofs.len().to_string()),
+                _ => Span::from(""),
+            };
+            let (bar, icon, name) = if open {
+                (
+                    Span::styled("▌", Style::new().fg(along(i as f64 / 8.0))),
+                    Span::styled(ICONS[i], Style::new().fg(t.accent)),
+                    Span::from(page.to_string()).bold(),
+                )
+            } else {
+                (Span::from(" "), Span::styled(ICONS[i], Style::new().fg(t.faint)), Span::styled(page.to_string(), Style::new().fg(t.dim)))
+            };
+            let label = vec![bar, Span::from(" "), icon, Span::from("  "), name];
+            let used: usize = label.iter().map(|s| s.content.chars().count()).sum::<usize>() + count.content.chars().count();
+            let pad = (SIDEBAR as usize).saturating_sub(used + 6);
+            let mut row = label;
+            row.push(Span::from(" ".repeat(pad)));
+            row.push(count);
+            row.push(Span::styled(format!(" {}", i + 1), Style::new().fg(t.faint)));
+            let line = Line::from(row);
+            lines.push(if open { line.style(Style::new().bg(t.raised)) } else { line });
+        }
+        let inner = Rect { width: area.width.saturating_sub(1), ..area };
+        f.render_widget(Paragraph::new(lines), inner);
     }
 
     fn waiting(&self, f: &mut ratatui::Frame, area: Rect) {
@@ -977,21 +978,6 @@ fn local_command(input: &str, plugins: &[String]) -> Option<String> {
     known.then(|| rest.to_string())
 }
 
-/// Where each tab sits on the top row: (first column, one past the last).
-fn tab_spans(app: &App) -> Vec<(u16, u16)> {
-    let mut x = " ✻ kalypso ".chars().count() as u16 + 2;
-    PAGES
-        .iter()
-        .enumerate()
-        .map(|(i, page)| {
-            let badge = if i == INBOX && !app.approvals.is_empty() { format!(" {}", app.approvals.len()) } else { String::new() };
-            let w = (format!(" {} {page}{badge} ", i + 1)).chars().count() as u16;
-            x += w;
-            (x - w, x)
-        })
-        .collect()
-}
-
 /// The mouse: the wheel scrolls, a click picks a tab, a row, or starts writing. True quits.
 fn mouse(app: &mut App, m: MouseEvent, area: Rect, tx: &mpsc::UnboundedSender<Msg>) -> bool {
     if app.overlay.is_some() || app.mode == Mode::Command {
@@ -1001,7 +987,7 @@ fn mouse(app: &mut App, m: MouseEvent, area: Rect, tx: &mpsc::UnboundedSender<Ms
         return false;
     }
     let term = if app.shell.open { (area.height / 3).clamp(6, 14) } else { 0 };
-    let body = Rect { x: 1, y: 2, width: area.width.saturating_sub(2), height: area.height.saturating_sub(6 + term) };
+    let body = Rect { x: SIDEBAR + 1, y: 1, width: area.width.saturating_sub(SIDEBAR + 2), height: area.height.saturating_sub(2 + term) };
     let (x, y) = (m.column, m.row);
     let arrow = |code| KeyEvent::new(code, KeyModifiers::NONE);
     match m.kind {
@@ -1018,8 +1004,8 @@ fn mouse(app: &mut App, m: MouseEvent, area: Rect, tx: &mpsc::UnboundedSender<Ms
             quit
         }
         MouseEventKind::Down(MouseButton::Left) => {
-            if y == 0 {
-                if let Some(i) = tab_spans(app).iter().position(|(a, b)| (*a..*b).contains(&x)) {
+            if x < SIDEBAR {
+                if let Some(i) = y.checked_sub(NAV_TOP).map(usize::from).filter(|i| *i < PAGES.len()) {
                     app.page = i;
                     app.mode = if i == 0 { Mode::Insert } else { Mode::Normal };
                 }

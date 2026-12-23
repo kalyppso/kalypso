@@ -728,6 +728,14 @@ pub struct Proofs {
 }
 
 impl Proofs {
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.list.len()
+    }
+
     pub fn load(&mut self, st: &AppState, ns: &str) -> Res<()> {
         self.list = kalypso_lib::proofs::list(&st.db, ns, 300)?;
         self.sel = self.sel.min(self.list.len().saturating_sub(1));
