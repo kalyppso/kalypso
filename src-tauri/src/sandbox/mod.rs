@@ -498,6 +498,18 @@ pub async fn create(db: &Db, rt: &Runtime, ns: &str, mut spec: NewSandbox) -> Re
 /// Make a sandbox again from its record, keeping its id, so what KALYPSO sets only when it makes
 /// one is current again: a microsandbox's gateway and egress ports (they move when another KALYPSO
 /// app holds the usual ones). Everything inside it, /work included, is lost; it comes back stopped.
+/// Change a sandbox's network. Its rules are set when it is made, so it is made again: /work is lost.
+pub async fn set_network(db: &Db, rt: &Runtime, ns: &str, id: &str, network: &str) -> Result<SandboxRecord> {
+    let rec = get(db, ns, id)?;
+    if !provider_for(rt, &rec)?.info().network_modes.iter().any(|m| m == network) {
+        return Err(KalypsoError::Invalid(format!("{} can't have a {network} network", rec.runtime)));
+    }
+    db.with(|c| Ok(c.execute("UPDATE sandboxes SET network = ?2 WHERE id = ?1", (id, network))?))?;
+    rebuild(db, rt, ns, id).await.inspect_err(|_| {
+        let _ = db.with(|c| Ok(c.execute("UPDATE sandboxes SET network = ?2 WHERE id = ?1", (id, &rec.network))?));
+    })
+}
+
 pub async fn rebuild(db: &Db, rt: &Runtime, ns: &str, id: &str) -> Result<SandboxRecord> {
     let rec = get(db, ns, id)?;
     let p = provider_for(rt, &rec)?;
@@ -965,6 +977,9 @@ pub(crate) mod tests {
         assert_eq!((again.id.as_str(), again.name.as_str(), again.network.as_str()), (b.id.as_str(), "vm", "isolated"));
         assert_eq!(again.status, "stopped");
         assert_eq!(list(&db, "lab").unwrap().len(), 1);
+        // A network the provider can't give is refused, and the sandbox keeps its own.
+        assert_eq!(set_network(&db, &rt, "lab", &b.id, "internet").await.unwrap_err().code(), "invalid");
+        assert_eq!(get(&db, "lab", &b.id).unwrap().network, "isolated");
     }
 
     #[tokio::test]

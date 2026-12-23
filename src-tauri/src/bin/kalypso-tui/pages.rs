@@ -94,6 +94,10 @@ pub enum Op {
     SandboxRebuild {
         id: String,
     },
+    SandboxNetwork {
+        id: String,
+        network: String,
+    },
 }
 
 pub enum Ask {
@@ -646,13 +650,25 @@ impl Sandboxes {
         match (k.code, self.list.get(self.sel)) {
             (KeyCode::Char('s'), Some(b)) => Out::Op(Op::Sandbox { id: b.id.clone(), start: b.status != "running" }),
             (KeyCode::Char('o') | KeyCode::Enter, Some(b)) => Out::SandboxShell { id: b.id.clone(), start: b.status != "running" },
-            (KeyCode::Char('R'), Some(b)) if self.armed.as_deref() == Some(b.id.as_str()) => {
+            // Both make the sandbox again, so each asks for a second press; armed is "key:id".
+            (KeyCode::Char(c @ ('R' | 'n')), Some(b)) if self.armed.as_deref() == Some(format!("{c}:{}", b.id).as_str()) => {
                 self.armed = None;
-                Out::Op(Op::SandboxRebuild { id: b.id.clone() })
+                match c {
+                    'R' => Out::Op(Op::SandboxRebuild { id: b.id.clone() }),
+                    _ => Out::Op(Op::SandboxNetwork { id: b.id.clone(), network: flip(&b.network).into() }),
+                }
             }
             (KeyCode::Char('R'), Some(b)) => {
-                self.armed = Some(b.id.clone());
+                self.armed = Some(format!("R:{}", b.id));
                 Out::Toast(format!("R again to make {} again: its files, /work included, are lost", b.name))
+            }
+            (KeyCode::Char('n'), Some(b)) => {
+                self.armed = Some(format!("n:{}", b.id));
+                Out::Toast(format!(
+                    "n again to give {} a{} network: it is made again, /work included is lost",
+                    b.name,
+                    if flip(&b.network) == "internet" { "n internet" } else { "n isolated" }
+                ))
             }
             _ => Out::None,
         }
@@ -1172,5 +1188,14 @@ fn full_name(provider: &str, model: &str) -> String {
         model.to_string()
     } else {
         format!("{provider}/{model}")
+    }
+}
+
+/// The other network: internet goes out through the egress proxy, which checks every host.
+fn flip(network: &str) -> &'static str {
+    if network == "internet" {
+        "isolated"
+    } else {
+        "internet"
     }
 }
