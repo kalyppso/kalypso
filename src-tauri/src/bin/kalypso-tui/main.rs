@@ -235,11 +235,9 @@ impl App {
         self.stats.stale = true;
         if let Some(m) = kalypso_lib::agent::master::get(&st.db, &ns)? {
             self.chat.status = m.status.clone();
-            if let Some(run) = ipc::agent_runs(Core(&st), ns.clone(), m.id.clone(), Some(1))?.into_iter().next() {
-                for e in ipc::agent_events(Core(&st), ns.clone(), run.id, None)? {
-                    self.chat.after = e.id;
-                    self.chat.lines.push((e.kind, e.text));
-                }
+            for (id, kind, text) in history(&st, &ns, &m.id)? {
+                self.chat.after = id;
+                self.chat.lines.push((kind, text));
             }
             self.chat.master = Some(m.id);
         }
@@ -693,6 +691,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut app = App::new(state.clone(), dir, ns.clone());
     app.open(ns)?;
+    if settings::on(&settings::AUTOSTART) {
+        let (st, ns) = (state.clone(), app.ns.clone());
+        tokio::spawn(async move {
+            for b in ipc::sandbox_list(Core(&st), ns.clone()).unwrap_or_default() {
+                if b.status != "running" {
+                    if let Err(e) = ipc::sandbox_start(Core(&st), ns.clone(), b.id).await {
+                        tracing::warn!(sandbox = %b.name, error = %e, "could not start at open");
+                    }
+                }
+            }
+        });
+    }
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     {
@@ -1333,6 +1343,26 @@ fn pick(app: &mut App, cmd: &str) {
     app.overlay = Some(Overlay::Pick(Pick { cmd, items, filter: String::new(), sel, was: th().name }));
 }
 
+/// An agent's conversation over its last runs, oldest first. Each start or restart is a new run,
+/// so the latest alone comes up empty after a restart; runs that only crashed (no message in or
+/// out) are skipped, except the latest, so a crash loop doesn't push the conversation away.
+fn history(st: &AppState, ns: &str, id: &str) -> kalypso_lib::error::Result<Vec<(i64, String, String)>> {
+    let mut runs = Vec::new();
+    let mut shown = 0;
+    for (i, run) in ipc::agent_runs(Core(st), ns.into(), id.into(), Some(200))?.into_iter().enumerate() {
+        let events: Vec<_> = ipc::agent_events(Core(st), ns.into(), run.id, None)?.into_iter().map(|e| (e.id, e.kind, e.text)).collect();
+        if i > 0 && !events.iter().any(|(_, k, _)| matches!(k.as_str(), "input" | "text" | "result")) {
+            continue;
+        }
+        shown += events.len();
+        runs.push(events);
+        if runs.len() >= 10 || shown >= 400 {
+            break;
+        }
+    }
+    Ok(runs.into_iter().rev().flatten().collect())
+}
+
 /// Talk to an agent directly in Chat (`None`: kalypso again), with its latest run's transcript.
 fn chat_with(app: &mut App, id: Option<String>, tx: &mpsc::UnboundedSender<Msg>) {
     let Some(id) = id else {
@@ -1347,10 +1377,7 @@ fn chat_with(app: &mut App, id: Option<String>, tx: &mpsc::UnboundedSender<Msg>)
     tokio::spawn(async move {
         let got = (|| {
             let a = kalypso_lib::agent::get(&st.db, &ns, &id)?;
-            let mut events = Vec::new();
-            if let Some(run) = ipc::agent_runs(Core(&st), ns.clone(), id.clone(), Some(1))?.into_iter().next() {
-                events = ipc::agent_events(Core(&st), ns, run.id, None)?.into_iter().map(|e| (e.id, e.kind, e.text)).collect();
-            }
+            let events = history(&st, &ns, &id)?;
             Ok::<_, kalypso_lib::error::KalypsoError>(Msg::ChatWith(Box::new(a), events))
         })();
         let _ = tx.send(got.unwrap_or_else(|e| Msg::Toast(e.to_string(), true)));

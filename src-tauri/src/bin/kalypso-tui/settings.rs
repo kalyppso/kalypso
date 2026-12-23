@@ -19,6 +19,8 @@ pub static ASK_TO_LEAVE: AtomicBool = AtomicBool::new(true);
 /// 0 auto (by width), 1 always, 2 hidden.
 pub static SIDEBAR: AtomicU8 = AtomicU8::new(0);
 pub static MOUSE: AtomicBool = AtomicBool::new(true);
+/// Start the namespace's stopped sandboxes when the app opens.
+pub static AUTOSTART: AtomicBool = AtomicBool::new(false);
 
 pub fn on(flag: &AtomicBool) -> bool {
     flag.load(Ordering::Relaxed)
@@ -33,11 +35,12 @@ struct Saved {
     ask_to_leave: bool,
     sidebar: u8,
     mouse: bool,
+    start_sandboxes: bool,
 }
 
 impl Default for Saved {
     fn default() -> Self {
-        Saved { tips: true, quotes: true, reduce_motion: false, ask_to_leave: true, sidebar: 0, mouse: true }
+        Saved { tips: true, quotes: true, reduce_motion: false, ask_to_leave: true, sidebar: 0, mouse: true, start_sandboxes: false }
     }
 }
 
@@ -49,6 +52,7 @@ pub fn load(dir: &std::path::Path) {
     ASK_TO_LEAVE.store(s.ask_to_leave, Ordering::Relaxed);
     SIDEBAR.store(s.sidebar.min(2), Ordering::Relaxed);
     MOUSE.store(s.mouse, Ordering::Relaxed);
+    AUTOSTART.store(s.start_sandboxes, Ordering::Relaxed);
 }
 
 fn save(dir: &std::path::Path) {
@@ -59,6 +63,7 @@ fn save(dir: &std::path::Path) {
         ask_to_leave: on(&ASK_TO_LEAVE),
         sidebar: SIDEBAR.load(Ordering::Relaxed),
         mouse: on(&MOUSE),
+        start_sandboxes: on(&AUTOSTART),
     };
     let _ = std::fs::write(dir.join("tui-settings.json"), serde_json::to_vec_pretty(&s).unwrap_or_default());
 }
@@ -97,6 +102,7 @@ pub fn rows(app: &crate::App) -> Vec<Row> {
         row("mouse", "Mouse", yes(on(&MOUSE)), Change::Flip),
         row("sidebar", "Sidebar", ["auto (by width)", "always", "hidden"][SIDEBAR.load(Ordering::Relaxed) as usize].into(), Change::Next),
         row("leave", "Ask before leaving", yes(on(&ASK_TO_LEAVE)), Change::Flip),
+        row("autostart", "Start sandboxes when kalypso opens", yes(on(&AUTOSTART)), Change::Flip),
         row(
             "model",
             "kalypso's model",
@@ -133,6 +139,7 @@ pub fn apply(app: &mut crate::App, key: &str) -> Result<(), String> {
         "quotes" => flip(&QUOTES),
         "still" => flip(&STILL),
         "leave" => flip(&ASK_TO_LEAVE),
+        "autostart" => flip(&AUTOSTART),
         "sidebar" => SIDEBAR.store((SIDEBAR.load(Ordering::Relaxed) + 1) % 3, Ordering::Relaxed),
         "mouse" => {
             flip(&MOUSE);
