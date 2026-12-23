@@ -72,7 +72,8 @@ pub const DEBUG_CAPS: &[&str] = &["BPF", "PERFMON", "NET_RAW", "NET_ADMIN", "SYS
 pub const PENTEST_CAPS: &[&str] = &["NET_RAW", "NET_ADMIN"];
 
 /// Which extra capabilities a sandbox's tools may reach through their file capabilities. Anything
-/// but `Standard` is made only after the user says yes, and only on Docker or Podman on this machine.
+/// but `Standard` is made only after the user says yes, and only on this machine: in a container
+/// (Docker, Podman) or a microVM, whose own kernel keeps the capabilities away from yours.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "lowercase")]
 #[ts(export)]
@@ -440,7 +441,7 @@ pub fn validate(spec: &NewSandbox) -> Result<()> {
     if !(0.25..=64.0).contains(&spec.cpu) || !(128..=262_144).contains(&spec.mem_mb) {
         return Err(KalypsoError::Invalid("cpu must be 0.25 to 64 and memory 128 MB to 256 GB".into()));
     }
-    if !["isolated", "namespace", "internet"].contains(&spec.network.as_str()) {
+    if !["isolated", "namespace", "internet", "open"].contains(&spec.network.as_str()) {
         return Err(KalypsoError::Invalid(format!("unknown network mode {}", spec.network)));
     }
     Ok(())
@@ -462,9 +463,9 @@ pub async fn create(db: &Db, rt: &Runtime, ns: &str, mut spec: NewSandbox) -> Re
     if !info.network_modes.contains(&spec.network) {
         return Err(KalypsoError::Invalid(format!("{} sandboxes don't support the {} network mode", info.label, spec.network)));
     }
-    if spec.profile != Profile::Standard && (info.isolation != "container" || info.remote) {
+    if spec.profile != Profile::Standard && (!matches!(info.isolation.as_str(), "container" | "microvm") || info.remote) {
         return Err(KalypsoError::Invalid(format!(
-            "{} sandboxes need Docker or Podman on this machine, not {}",
+            "{} sandboxes need Docker, Podman or microsandbox on this machine, not {}",
             spec.profile.as_str(),
             info.label
         )));
@@ -507,6 +508,23 @@ pub async fn set_network(db: &Db, rt: &Runtime, ns: &str, id: &str, network: &st
     db.with(|c| Ok(c.execute("UPDATE sandboxes SET network = ?2 WHERE id = ?1", (id, network))?))?;
     rebuild(db, rt, ns, id).await.inspect_err(|_| {
         let _ = db.with(|c| Ok(c.execute("UPDATE sandboxes SET network = ?2 WHERE id = ?1", (id, &rec.network))?));
+    })
+}
+
+/// Change a sandbox's toolset: its profile and that profile's image. It is made again: /work is lost.
+pub async fn set_profile(db: &Db, rt: &Runtime, ns: &str, id: &str, profile: Profile) -> Result<SandboxRecord> {
+    let rec = get(db, ns, id)?;
+    let info = provider_for(rt, &rec)?.info();
+    if profile != Profile::Standard && (!matches!(info.isolation.as_str(), "container" | "microvm") || info.remote) {
+        return Err(KalypsoError::Invalid(format!("{} can't run {} sandboxes", info.label, profile.as_str())));
+    }
+    let set = |p: Profile, image: &str| {
+        db.with(|c| Ok(c.execute("UPDATE sandboxes SET profile = ?2, image = ?3 WHERE id = ?1", (id, p.as_str(), image))?))
+    };
+    set(profile, profile.image())?;
+    db.audit(Some(ns), "user", "sandbox.profile", &format!("{} {}", rec.name, profile.as_str()))?;
+    rebuild(db, rt, ns, id).await.inspect_err(|_| {
+        let _ = set(rec.profile, &rec.image);
     })
 }
 
@@ -1010,11 +1028,13 @@ pub(crate) mod tests {
         assert!(list(&db, "lab").unwrap().is_empty());
         assert!(fake.boxes.lock().unwrap().is_empty());
 
-        // Debug and pentest modes are for Docker and Podman on this machine only.
+        // Debug and pentest modes run in a container or microVM on this machine: the fake is a
+        // local microVM, so it may; their tools come with them.
         for profile in [Profile::Debug, Profile::Pentest] {
             let elevated = NewSandbox { network: "isolated".into(), profile, ..spec("dbg") };
-            assert_eq!(create(&db, &rt, "lab", elevated).await.unwrap_err().code(), "invalid");
-            assert!(list(&db, "lab").unwrap().is_empty());
+            let b = create(&db, &rt, "lab", elevated).await.unwrap();
+            assert_eq!(b.profile, profile);
+            remove(&db, &rt, "lab", &b.id).await.unwrap();
         }
 
         // Asking for a provider that isn't installed is a clear error.

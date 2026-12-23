@@ -617,7 +617,14 @@ impl App {
             2 => self.board.hints(),
             3 => vec![("j/k", "pick"), ("r", "run"), ("A", "approve"), ("x", "stop")],
             4 => vec![("j/k", "pick"), ("y/n", "approve/deny"), ("m", "read")],
-            5 => vec![("j/k", "pick"), ("o", "open shell"), ("s", "start/stop"), ("R R", "make again"), ("n n", "internet on/off")],
+            5 => vec![
+                ("j/k", "pick"),
+                ("o", "open shell"),
+                ("s", "start/stop"),
+                ("R R", "make again"),
+                ("n n", "internet"),
+                ("t t", "tools"),
+            ],
             PROOFS => vec![("j/k", "pick"), ("J/K", "scroll"), ("enter", "full width")],
             MODELS => self.models.hints(),
             VAULT => vec![("j/k", "pick"), ("n", "add"), ("X X", "delete")],
@@ -1710,11 +1717,11 @@ fn spawn_op(app: &mut App, op: Op, tx: &mpsc::UnboundedSender<Msg>) {
                 }
                 Op::SandboxNetwork { id, network } => {
                     let b = ipc::sandbox_set_network(c(), ns, id, network).await?;
-                    format!(
-                        "{} made again with a{} network; start its agent",
-                        b.name,
-                        if b.network == "internet" { "n internet" } else { "n isolated" }
-                    )
+                    format!("{} made again, internet {}; start its agent", b.name, pages::net_label(&b.network))
+                }
+                Op::SandboxProfile { id, profile } => {
+                    let b = ipc::sandbox_set_profile(c(), ns, id, profile).await?;
+                    format!("{} made again with the {} tools; start its agent", b.name, b.profile.as_str())
                 }
                 Op::SandboxRebuild { id } => {
                     let b = ipc::sandbox_rebuild(c(), ns, id).await?;

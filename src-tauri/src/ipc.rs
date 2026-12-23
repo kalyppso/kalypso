@@ -614,7 +614,13 @@ pub async fn agent_delete(s: Core<'_>, ns: String, id: String) -> Result<()> {
     crate::ops::agent_delete(&s.db, &s.agents, &ns, &id).await
 }
 
-/// For the terminal app: flip a sandbox between isolated and internet (it is made again).
+/// For the terminal app: change a sandbox's toolset (it is made again).
+pub async fn sandbox_set_profile(s: Core<'_>, ns: String, id: String, profile: crate::sandbox::Profile) -> Result<SandboxRecord> {
+    ensure_ns(&s, &ns)?;
+    crate::sandbox::set_profile(&s.db, &s.rt, &ns, &id, profile).await
+}
+
+/// For the terminal app: change a sandbox's network (it is made again).
 pub async fn sandbox_set_network(s: Core<'_>, ns: String, id: String, network: String) -> Result<SandboxRecord> {
     ensure_ns(&s, &ns)?;
     crate::sandbox::set_network(&s.db, &s.rt, &ns, &id, &network).await

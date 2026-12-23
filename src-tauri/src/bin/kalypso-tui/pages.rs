@@ -98,6 +98,10 @@ pub enum Op {
         id: String,
         network: String,
     },
+    SandboxProfile {
+        id: String,
+        profile: kalypso_lib::sandbox::Profile,
+    },
 }
 
 pub enum Ask {
@@ -651,11 +655,12 @@ impl Sandboxes {
             (KeyCode::Char('s'), Some(b)) => Out::Op(Op::Sandbox { id: b.id.clone(), start: b.status != "running" }),
             (KeyCode::Char('o') | KeyCode::Enter, Some(b)) => Out::SandboxShell { id: b.id.clone(), start: b.status != "running" },
             // Both make the sandbox again, so each asks for a second press; armed is "key:id".
-            (KeyCode::Char(c @ ('R' | 'n')), Some(b)) if self.armed.as_deref() == Some(format!("{c}:{}", b.id).as_str()) => {
+            (KeyCode::Char(c @ ('R' | 'n' | 't')), Some(b)) if self.armed.as_deref() == Some(format!("{c}:{}", b.id).as_str()) => {
                 self.armed = None;
                 match c {
                     'R' => Out::Op(Op::SandboxRebuild { id: b.id.clone() }),
-                    _ => Out::Op(Op::SandboxNetwork { id: b.id.clone(), network: flip(&b.network).into() }),
+                    'n' => Out::Op(Op::SandboxNetwork { id: b.id.clone(), network: flip(&b.network).into() }),
+                    _ => Out::Op(Op::SandboxProfile { id: b.id.clone(), profile: next_tools(b.profile) }),
                 }
             }
             (KeyCode::Char('R'), Some(b)) => {
@@ -664,11 +669,11 @@ impl Sandboxes {
             }
             (KeyCode::Char('n'), Some(b)) => {
                 self.armed = Some(format!("n:{}", b.id));
-                Out::Toast(format!(
-                    "n again to give {} a{} network: it is made again, /work included is lost",
-                    b.name,
-                    if flip(&b.network) == "internet" { "n internet" } else { "n isolated" }
-                ))
+                Out::Toast(format!("n again to make {} again with internet {}: /work is lost", b.name, net_label(flip(&b.network))))
+            }
+            (KeyCode::Char('t'), Some(b)) => {
+                self.armed = Some(format!("t:{}", b.id));
+                Out::Toast(format!("t again to make {} again with the {} tools: /work is lost", b.name, next_tools(b.profile).as_str()))
             }
             _ => Out::None,
         }
@@ -678,8 +683,8 @@ impl Sandboxes {
         if self.list.is_empty() {
             return empty(f, area, "No sandboxes", "Agents get one when they start.");
         }
-        let head =
-            Row::new(["", "name", "status", "provider", "internet", "cpu · memory", "image"].map(|h| Cell::from(dim(h)))).bottom_margin(1);
+        let head = Row::new(["", "name", "status", "provider", "internet", "tools", "cpu · memory", "image"].map(|h| Cell::from(dim(h))))
+            .bottom_margin(1);
         let rows = self.list.iter().enumerate().map(|(i, b)| {
             let picked = i == self.sel;
             let name = if picked { Span::from(b.name.clone()).bold() } else { Span::from(b.name.clone()) };
@@ -688,11 +693,11 @@ impl Sandboxes {
                 Cell::from(name),
                 Cell::from(Line::from(status(&b.status))),
                 Cell::from(b.runtime.clone()),
-                Cell::from(if b.network == "internet" {
-                    Span::styled("● on", Style::new().fg(th().green).bold())
-                } else {
-                    Span::styled("○ off", Style::new().fg(th().dim))
+                Cell::from(match b.network.as_str() {
+                    "isolated" | "namespace" => Span::styled("○ off", Style::new().fg(th().dim)),
+                    n => Span::styled(format!("● {}", net_label(n)), Style::new().fg(th().green).bold()),
                 }),
+                Cell::from(Span::styled(b.profile.as_str(), Style::new().fg(if b.profile.is_standard() { th().dim } else { th().accent }))),
                 Cell::from(format!("{} · {} MB", b.cpu, b.mem_mb)),
                 Cell::from(dim(b.image.clone())),
             ])
@@ -702,7 +707,8 @@ impl Sandboxes {
             Constraint::Min(16),
             Constraint::Length(13),
             Constraint::Length(14),
-            Constraint::Length(10),
+            Constraint::Length(13),
+            Constraint::Length(9),
             Constraint::Length(14),
             Constraint::Min(20),
         ];
@@ -1221,11 +1227,30 @@ fn full_name(provider: &str, model: &str) -> String {
     }
 }
 
-/// The other network: internet goes out through the egress proxy, which checks every host.
+/// The next network: none, through the egress proxy (every host checked against your policies),
+/// or open (straight out with DNS, for tools the proxy can't carry; your network stays blocked).
 fn flip(network: &str) -> &'static str {
-    if network == "internet" {
-        "isolated"
-    } else {
-        "internet"
+    match network {
+        "internet" => "open",
+        "open" => "isolated",
+        _ => "internet",
+    }
+}
+
+pub fn net_label(network: &str) -> &'static str {
+    match network {
+        "internet" => "via proxy",
+        "open" => "open",
+        _ => "off",
+    }
+}
+
+/// The next toolset: standard, pentest (nmap and friends), debug.
+fn next_tools(p: kalypso_lib::sandbox::Profile) -> kalypso_lib::sandbox::Profile {
+    use kalypso_lib::sandbox::Profile::*;
+    match p {
+        Standard => Pentest,
+        Pentest => Debug,
+        Debug => Standard,
     }
 }

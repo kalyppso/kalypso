@@ -17,7 +17,7 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       iproute2 iputils-ping traceroute mtr-tiny dnsutils netcat-openbsd socat tcpdump tshark nmap iperf3 \
       curl wget openssl ethtool conntrack iptables nftables \
-      bpftrace bpfcc-tools linux-perf strace ltrace sysstat lsof psmisc libcap2-bin \
+      bpftrace bpfcc-tools linux-perf strace sysstat lsof psmisc libcap2-bin \
       gdb lldb valgrind binutils elfutils file patchelf \
       build-essential clang llvm lld cmake ninja-build pkg-config make autoconf golang-go rustc cargo \
       python3-pip python3-dev \
@@ -31,7 +31,7 @@ RUN setcap cap_bpf,cap_perfmon+ep "$(command -v bpftrace)" \
  && setcap cap_net_raw,cap_net_admin+ep "$(command -v tcpdump)" \
  && setcap cap_net_raw,cap_net_admin+ep "$(command -v dumpcap)" \
  && setcap cap_net_raw,cap_net_admin+ep "$(command -v nmap)" \
- && for t in gdb strace ltrace; do setcap cap_sys_ptrace+ep "$(command -v $t)"; done \
+ && for t in gdb strace; do setcap cap_sys_ptrace+ep "$(command -v $t)"; done \
  && getcap -r /usr \
  && ! getcap -r /usr | sed 's/^[^ ]* //' | tr ',+=' '\n\n\n' | grep '^cap_' | grep -vxE 'cap_(bpf|perfmon|net_raw|net_admin|sys_ptrace|chown)'
 
