@@ -91,6 +91,36 @@ kx link send releaser "Ship it"      # refused: no link
 
 Set it up on the Agents and Links pages, or ask kalypso to do it. Every message goes through KALYPSO, so it is in the audit log like any other call.
 
+## Playbooks: your own way of working
+
+A playbook is a Markdown file that KALYPSO runs the same way every time: roles (which agent does what), phases in order, and a gate each phase must pass. Six are built in (`feature`, `bugfix`, `refactor`, `pr-review`, `research`, `debug`). Write your own in a repository as `.kalypso/playbooks/NAME.md`, or paste one into chat and ask kalypso to save it.
+
+```markdown
+---
+name: hotfix
+description: Reproduce, fix, prove
+roles:
+  coder: { agent: coder }
+phases:
+  - id: reproduce
+    role: coder
+    instructions: Reproduce the bug as repro.sh, a script that fails while the bug is there.
+  - id: fix
+    role: coder
+    instructions: Fix it with the smallest change.
+    gate: { run: "sh repro.sh" }      # must exit 0; also { decide: "..." } or { approval: human }
+    max_attempts: 3
+  - id: ship
+    role: coder
+    action: open_pr
+---
+Rules every agent in the run gets.
+```
+
+Run one from the Playbooks page, with `kx playbook run NAME "request"`, or by asking kalypso. A playbook makes the agents its roles name if they don't exist. The full format is in the [playbooks guide](https://kalyppso.github.io/website/docs/guides/playbooks).
+
+**Debugger mode.** Ask kalypso to "apply the debugger preset": one agent in a debug sandbox with tracing, eBPF, packet capture, debuggers and compilers. You are always asked first, with the capabilities named. Then run the `debug` playbook: reproduce, investigate, root cause, fix, prove.
+
 ## Start without paying for a model
 
 Some providers have free tiers that work as they are. Groq, OpenRouter and Google AI Studio are built in (pick one and paste a key); Cloudflare Workers AI and OVH AI Endpoints connect as "Other (OpenAI-compatible)"; Ollama runs models on your machine. Limits change often: see [the guide](https://kalyppso.github.io/website/docs/guides/free-model-providers/) and [Awesome Free AI APIs](https://github.com/RitOnchain/awesome-free-ai-apis) by @RitOnchain for current ones.
@@ -168,6 +198,7 @@ cargo run --release --features tui --bin kalypso-tui
 - `ctrl-t` opens a terminal box in the same window: type commands straight in.
 - When an agent asks you something (`kx-ask`), it shows as a form: pick an answer for each question, or write your own.
 - Proofs: what agents showed works. Task checks, and commands an agent asked KALYPSO to run as proof (`kx-proof`), with the exit code and output KALYPSO saw.
+- `,` opens settings. Leaving (`ctrl-c`, `ctrl-d`, `:q`) asks first.
 - Plugins: any executable in `~/.local/share/kalypso-tui/plugins/` becomes a `:` command.
 
 It keeps its data in `~/.local/share/kalypso-tui` (`KALYPSO_DATA_DIR` to change it), so it doesn't share a database with the desktop app. `ANTHROPIC_API_KEY` connects Anthropic on first start, or connect any provider on the Models page.
