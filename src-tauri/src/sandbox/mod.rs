@@ -42,6 +42,8 @@ pub struct SandboxRecord {
     pub status: String,
     pub container_id: Option<String>,
     pub created_at: String,
+    /// Debug or pentest mode: extra capabilities for its tools (see [`Profile`]).
+    pub profile: Profile,
 }
 
 #[derive(Debug, Clone, Deserialize, TS)]
@@ -57,6 +59,84 @@ pub struct NewSandbox {
     #[serde(default)]
     #[ts(optional)]
     pub provider: Option<String>,
+    /// Debug or pentest mode (see [`Profile`]); Docker and Podman on this machine only.
+    #[serde(default)]
+    #[ts(as = "Option<Profile>", optional)]
+    pub profile: Profile,
+}
+
+/// What a debug sandbox may grant its tools through their file capabilities: eBPF and perf
+/// tracing, packet capture, and ptrace.
+pub const DEBUG_CAPS: &[&str] = &["BPF", "PERFMON", "NET_RAW", "NET_ADMIN", "SYS_PTRACE"];
+/// What a pentest sandbox may grant its tools (nmap, masscan, tcpdump): raw packets.
+pub const PENTEST_CAPS: &[&str] = &["NET_RAW", "NET_ADMIN"];
+
+/// Which extra capabilities a sandbox's tools may reach through their file capabilities. Anything
+/// but `Standard` is made only after the user says yes, and only on Docker or Podman on this machine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum Profile {
+    #[default]
+    Standard,
+    Debug,
+    Pentest,
+}
+
+impl Profile {
+    pub fn caps(self) -> &'static [&'static str] {
+        match self {
+            Profile::Standard => &[],
+            Profile::Debug => DEBUG_CAPS,
+            Profile::Pentest => PENTEST_CAPS,
+        }
+    }
+
+    pub fn is_standard(&self) -> bool {
+        *self == Profile::Standard
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Profile::Standard => "standard",
+            Profile::Debug => "debug",
+            Profile::Pentest => "pentest",
+        }
+    }
+
+    /// The image a sandbox of this profile gets when none is named.
+    pub fn image(self) -> &'static str {
+        match self {
+            Profile::Standard => crate::agent::runtime::RUNNER_IMAGE,
+            Profile::Debug => crate::agent::runtime::DEBUG_IMAGE,
+            Profile::Pentest => crate::agent::runtime::PENTEST_IMAGE,
+        }
+    }
+
+    /// What the user is told before a sandbox of this profile is made; `None` for a standard one.
+    pub fn why(self) -> Option<&'static str> {
+        match self {
+            Profile::Standard => None,
+            Profile::Debug => Some(
+                "its tools (bpftrace, perf, tcpdump, gdb, strace and the like) get eBPF, perf, packet capture and ptrace \
+                 (BPF, PERFMON, NET_RAW, NET_ADMIN, SYS_PTRACE). eBPF and perf tracing see the whole host kernel, not only this sandbox; \
+                 everything else stays locked down",
+            ),
+            Profile::Pentest => Some(
+                "its scanners (nmap, masscan, tcpdump) get raw packets and packet capture (NET_RAW, NET_ADMIN), \
+                 for authorized security testing of targets you own or may test. Only test what you are allowed to; \
+                 everything else stays locked down",
+            ),
+        }
+    }
+
+    fn parse(s: &str) -> Profile {
+        match s {
+            "debug" => Profile::Debug,
+            "pentest" => Profile::Pentest,
+            _ => Profile::Standard,
+        }
+    }
 }
 
 /// A sandbox changed state in its backend, whoever caused it.
@@ -294,7 +374,7 @@ impl Runtime {
 pub fn list(db: &Db, ns: &str) -> Result<Vec<SandboxRecord>> {
     db.with(|c| {
         let mut st = c.prepare(
-            "SELECT id, ns, name, runtime, image, cpu, mem_mb, network, status, container_id, created_at
+            "SELECT id, ns, name, runtime, image, cpu, mem_mb, network, status, container_id, created_at, profile
              FROM sandboxes WHERE ns = ?1 ORDER BY created_at, name",
         )?;
         let rows = st.query_map([ns], row_to_record)?;
@@ -315,6 +395,7 @@ fn row_to_record(r: &rusqlite::Row) -> rusqlite::Result<SandboxRecord> {
         status: r.get(8)?,
         container_id: r.get(9)?,
         created_at: r.get(10)?,
+        profile: Profile::parse(&r.get::<_, String>(11)?),
     })
 }
 
@@ -323,7 +404,7 @@ pub fn get(db: &Db, ns: &str, id: &str) -> Result<SandboxRecord> {
     let rec = db
         .with(|c| {
             Ok(c.query_row(
-                "SELECT id, ns, name, runtime, image, cpu, mem_mb, network, status, container_id, created_at FROM sandboxes WHERE id = ?1",
+                "SELECT id, ns, name, runtime, image, cpu, mem_mb, network, status, container_id, created_at, profile FROM sandboxes WHERE id = ?1",
                 [id],
                 row_to_record,
             )
@@ -366,21 +447,33 @@ pub fn validate(spec: &NewSandbox) -> Result<()> {
 }
 
 /// Create a sandbox with the requested (or default) provider. It is created stopped.
-pub async fn create(db: &Db, rt: &Runtime, ns: &str, spec: NewSandbox) -> Result<SandboxRecord> {
+pub async fn create(db: &Db, rt: &Runtime, ns: &str, mut spec: NewSandbox) -> Result<SandboxRecord> {
     validate(&spec)?;
     let provider = match &spec.provider {
         Some(kind) => rt.provider(kind)?,
         None => rt.default_provider()?,
     };
     let info = provider.info();
+    // "namespace" is the default for agents' sandboxes. A provider without a shared network
+    // (microsandbox) gives them "isolated": stricter, and the gateway is still reachable.
+    if spec.network == "namespace" && !info.network_modes.contains(&spec.network) && info.network_modes.iter().any(|m| m == "isolated") {
+        spec.network = "isolated".into();
+    }
     if !info.network_modes.contains(&spec.network) {
         return Err(KalypsoError::Invalid(format!("{} sandboxes don't support the {} network mode", info.label, spec.network)));
+    }
+    if spec.profile != Profile::Standard && (info.isolation != "container" || info.remote) {
+        return Err(KalypsoError::Invalid(format!(
+            "{} sandboxes need Docker or Podman on this machine, not {}",
+            spec.profile.as_str(),
+            info.label
+        )));
     }
     let id = new_id("sb");
     db.with(|c| {
         c.execute(
-            "INSERT INTO sandboxes (id, ns, name, runtime, image, cpu, mem_mb, network, status) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'creating')",
-            (&id, ns, &spec.name, &info.kind, &spec.image, spec.cpu, spec.mem_mb, &spec.network),
+            "INSERT INTO sandboxes (id, ns, name, runtime, image, cpu, mem_mb, network, status, profile) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'creating', ?9)",
+            (&id, ns, &spec.name, &info.kind, &spec.image, spec.cpu, spec.mem_mb, &spec.network, spec.profile.as_str()),
         )
         .map_err(|e| match e {
             rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::ConstraintViolation => KalypsoError::Conflict(format!("sandbox {}", spec.name)),
@@ -402,12 +495,67 @@ pub async fn create(db: &Db, rt: &Runtime, ns: &str, spec: NewSandbox) -> Result
     }
 }
 
+/// Make a sandbox again from its record, keeping its id, so what KALYPSO sets only when it makes
+/// one is current again: a microsandbox's gateway and egress ports (they move when another KALYPSO
+/// app holds the usual ones). Everything inside it, /work included, is lost; it comes back stopped.
+pub async fn rebuild(db: &Db, rt: &Runtime, ns: &str, id: &str) -> Result<SandboxRecord> {
+    let rec = get(db, ns, id)?;
+    let p = provider_for(rt, &rec)?;
+    let spec = NewSandbox {
+        name: rec.name.clone(),
+        image: rec.image.clone(),
+        cpu: rec.cpu,
+        mem_mb: rec.mem_mb,
+        network: rec.network.clone(),
+        provider: Some(rec.runtime.clone()),
+        profile: rec.profile,
+    };
+    p.remove(ns, id).await?;
+    let handle = p.create(ns, id, &spec).await?;
+    set_status(db, id, "stopped", Some(&handle))?;
+    db.audit(Some(ns), "user", "sandbox.rebuild", &rec.name)?;
+    get(db, ns, id)
+}
+
+/// A login shell, bash where there is one.
+pub const LOGIN_SHELL: &str = "command -v bash >/dev/null && exec bash -l || exec sh -l";
+
+/// The command that runs `script` in the sandbox from this machine's terminal.
+pub async fn shell_command(db: &Db, rt: &Runtime, ns: &str, id: &str, script: &str, tty: bool) -> Result<Vec<String>> {
+    let rec = get(db, ns, id)?;
+    provider_for(rt, &rec)?
+        .shell_command(ns, id, script, tty)
+        .await
+        .ok_or_else(|| KalypsoError::Invalid(format!("{} runs on another machine: open its shell in the desktop app", rec.name)))
+}
+
 /// The provider that runs this sandbox.
 fn provider_for(rt: &Runtime, rec: &SandboxRecord) -> Result<Arc<dyn SandboxProvider>> {
     rt.provider(&rec.runtime)
 }
 
+/// Make the sandbox again when it was made for gateway ports another KALYPSO run listened on, so
+/// it can't reach this one. Only when /work holds nothing but KALYPSO's own files; otherwise ask.
+pub async fn fit_ports(db: &Db, rt: &Runtime, ns: &str, id: &str) -> Result<()> {
+    let rec = get(db, ns, id)?;
+    let p = provider_for(rt, &rec)?;
+    if p.made_for_other_ports(ns, id).await {
+        let _ = p.start(ns, id).await;
+        let (_, files) = p.exec(ns, id, &["sh", "-c", "ls -A /work"], false).await.unwrap_or((1, "?".into()));
+        if files.split_whitespace().any(|f| f != ".kalypso") {
+            return Err(KalypsoError::Invalid(format!(
+                "{} was made for ports KALYPSO no longer listens on, and its /work has files. Copy out what you need, then make it again: R twice on Sandboxes in the terminal app",
+                rec.name
+            )));
+        }
+        tracing::info!(sandbox = %rec.name, "made for other gateway ports; making it again");
+        rebuild(db, rt, ns, id).await?;
+    }
+    Ok(())
+}
+
 pub async fn start(db: &Db, rt: &Runtime, ns: &str, id: &str) -> Result<SandboxRecord> {
+    fit_ports(db, rt, ns, id).await?;
     let rec = get(db, ns, id)?;
     let p = provider_for(rt, &rec)?;
     if rec.status == "paused" {
@@ -673,6 +821,7 @@ pub(crate) mod tests {
             mem_mb: 256,
             network: "namespace".into(),
             provider: None,
+            profile: Profile::Standard,
         }
     }
 
@@ -805,6 +954,20 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn rebuild_makes_it_again_under_the_same_id() {
+        let fake = Arc::new(FakeProvider::default());
+        let rt = Runtime::with(vec![fake.clone()]);
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| Ok(c.execute("INSERT INTO namespaces (id, name) VALUES ('lab','lab')", [])?)).unwrap();
+        let b = create(&db, &rt, "lab", NewSandbox { network: "isolated".into(), ..spec("vm") }).await.unwrap();
+        start(&db, &rt, "lab", &b.id).await.unwrap();
+        let again = rebuild(&db, &rt, "lab", &b.id).await.unwrap();
+        assert_eq!((again.id.as_str(), again.name.as_str(), again.network.as_str()), (b.id.as_str(), "vm", "isolated"));
+        assert_eq!(again.status, "stopped");
+        assert_eq!(list(&db, "lab").unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn a_second_provider_plugs_in_through_the_trait() {
         let fake = Arc::new(FakeProvider::default());
         let rt = Runtime::with(vec![fake.clone()]);
@@ -813,9 +976,13 @@ pub(crate) mod tests {
         let db = Db::open_in_memory().unwrap();
         db.with(|c| Ok(c.execute("INSERT INTO namespaces (id, name) VALUES ('lab','lab')", [])?)).unwrap();
 
-        // The provider's capabilities are enforced: no namespace network here.
-        let err = create(&db, &rt, "lab", spec("vm")).await.unwrap_err();
+        // The provider's capabilities are enforced: no internet here.
+        let err = create(&db, &rt, "lab", NewSandbox { network: "internet".into(), ..spec("vm") }).await.unwrap_err();
         assert_eq!(err.code(), "invalid");
+        // The default, a namespace network, becomes isolated where there's none.
+        let agent_box = create(&db, &rt, "lab", spec("agent")).await.unwrap();
+        assert_eq!(agent_box.network, "isolated");
+        remove(&db, &rt, "lab", &agent_box.id).await.unwrap();
 
         let isolated = NewSandbox { network: "isolated".into(), ..spec("vm") };
         let sb = create(&db, &rt, "lab", isolated).await.unwrap();
@@ -827,6 +994,13 @@ pub(crate) mod tests {
         remove(&db, &rt, "lab", &sb.id).await.unwrap();
         assert!(list(&db, "lab").unwrap().is_empty());
         assert!(fake.boxes.lock().unwrap().is_empty());
+
+        // Debug and pentest modes are for Docker and Podman on this machine only.
+        for profile in [Profile::Debug, Profile::Pentest] {
+            let elevated = NewSandbox { network: "isolated".into(), profile, ..spec("dbg") };
+            assert_eq!(create(&db, &rt, "lab", elevated).await.unwrap_err().code(), "invalid");
+            assert!(list(&db, "lab").unwrap().is_empty());
+        }
 
         // Asking for a provider that isn't installed is a clear error.
         let other = NewSandbox { provider: Some("e2b".into()), ..spec("x") };

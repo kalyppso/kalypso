@@ -659,6 +659,7 @@ fn brief(t: &Task) -> String {
     if !t.verify.is_empty() {
         b.push_str(&format!("\nWhen you think you're done, run `{}`. The task only counts as done when it exits 0.\n", t.verify));
     }
+    b.push_str("\nTo show that something works (tests pass, the page loads, the API answers), run `kx-proof run \"what it shows\" -- <command>`: KALYPSO runs the command itself and keeps its output as proof for the user. For a pull request or a deploy, `kx-proof note \"what it is\" --link <url>`.\n");
     b.push_str("\nWork on it until it is done. Then reply with a short summary of what you did and anything the reviewer should check.");
     b
 }
@@ -752,7 +753,7 @@ fn settle(t: &Task, status: &'static str, note: String) -> (&'static str, String
 
 /// How a task's check ended.
 #[derive(Debug, Clone, PartialEq)]
-enum CheckRun {
+pub(crate) enum CheckRun {
     /// It ran to the end: exit code and output (stdout and stderr).
     Exited(i64, String),
     /// It ran past [`CHECK_TIMEOUT`].
@@ -764,11 +765,24 @@ enum CheckRun {
 /// Run the task's check in its agent's sandbox, the way the agent runs its own commands:
 /// in the repository when the agent has one, else in /work. Never on the host.
 async fn run_check(db: &Db, rt: &crate::sandbox::Runtime, t: &Task, timeout: std::time::Duration) -> CheckRun {
+    run_in_agent(db, rt, &t.ns, &t.agent_id, &t.verify, timeout).await
+}
+
+/// Run `command` in an agent's sandbox, the way the agent runs its own commands: in the
+/// repository when the agent has one, else in /work. Never on the host.
+pub(crate) async fn run_in_agent(
+    db: &Db,
+    rt: &crate::sandbox::Runtime,
+    ns: &str,
+    agent_id: &str,
+    command: &str,
+    timeout: std::time::Duration,
+) -> CheckRun {
     let target = (|| {
-        let a = agent::get(db, &t.ns, &t.agent_id)?;
+        let a = agent::get(db, ns, agent_id)?;
         let sandbox_id =
             a.sandbox_id.clone().ok_or_else(|| KalypsoError::Invalid(format!("{} has no sandbox to run the check in", a.name)))?;
-        let sb = crate::sandbox::get(db, &t.ns, &sandbox_id)?;
+        let sb = crate::sandbox::get(db, ns, &sandbox_id)?;
         Ok::<_, KalypsoError>((a, rt.provider(&sb.runtime)?, sb.id))
     })();
     let (a, provider, sandbox_id) = match target {
@@ -779,8 +793,8 @@ async fn run_check(db: &Db, rt: &crate::sandbox::Runtime, t: &Task, timeout: std
     // The command and directory are arguments, so they need no quoting.
     let mut cmd: Vec<&str> = vec!["env"];
     cmd.extend(env.iter().map(String::as_str));
-    cmd.extend(["/bin/sh", "-c", "cd \"$1\" && exec /bin/sh -c \"$2\"", "kalypso-check", &cwd, &t.verify]);
-    match tokio::time::timeout(timeout, provider.exec(&t.ns, &sandbox_id, &cmd, false)).await {
+    cmd.extend(["/bin/sh", "-c", "cd \"$1\" && exec /bin/sh -c \"$2\"", "kalypso-check", &cwd, command]);
+    match tokio::time::timeout(timeout, provider.exec(ns, &sandbox_id, &cmd, false)).await {
         Err(_) => CheckRun::TimedOut,
         Ok(Err(e)) => CheckRun::Broken(e.to_string()),
         Ok(Ok((code, out))) => CheckRun::Exited(code, out),
@@ -810,6 +824,27 @@ fn check_done(db: &Db, t: &Task, run: CheckRun, said: &str) -> Result<Option<&'s
         return Ok(None);
     }
     let t = &cur;
+    let (exit, out) = match &run {
+        CheckRun::Exited(n, out) => (Some(*n), out.as_str()),
+        CheckRun::TimedOut => (None, "timed out"),
+        CheckRun::Broken(_) => (None, ""),
+    };
+    if !matches!(run, CheckRun::Broken(_)) {
+        let proof = crate::proofs::NewProof {
+            ns: &t.ns,
+            agent_id: &t.agent_id,
+            task_id: &t.id,
+            kind: "check",
+            title: &clip(&t.title, 180),
+            command: &t.verify,
+            exit_code: exit,
+            output: out,
+            link: "",
+        };
+        if let Err(e) = crate::proofs::add(db, proof) {
+            tracing::warn!(task = %t.id, error = %e, "could not keep the check as a proof");
+        }
+    }
     let (how, code, output) = match &run {
         CheckRun::Exited(0, out) => {
             let result = with_check(said, &t.verify, "passed", out);
@@ -908,6 +943,14 @@ impl Board {
 
     async fn check_inner(self: Arc<Self>, t: Task, said: String) {
         let run = run_check(&self.db, self.sup.runtime(), &t, CHECK_TIMEOUT).await;
+        // The output is kept as a proof: hide the namespace's secret values first, as kx-proof does.
+        let run = match (run, self.gateway.get().and_then(std::sync::Weak::upgrade)) {
+            (CheckRun::Exited(n, out), Some(gw)) => match gw.vault.values_for_scan(&self.db, &t.ns) {
+                Ok(secrets) => CheckRun::Exited(n, crate::policy::hide_secrets(&out, &secrets)),
+                Err(_) => CheckRun::Exited(n, String::new()),
+            },
+            (run, _) => run,
+        };
         let landed = {
             let _one_at_a_time = self.lock.lock().await;
             check_done(&self.db, &t, run, &said)

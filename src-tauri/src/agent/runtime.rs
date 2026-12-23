@@ -132,15 +132,29 @@ fn first_task(a: &AgentRecord) -> &str {
     }
 }
 
+/// How agents ask the user and show their work: the question form and the Proofs page, not
+/// questions listed in a reply. Sent with the role at each start, so it never waits on an image.
+const ASK_AND_PROVE: &str = r#"When you need the user to decide something (a choice, a scope, a limit, an approval), ask with kx-ask instead of listing questions in your reply: it shows them as a form with options to pick and waits for the answers. One to four questions per call, each with a short header (16 characters at most) and two to four options, your recommendation first and marked (Recommended); the user can always write their own. For example: kx-ask '{"questions":[{"header":"Rate limit","question":"How fast may active scans go?","options":[{"label":"10 req/s per IP (Recommended)","description":"gentle on production"},{"label":"50 req/s per IP","description":"faster, noisier"}]}]}'. Run it with a 10 minute timeout; if it exits 4, run the kx-ask --wait command it prints. Ask only what you can't decide yourself.
+Show that your work works with kx-proof: kx-proof run "what it shows" -- <command> runs the command and keeps its output as proof the user sees on the Proofs page; kx-proof note "what it is" --link URL keeps a link (a pull request, a deploy)."#;
+
 fn role_of(a: &AgentRecord, extra: &str) -> String {
     let master = if a.master { super::master::instructions(&a.ns) } else { String::new() };
-    [a.role.as_str(), master.as_str(), extra].iter().filter(|p| !p.trim().is_empty()).cloned().collect::<Vec<_>>().join("\n\n")
+    [a.role.as_str(), master.as_str(), extra, ASK_AND_PROVE]
+        .iter()
+        .filter(|p| !p.trim().is_empty())
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 /// Where the runner lives in the agent runner image (`runner/agent-sdk`).
 pub const RUNNER: &str = "/opt/kalypso/runner/runner.mjs";
 /// The image with the runner; images built FROM it work too.
 pub const RUNNER_IMAGE: &str = "ghcr.io/kalyppso/agent-runner:latest";
+/// The runner image with the debugging toolkit (`runner/debug`), for debug sandboxes.
+pub const DEBUG_IMAGE: &str = "ghcr.io/kalyppso/agent-debug:latest";
+/// The runner image with security assessment tools (`runner/pentest`), for pentest sandboxes.
+pub const PENTEST_IMAGE: &str = "ghcr.io/kalyppso/agent-pentest:latest";
 
 /// What an agent's process exits with when its sandbox's image can't run it (no runner, no Claude
 /// Code). Starting it again can't help, so the supervisor doesn't (#195).
@@ -175,7 +189,7 @@ impl AgentRuntime for ClaudeSdkRuntime {
             format!("KALYPSO_MCP={}", ctx.mcp),
             format!("KALYPSO_SKILLS={}", ctx.skills),
         ];
-        let setup = if a.master { super::master::install(&mut env) } else { String::new() };
+        let setup = super::master::install(&mut env, a.master);
         let wrapper =
             format!("echo $$ > {pid_file}; [ -f {RUNNER} ] || {{ echo '{missing}'; exit {NO_RUNNER}; }}; {setup}exec node {RUNNER}");
         let cmd = ["/bin/sh", "-c", wrapper.as_str()];
@@ -235,7 +249,7 @@ impl AgentRuntime for OpenAiRuntime {
             // only follows when told to.
             "NODE_USE_ENV_PROXY=1".into(),
         ];
-        let setup = if a.master { super::master::install(&mut env) } else { String::new() };
+        let setup = super::master::install(&mut env, a.master);
         let wrapper = format!(
             "echo $$ > {pid_file}; [ -f {OPENAI_RUNNER} ] || {{ echo '{missing}'; exit {NO_RUNNER}; }}; {setup}exec node {OPENAI_RUNNER}"
         );
@@ -289,7 +303,7 @@ impl AgentRuntime for ClaudeCodeRuntime {
             format!("KALYPSO_MCP={}", ctx.mcp),
             format!("KALYPSO_SKILLS={}", ctx.skills),
         ];
-        let setup = if a.master { super::master::install(&mut env) } else { String::new() };
+        let setup = super::master::install(&mut env, a.master);
         let wrapper = format!(
             "echo $$ > {pid_file}; [ -f {CLAUDE_CODE_RUNNER} ] || {{ echo '{missing}'; exit {NO_RUNNER}; }}; {setup}exec node {CLAUDE_CODE_RUNNER}"
         );

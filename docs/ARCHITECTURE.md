@@ -464,13 +464,56 @@ The gateway (§4.5) checks the applicable caps before forwarding each request; w
   - An answer from chat is audited as `policy.approve` or `policy.deny` by `Slack:<member ID>` or `Discord:<user ID>`. A connection drops and comes back with backoff; a refused token stops it and shows on the channel; it is tried again when a channel is saved, or after an hour.
 - **Not yet** (#206): Teams buttons (they need a public Bot Framework endpoint with JWT checks, so server mode only), thread replies, a Messages tab, Telegram, email and Matrix, routing rules across namespaces, and notifications for policy blocks.
 
+### 4.24 Terminal app (`kalypso-tui`)
+
+- **What it is** (`src-tauri/src/bin/kalypso-tui/`, built with `--features tui`): KALYPSO in a terminal, drawn with ratatui. Like `kalypso-server` it runs the core in its own process (`boot`), so it works over SSH on a machine with no desktop. It keeps its data in `~/.local/share/kalypso-tui` (`KALYPSO_DATA_DIR`); pointing it at the desktop app's folder while the app runs would put two cores on one database and one gateway port.
+- **Pages**: Chat (kalypso, replies as they're written), Crew (agents and their latest run; start, stop, pause, new task), Board (task columns; add, approve, send back), Playbooks (workflows: phases and gates, runs; approve a version, run, stop), Inbox (approvals with the full call, notifications), Sandboxes (start, stop), Spend (the month against the budget, spend per day and per model), Proofs (below) and Models (every provider: connect it with a key, list its models, and pick one for kalypso; `:model provider/model` does the same).
+- **Mouse**: the wheel scrolls, a click picks a tab or a row, a click in Chat starts writing. In Chat a line starting with `/` runs as a command, as `:` does in normal mode; `:export` saves the conversation as Markdown.
+- **Vim-style keys**: Normal mode moves and acts (`H`/`L` pages, `j`/`k`, `gg`/`G`), `i` writes to kalypso, `:` opens the command line (completion with Tab, history with ↑↓; `commands.rs`), `!cmd` runs a shell command. The status line shows kalypso's model and effort, the month's budget as a gauge, today's spend, tokens and cache share, the crew and what waits.
+- **Terminal box** (`shell.rs`): `!cmd` and plugins run on this machine with the user's shell, output in a pane of the same window (colour codes taken out, the last 2000 lines kept). Ctrl-C or `:kill` stops it.
+- **Plugins**: any executable file in `<data>/plugins/` is a `:name` command, run in the terminal box with `KALYPSO_NS`, `KALYPSO_DATA_DIR` and `KALYPSO_PAGE` set. Built-in commands are one row in `COMMANDS` and one match arm.
+- **Themes** (`theme.rs`): kalypso, ocean, forest, ember, dusk, rose and mono, each a two-colour gradient; `:theme name` switches and remembers it (`<data>/tui-theme`).
+- **How it talks to the core**: it calls the same functions as the desktop's commands (`ipc::*` with `Core(&state)`) and follows the same events, through `server::Hub::subscribe`. Approvals are answered with `policy_decide`, so they're audited as the user's.
+- **Settings**: `KALYPSO_NS` opens a namespace; `ANTHROPIC_API_KEY` connects Anthropic if it isn't yet. Logs go to `<data>/logs/kalypso-tui*.log`, never the screen.
+- **Not yet**: connecting other providers, sandbox terminals, Settings, policies and memory.
+
+### 4.25 Proofs
+
+Evidence, from the agents' own work, that something works (`proofs` table, `src-tauri/src/proofs.rs`). Three kinds:
+
+- `check`: every task check (`verify`) KALYPSO runs is kept with its command, exit code and the end of its output.
+- `run`: an agent runs `kx-proof run "what it shows" -- command` (`POST /_kalypso/proofs`). KALYPSO checks the command against the namespace's policies, runs it in the agent's sandbox itself (as the task check does: `task::run_in_agent`), hides secret values in the output, and keeps it. The output is what KALYPSO saw, not what the agent says.
+- `note`: `kx-proof note "what it is" --link URL`: what the agent says, with an http(s) link. Not checked, and shown as such.
+
+A proof belongs to the task its agent is running, if any. Agents learn the command from their task brief. The terminal app shows them on its Proofs page; the desktop app doesn't yet.
+
+### 4.26 Debugger mode
+
+Debugging runs in a debug sandbox: a sandbox on the debug image (`runner/debug`, `ghcr.io/kalyppso/agent-debug`, `DEBUG_IMAGE`) with the `debug` profile (`sandboxes.profile`, `NewSandbox.profile`, `sandbox::Profile`).
+
+- **The image** is the agent runner plus a toolkit: network (iproute2, dig, tcpdump, tshark, nmap, mtr, socat, iperf3, nftables), eBPF and tracing (bpftrace, bcc, perf, strace, ltrace, sysstat), debuggers (gdb, lldb, valgrind, elfutils) and compilers (gcc, clang, Go, Rust, cmake).
+- **Capabilities.** Agents run as a non-root user, so adding capabilities to the container alone gives their processes nothing. The image instead gives file capabilities to the tools that need them: bpftrace and perf get BPF and PERFMON, tcpdump, dumpcap and nmap get NET_RAW and NET_ADMIN, gdb, strace, ltrace and perf get SYS_PTRACE. A debug sandbox adds exactly those five (`sandbox::DEBUG_CAPS`) to its bounding set and runs without `no-new-privileges`, which would ignore file capabilities. The rest of the hardening stays: every other capability dropped, read-only root, resource limits, the same networks. In an ordinary sandbox on the debug image, the tools with file capabilities refuse to start (the kernel won't run them with less than they ask for); the rest work. Podman, unlike Docker, also gives a non-root user the added capabilities directly (as ambient capabilities), so there every process in a debug sandbox has them.
+- **Approval.** A user creating one in the app has chosen it. kalypso must ask every time: `kx sandbox create NAME --debug` and a preset with a debug sandbox name the capabilities, and that eBPF and perf tracing see the whole host kernel, before anything is made.
+- **Preset and playbook.** The `debugger` preset makes a `debugger` agent in a debug sandbox, with a persona: reproduce first, gather evidence with the right tools, state the root cause with evidence, fix minimally, prove it with `kx-proof run`. The `debug` playbook runs reproduce, investigate (`findings.md`), root-cause (a decide gate), fix (its gate runs the `repro.sh` the agent wrote), prove and ship (a pull request), and reuses the preset's agent. Run without the preset, it makes a `debugger` agent in an ordinary sandbox.
+- **Limits.** eBPF and perf need a rootful engine on Linux whose kernel allows them (BTF for bpftrace's kernel types, `perf_event_paranoid`, the engine's seccomp profile letting `bpf` and `perf_event_open` through for these capabilities, as Docker's and Podman's defaults do). Rootless Podman and engines in a VM (Docker Desktop, the Podman machine) don't give real BPF on the host. bcc's tools are Python scripts, which file capabilities can't reach. Only Docker and Podman on this machine make debug sandboxes; microsandbox and servers' engines refuse.
+
+### 4.27 Pentester mode
+
+Authorized security testing of systems the user owns or may test runs in a pentest sandbox: a sandbox on the pentest image (`runner/pentest`, `ghcr.io/kalyppso/agent-pentest`, `PENTEST_IMAGE`) with the `pentest` profile. It reuses debugger mode's mechanism; only the capability set and the image differ.
+
+- **The image** is the agent runner plus well-known assessment tools from Debian bookworm: nmap, masscan, tcpdump, netcat, dig, whois, curl, sslscan, testssl.sh, sqlmap, whatweb, dirb, gobuster, ffuf, hydra and python3 with requests. nikto is not in Debian main and nuclei is not included.
+- **Capabilities.** nmap, masscan and tcpdump get NET_RAW and NET_ADMIN as file capabilities, and the build fails if any binary carries another. A pentest sandbox adds exactly those two (`sandbox::PENTEST_CAPS`) to its bounding set and runs without `no-new-privileges`; no BPF, PERFMON or SYS_PTRACE. The image sets `NMAP_PRIVILEGED=1` so nmap uses them as non-root. The rest of the hardening is the same as for any sandbox.
+- **Approval.** `kx sandbox create NAME --pentest` and a preset with a pentest sandbox always ask, naming NET_RAW and NET_ADMIN; a no creates nothing. `--debug` and `--pentest` together are refused. Only Docker and Podman on this machine make one.
+- **Scope.** The sandbox does not limit which hosts the agent reaches beyond its network mode; the scope is enforced by the workflow. The `pentest` playbook's first phase writes `scope.md` (targets, what is allowed and excluded, the time window, who authorized it) and waits on a human approval gate on the Board, so the user confirms the scope and their authorization before anything touches a target. Its phases are scope, recon, enumerate, test (proof of concept only, no damage), report (`report.md` with severity, evidence, reproduction steps and fixes) and prove (`kx-proof`). Its body and the persona give the rules: in scope only, stop and ask when unsure, no denial of service, no destructive actions or persistence, no real-data exfiltration, record every command and finding with evidence.
+- **Preset.** The `pentester` preset makes one `pentester` agent in a `pentest` sandbox with internet access, with that persona and a block rule against flood and denial-of-service tools (`--flood`, hping3, slowloris, slowhttptest, thc-ssl-dos, t50).
+
 ## 5. Data model (SQLite)
 
 **Keeping the store healthy (#130).** One file (`kalypso.db`) in the app data dir, opened with WAL, `busy_timeout = 5000`, `synchronous = NORMAL` and `auto_vacuum = INCREMENTAL`. On open: a restore chosen in Settings is applied first (after a `before-restore` copy of the current file), a database whose `user_version` is newer than the app is refused with a clear error, a `pre-v<N>` copy is taken before any migration, and `PRAGMA quick_check` runs after them. Backups are `VACUUM INTO` copies in `backups/` (daily, kept 7; safety copies kept 3); vault values stay sealed in them. An hourly job takes the daily copy and applies retention: finished runs and their transcripts and rule logs older than `data.retention_days` (default 30, 0 keeps forever), spend history after 400 days and the audit log after a year, then `incremental_vacuum` gives the space back. Settings → Data shows the size and backups, backs up now, schedules a restore and sets retention. Full-text search over transcripts (FTS5) arrives with #129.
 
 ```
 namespaces(id PK, name, color, description, created_at)
-sandboxes(id PK, ns FK, name, runtime, image, cpu, mem_mb, network, status, container_ref, created_at)
+sandboxes(id PK, ns FK, name, runtime, image, cpu, mem_mb, network, status, container_ref, created_at, profile)
 agents(id PK, ns FK, name, role, model, runtime, sandbox_id FK?, autonomy, max_turns, config_json, status)
 agent_skills(agent_id, skill_id)          agent_mcps(agent_id, mcp_id)
 secrets(id PK, ns FK, key, ciphertext, nonce, scope, updated_at)

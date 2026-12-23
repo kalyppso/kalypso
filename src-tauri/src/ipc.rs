@@ -543,6 +543,12 @@ pub fn sandbox_providers(s: Core<'_>, ns: String) -> Result<Vec<ProviderInfo>> {
     Ok(s.rt.infos(&ns))
 }
 
+/// For the terminal app, which hands its terminal to this command.
+pub async fn sandbox_shell_command(s: Core<'_>, ns: String, id: String, script: String, tty: bool) -> Result<Vec<String>> {
+    ensure_ns(&s, &ns)?;
+    crate::sandbox::shell_command(&s.db, &s.rt, &ns, &id, &script, tty).await
+}
+
 #[tauri::command]
 pub fn sandbox_list(s: Core<'_>, ns: String) -> Result<Vec<SandboxRecord>> {
     ensure_ns(&s, &ns)?;
@@ -606,6 +612,12 @@ pub async fn agent_update(s: Core<'_>, ns: String, id: String, patch: AgentPatch
 pub async fn agent_delete(s: Core<'_>, ns: String, id: String) -> Result<()> {
     ensure_ns(&s, &ns)?;
     crate::ops::agent_delete(&s.db, &s.agents, &ns, &id).await
+}
+
+#[tauri::command]
+pub async fn sandbox_rebuild(s: Core<'_>, ns: String, id: String) -> Result<SandboxRecord> {
+    ensure_ns(&s, &ns)?;
+    crate::sandbox::rebuild(&s.db, &s.rt, &ns, &id).await
 }
 
 #[tauri::command]

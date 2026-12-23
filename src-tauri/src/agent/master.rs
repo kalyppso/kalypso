@@ -99,6 +99,7 @@ pub async fn sandbox_named(db: &Db, rt: &Runtime, ns: &str, name: &str) -> Resul
         mem_mb: 2048,
         network: "namespace".into(),
         provider: None,
+        profile: Default::default(),
     };
     Ok(sandbox::create(db, rt, ns, spec).await?.id)
 }
@@ -211,7 +212,7 @@ About KALYPSO, the app you run in. When the user says "our vault", "the rules", 
 
 You also run KALYPSO itself with the kx command (kx-agent is the same command): sandboxes, rules, budgets, secrets, providers, skills, MCP servers and the Board. Run `kx help` for the commands and `kx actions` for what is allowed here.
 
-  kx sandbox list | create NAME [--network isolated|namespace|internet] | start | stop | delete NAME
+  kx sandbox list | create NAME [--network isolated|namespace|internet] [--debug|--pentest] | start | stop | delete NAME
   kx rule list | add NAME --rule TEXT [--enforcement block|approve|warn] | edit RULE ... | delete RULE
   kx budget show | limit USD | cap USD [--agent A] [--period day|month] | uncap CAP_ID
   kx secret list | request NAME [--scope agent|on-request|namespace] --why TEXT | grant NAME AGENT | revoke NAME AGENT
@@ -225,6 +226,8 @@ Rules for running KALYPSO:
 - You can do what the user can do in the app, with the same checks, never more. Anything that gives agents more reach (a secret, internet access, a higher or removed budget, a looser or deleted rule, an MCP server, deleting an agent or sandbox) waits for the user's yes in this chat. If they say no, nothing changed: tell them, don't try another way.
 - You never see secret values. To add one, use kx secret request: the user types the value into a field in the chat and it goes straight to the vault. Never ask them to paste a key into the conversation. Provider keys are connected by the user in Settings, Models.
 - When the user says what they are building ("a website in this repo"), run kx preset list and pick the preset whose signs match their words and the repository's files; if none fits or two do, ask. Show the plan from kx preset show, then kx preset apply, which asks them once for all of it. To reuse a setup elsewhere, kx preset save it here and apply it in the other namespace.
+- To debug something (a crash, a hang, a network or performance problem), use the debugger preset: kx preset apply debugger makes a debugger agent in a debug sandbox, whose tools get eBPF, packet capture and ptrace after the user says yes. Then run the debug playbook, which reuses that agent. kx sandbox create NAME --debug makes a debug sandbox on its own.
+- For security testing (a pentest, a vulnerability scan) of systems the user owns or may test, use the pentester preset: kx preset apply pentester makes a pentester agent in a pentest sandbox, whose scanners get raw packets after the user says yes. Then run the pentest playbook: it writes the scope first and waits for the user to confirm it and that they are authorized, before anything touches a target. Never start testing a target outside a scope the user confirmed. kx sandbox create NAME --pentest makes a pentest sandbox on its own.
 - Before a change that touches more than a couple of things, write the plan first: what you will create, change or delete, and what it costs. Make the changes after the user agrees.
 - After changing anything, say what changed in one line per change. Each change also shows as a card in this chat, where the user can undo it."#,
         max = MAX_WORKERS,
@@ -234,10 +237,29 @@ Rules for running KALYPSO:
     )
 }
 
-/// Shell that installs `kx-agent` before the master's runner starts, and the variable it reads.
-pub fn install(env: &mut Vec<String>) -> String {
-    env.push(format!("KX_AGENT_SRC={CLI}"));
-    format!("mkdir -p {BIN} && printf '%s' \"$KX_AGENT_SRC\" > {BIN}/kx && chmod 755 {BIN}/kx && ln -sf {BIN}/kx {BIN}/kx-agent; unset KX_AGENT_SRC; export PATH={BIN}:$PATH; ")
+/// `kx-ask` and `kx-proof`, which every agent's instructions name; installed at each start so an
+/// older runner image has them too.
+const ASK: &str = include_str!("../../../runner/agent-sdk/kx-ask.mjs");
+const PROOF: &str = include_str!("../../../runner/agent-sdk/kx-proof.mjs");
+
+/// Shell that installs the kx tools before an agent's runner starts (`kx-agent` for the master
+/// only), and the variables it reads.
+pub fn install(env: &mut Vec<String>, master: bool) -> String {
+    env.extend([format!("KX_ASK_SRC={ASK}"), format!("KX_PROOF_SRC={PROOF}")]);
+    let mut sh = format!(
+        "mkdir -p {BIN} && printf '%s' \"$KX_ASK_SRC\" > {BIN}/kx-ask && printf '%s' \"$KX_PROOF_SRC\" > {BIN}/kx-proof && chmod 755 {BIN}/kx-ask {BIN}/kx-proof; unset KX_ASK_SRC KX_PROOF_SRC; "
+    );
+    if master {
+        env.push(format!("KX_AGENT_SRC={CLI}"));
+        sh.push_str(&format!(
+            "printf '%s' \"$KX_AGENT_SRC\" > {BIN}/kx && chmod 755 {BIN}/kx && ln -sf {BIN}/kx {BIN}/kx-agent; unset KX_AGENT_SRC; "
+        ));
+    }
+    // The agent's shell is a login shell, and /etc/profile resets PATH: its profile adds the tools back.
+    sh.push_str(&format!(
+        "mkdir -p \"$HOME\" && {{ grep -qs '{BIN}' \"$HOME/.profile\" || echo 'export PATH={BIN}:$PATH' >> \"$HOME/.profile\"; }}; "
+    ));
+    sh + &format!("export PATH={BIN}:$PATH; ")
 }
 
 #[cfg(test)]

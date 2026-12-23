@@ -47,6 +47,11 @@ impl Hub {
         state.events.connect(move |event, payload| send(&to, event, payload));
         Self { state, events }
     }
+
+    /// Every core event from now on, as `{ event, payload }` JSON: what browsers get.
+    pub fn subscribe(&self) -> broadcast::Receiver<Arc<str>> {
+        self.events.subscribe()
+    }
 }
 
 /// One event to every open browser, as `{ event, payload }`.

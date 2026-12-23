@@ -134,6 +134,19 @@ pub trait SandboxProvider: Send + Sync + 'static {
     /// The sandbox's address on its namespace network, if it has one.
     async fn address(&self, ns: &str, id: &str) -> Result<Option<String>>;
 
+    /// The command that runs `script` with `sh -c` in the sandbox from this machine's terminal,
+    /// in /work as the agent's user, with a terminal when `tty`. None where there's no such
+    /// command (remote engines).
+    async fn shell_command(&self, _ns: &str, _id: &str, _script: &str, _tty: bool) -> Option<Vec<String>> {
+        None
+    }
+
+    /// True when the sandbox was made for gateway ports KALYPSO no longer listens on, so it
+    /// can't reach KALYPSO until it is made again. Only providers that bake ports in say so.
+    async fn made_for_other_ports(&self, _ns: &str, _id: &str) -> bool {
+        false
+    }
+
     /// Whether the backend still answers. Asked every few seconds while it is connected.
     async fn alive(&self) -> bool {
         true

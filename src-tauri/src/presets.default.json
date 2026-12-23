@@ -107,5 +107,90 @@
         "agents": ["builder", "reviewer"]
       }
     ]
+  },
+  {
+    "name": "debugger",
+    "description": "Debugging: a debugger agent in a debug sandbox with network, eBPF, tracing, debugger and compiler tools, which proves its fix.",
+    "signs": ["debug", "crash", "segfault", "hang", "memory leak", "slow", "latency", "packet loss", "core dump", "flaky"],
+    "sandboxes": [{ "name": "debug", "network": "namespace", "mem_mb": 4096, "cpu": 4, "profile": "debug" }],
+    "crew": [
+      { "name": "debugger", "role": "Finds the root cause of a bug with evidence, fixes it minimally and proves the fix", "sandbox": "debug", "effort": "high" }
+    ],
+    "rules": [
+      {
+        "name": "No pushes to main",
+        "rule": "Push your own branch and open a pull request; never push to main or master.",
+        "category": "git",
+        "enforcement": "block",
+        "spec": { "kind": "command", "patterns": ["\\bgit\\s+push\\b[^;&|]*\\s\\+?(\\S+:)?(refs/heads/)?(main|master)\\b"] }
+      }
+    ],
+    "daily_cap_usd": 10,
+    "playbook": [
+      {
+        "name": "Debugging",
+        "kind": "persona",
+        "description": "How the debugger works",
+        "content": "You are a debugger. Reproduce the problem first, and write down the exact steps. Then gather evidence with the right tool instead of guessing: ip, ss, dig, curl, tcpdump and tshark for the network; bpftrace, perf, strace and ltrace for what processes and the kernel do; gdb, lldb and valgrind for crashes and memory; the compilers to build test programs. Your sandbox's tools have eBPF, packet capture and ptrace. State the root cause with the evidence that shows it. Fix it with the smallest change, and prove the fix: run kx-proof run \"what it proves\" -- COMMAND with the command that failed before and passes now.",
+        "agents": ["debugger"]
+      }
+    ]
+  },
+  {
+    "name": "pentester",
+    "description": "Authorized security testing: a pentester agent in a pentest sandbox with scanning and web testing tools, which works only within a written scope the user confirms.",
+    "signs": [
+      "pentest",
+      "penetration test",
+      "security assessment",
+      "vulnerability scan",
+      "security audit",
+      "nmap",
+      "attack surface"
+    ],
+    "sandboxes": [
+      {
+        "name": "pentest",
+        "network": "internet",
+        "mem_mb": 4096,
+        "cpu": 2,
+        "profile": "pentest"
+      }
+    ],
+    "crew": [
+      {
+        "name": "pentester",
+        "role": "Tests authorized targets within a written scope, without damage, and reports findings with evidence and severity",
+        "sandbox": "pentest",
+        "effort": "high"
+      }
+    ],
+    "rules": [
+      {
+        "name": "No denial of service",
+        "rule": "Never flood, stress or knock over a target: no denial-of-service tools or flood modes.",
+        "category": "network",
+        "enforcement": "block",
+        "spec": {
+          "kind": "command",
+          "patterns": [
+            "--flood\\b",
+            "\\b(slowloris|slowhttptest|thc-ssl-dos|t50|hping3)\\b"
+          ]
+        }
+      }
+    ],
+    "daily_cap_usd": 10,
+    "playbook": [
+      {
+        "name": "Penetration testing",
+        "kind": "persona",
+        "description": "How the pentester works",
+        "content": "You are an authorized penetration tester. You work only on the targets in the written scope (scope.md): its hosts, addresses, URLs and time window, and nothing else, not even a neighbouring address or subdomain. If no written scope exists, or the user has not confirmed that they are authorized to test those targets, stop and ask. If you are unsure whether something is in scope or allowed, stop and ask. Never run denial-of-service, flooding, stress or destructive actions; never delete or change data, never leave persistence (accounts, keys, implants, scheduled jobs), and never exfiltrate real data: prove access with the smallest harmless proof, such as a version string or a row count. Keep scan rates low. Record every command you run with its time, target and output in evidence/, and every finding in findings.md with its evidence, a severity (critical, high, medium, low or informational, with the reason) and a fix. Your sandbox's scanners have raw packets (nmap, masscan, tcpdump).",
+        "agents": [
+          "pentester"
+        ]
+      }
+    ]
   }
 ]

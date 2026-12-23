@@ -462,6 +462,17 @@ impl SandboxProvider for OciProvider {
         self
     }
 
+    async fn shell_command(&self, ns: &str, id: &str, script: &str, tty: bool) -> Option<Vec<String>> {
+        if self.remote.is_some() {
+            return None;
+        }
+        let name = container_name(ns, id);
+        let user = self.user_of(&name).await;
+        // `docker`/`podman` on PATH reach the same engine (DOCKER_HOST passes through).
+        let a = [self.kind, "exec", if tty { "-it" } else { "-i" }, "-u", user, "-w", "/work", &name, "sh", "-c", script];
+        Some(a.map(String::from).to_vec())
+    }
+
     fn serves(&self, ns: &str) -> bool {
         self.remote.as_ref().is_none_or(|r| r.ns == ns)
     }
@@ -586,8 +597,10 @@ impl SandboxProvider for OciProvider {
             init: Some(true),
             readonly_rootfs: Some(true),
             cap_drop: Some(vec!["ALL".into()]),
-            cap_add: Some(START_CAPS.iter().map(|c| c.to_string()).collect()),
-            security_opt: Some(vec!["no-new-privileges".into()]),
+            // Debug and pentest modes: the agent's user is not root, so on Docker these reach it only through the
+            // file capabilities of the image's tools, which no-new-privileges would block.
+            cap_add: Some(START_CAPS.iter().chain(spec.profile.caps()).map(|c| c.to_string()).collect()),
+            security_opt: (spec.profile == super::Profile::Standard).then(|| vec!["no-new-privileges".into()]),
             network_mode: Some(network_mode.clone()),
             nano_cpus: limits.then_some((spec.cpu * 1e9) as i64),
             memory: limits.then(|| spec.mem_mb * 1024 * 1024),

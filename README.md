@@ -91,6 +91,36 @@ kx link send releaser "Ship it"      # refused: no link
 
 Set it up on the Agents and Links pages, or ask kalypso to do it. Every message goes through KALYPSO, so it is in the audit log like any other call.
 
+## Playbooks: your own way of working
+
+A playbook is a Markdown file that KALYPSO runs the same way every time: roles (which agent does what), phases in order, and a gate each phase must pass. Six are built in (`feature`, `bugfix`, `refactor`, `pr-review`, `research`, `debug`). Write your own in a repository as `.kalypso/playbooks/NAME.md`, or paste one into chat and ask kalypso to save it.
+
+```markdown
+---
+name: hotfix
+description: Reproduce, fix, prove
+roles:
+  coder: { agent: coder }
+phases:
+  - id: reproduce
+    role: coder
+    instructions: Reproduce the bug as repro.sh, a script that fails while the bug is there.
+  - id: fix
+    role: coder
+    instructions: Fix it with the smallest change.
+    gate: { run: "sh repro.sh" }      # must exit 0; also { decide: "..." } or { approval: human }
+    max_attempts: 3
+  - id: ship
+    role: coder
+    action: open_pr
+---
+Rules every agent in the run gets.
+```
+
+Run one from the Playbooks page, with `kx playbook run NAME "request"`, or by asking kalypso. A playbook makes the agents its roles name if they don't exist. The full format is in the [playbooks guide](https://kalyppso.github.io/website/docs/guides/playbooks).
+
+**Debugger mode.** Ask kalypso to "apply the debugger preset": one agent in a debug sandbox with tracing, eBPF, packet capture, debuggers and compilers. You are always asked first, with the capabilities named. Then run the `debug` playbook: reproduce, investigate, root cause, fix, prove.
+
 ## Start without paying for a model
 
 Some providers have free tiers that work as they are. Groq, OpenRouter and Google AI Studio are built in (pick one and paste a key); Cloudflare Workers AI and OVH AI Endpoints connect as "Other (OpenAI-compatible)"; Ollama runs models on your machine. Limits change often: see [the guide](https://kalyppso.github.io/website/docs/guides/free-model-providers/) and [Awesome Free AI APIs](https://github.com/RitOnchain/awesome-free-ai-apis) by @RitOnchain for current ones.
@@ -153,6 +183,34 @@ docker compose logs kalypso | grep login    # open the sign-in link it prints
 
 It listens on `127.0.0.1:8420`. Sign in with the token from the link; the session is a cookie scripts can't read. Put it behind HTTPS before you open it to a network. More in the [server mode guide](https://kalyppso.github.io/website/docs/guides/server-mode/).
 
+## In a terminal
+
+`kalypso-tui` is KALYPSO in a terminal: the same core, with no window, so it works over SSH too. Chat with kalypso, answer its questions and approvals, and watch the crew, the Board, playbooks, proofs, models, sandboxes and spend.
+Install it on Linux or macOS (Windows: inside WSL):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kalyppso/kalypso/main/install.sh | sh
+```
+
+On Fedora, RHEL or openSUSE, each release also has a `kalypso-tui-*.rpm`: `sudo dnf install ./kalypso-tui-*.rpm`. From the source:
+
+
+```bash
+cd src-tauri
+cargo tui        # or: cargo run --release --features tui --bin kalypso-tui
+```
+
+- Pages sit in a sidebar: `1` to `9`, `H`/`L`, or a click. The foot of the sidebar shows the model, today's spend and tokens, and the month against your budget.
+- Vim keys: `i` to write to kalypso, `esc` back, `j`/`k`, `gg`/`G`.
+- `:` (or `/` in Chat) runs a command, with a menu that filters as you type (`ctrl-j`/`ctrl-k` to move, `enter` to run). `:theme`, `:model`, `:ns` and `:run` open a picker.
+- `ctrl-t` opens a terminal box in the same window: type commands straight in.
+- When an agent asks you something (`kx-ask`), it shows as a form: pick an answer for each question, or write your own.
+- Proofs: what agents showed works. Task checks, and commands an agent asked KALYPSO to run as proof (`kx-proof`), with the exit code and output KALYPSO saw.
+- `,` opens settings. Leaving (`ctrl-c`, `ctrl-d`, `:q`) asks first.
+- Plugins: any executable in `~/.local/share/kalypso-tui/plugins/` becomes a `:` command.
+
+It keeps its data in `~/.local/share/kalypso-tui` (`KALYPSO_DATA_DIR` to change it), so it doesn't share a database with the desktop app. `ANTHROPIC_API_KEY` connects Anthropic on first start, or connect any provider on the Models page.
+
 ## Run it from source
 
 You need Node 20+, Rust stable and the [Tauri prerequisites](https://tauri.app/start/prerequisites/) for your OS. For sandboxes you also need Docker, or Podman with its API socket (`systemctl --user enable --now podman.socket`).
@@ -202,7 +260,8 @@ Thanks to everyone who has helped build KALYPSO.
 ```
 src/            React UI (views, components, store, generated bindings)
 src-tauri/src/  Rust core: store, ns, vault, sandbox, agent, policy, gateway, budget, inbox, servers, ssh, events, ipc, server
-runner/         The agent runner image (Claude Agent SDK, Claude Code, OpenAI-compatible)
+src-tauri/src/bin/kalypso-tui/  The terminal app (ratatui)
+runner/         The agent runner image (Claude Agent SDK, Claude Code, OpenAI-compatible) and its kx tools
 docs/           Architecture and images
 Dockerfile, compose.yml   kalypso-server in a container
 ```

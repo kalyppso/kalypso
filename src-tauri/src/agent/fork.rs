@@ -131,6 +131,7 @@ async fn prepare(
         mem_mb: psb.mem_mb,
         network: psb.network.clone(),
         provider: Some(psb.runtime.clone()),
+        profile: psb.profile,
     };
     let sb = match sandbox::create(db, rt, ns, spec.clone()).await {
         // A sandbox keeps its name after its agent is deleted: forking under that name again
@@ -466,6 +467,7 @@ mod tests {
             mem_mb: 256,
             network: "namespace".into(),
             provider: None,
+            profile: Default::default(),
         };
         let psb = sandbox::create(&db, &rt, &ns, spec).await.unwrap();
         sandbox::start(&db, &rt, &ns, &psb.id).await.unwrap();

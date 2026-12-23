@@ -73,6 +73,7 @@ pub fn spawn_forwarders<H: Host>(host: H) {
     spawn_approval_settled(host.clone(), gw.approvals.subscribe_settled());
     spawn_task_events(host.clone(), board.subscribe());
     spawn_agent_events(host.clone(), agents, gw.subscribe_blocks());
+    spawn_questions(host.clone());
     spawn_inbox(host);
 }
 
@@ -498,6 +499,21 @@ fn spawn_metrics<H: Host>(app: H) {
 
 /// A namespace's links changed state (#23); the payload is the namespace.
 pub const LINKS_CHANGED: &str = "links://changed";
+/// An agent asked the user something, or a question was settled; the payload is the namespace.
+pub const QUESTION: &str = "question://changed";
+
+fn spawn_questions<H: Host>(app: H) {
+    let mut rx = crate::questions::subscribe();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(ns) => app.emit(QUESTION, &ns),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(_) => return,
+            }
+        }
+    });
+}
 
 /// Check every link every 10 s and tell the UI when one goes up or down (#23).
 fn spawn_links<H: Host>(app: H) {

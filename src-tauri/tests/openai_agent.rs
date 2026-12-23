@@ -76,7 +76,15 @@ async fn an_agent_on_any_openai_compatible_model_works_within_policy() {
     let gw = Gateway::new(db.clone(), vault.clone(), Pricing::builtin());
     gw.listen_unix(std::env::temp_dir().join(format!("kx-oa-{}", std::process::id()))).await.unwrap();
 
-    let spec = NewSandbox { name: "any".into(), image, cpu: 1.0, mem_mb: 1024, network: "isolated".into(), provider: None };
+    let spec = NewSandbox {
+        name: "any".into(),
+        image,
+        cpu: 1.0,
+        mem_mb: 1024,
+        network: "isolated".into(),
+        provider: None,
+        profile: Default::default(),
+    };
     let sb = sandbox::create(&db, &rt, &ns, spec).await.unwrap();
     let new = NewAgent {
         name: "local".into(),

@@ -58,7 +58,7 @@ const KX_USAGE = `usage: kx AREA VERB ...   (every change is checked like in the
   kx agent ...                                 the crew and plans: the kx-agent commands below
 
   kx sandbox list | start NAME | stop NAME | delete NAME
-  kx sandbox create NAME [--network isolated|namespace|internet] [--image I] [--cpu N] [--mem MB]
+  kx sandbox create NAME [--network isolated|namespace|internet] [--image I] [--cpu N] [--mem MB] [--debug|--pentest]
   kx rule list | delete RULE
   kx rule add NAME --rule TEXT [--category C] [--enforcement block|approve|warn] [--spec JSON]
   kx rule edit RULE [--name N] [--rule TEXT] [--enforcement E] [--enabled true|false] [--spec JSON]
@@ -113,7 +113,7 @@ function parse(rest) {
   const flags = {};
   for (let i = 0; i < rest.length; i++) {
     // Switches take no value; every other --flag takes the next word.
-    if (rest[i] === "--private") flags.private = true;
+    if (["--private", "--debug", "--pentest"].includes(rest[i])) flags[rest[i].slice(2)] = true;
     else if (rest[i].startsWith("--")) flags[rest[i].slice(2)] = rest[++i] ?? "";
     else pos.push(rest[i]);
   }
@@ -203,7 +203,7 @@ function kxAction(area, verb, pos, flags) {
     case "skill list": case "mcp list": case "board list":
       return [`${area}.${verb}`, {}];
     case "sandbox create":
-      return ["sandbox.create", { name: need(0, "the sandbox's name"), network: opt(flags.network), image: opt(flags.image), cpu: flags.cpu && usd(flags.cpu), mem_mb: flags.mem && usd(flags.mem) }];
+      return ["sandbox.create", { name: need(0, "the sandbox's name"), network: opt(flags.network), image: opt(flags.image), cpu: flags.cpu && usd(flags.cpu), mem_mb: flags.mem && usd(flags.mem), debug: flags.debug, pentest: flags.pentest }];
     case "sandbox start": case "sandbox stop": case "sandbox delete":
       return [`sandbox.${verb}`, { name: need(0, "the sandbox's name") }];
     case "rule add":

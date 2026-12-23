@@ -195,6 +195,7 @@ impl Supervisor {
         let rt = runtime::for_kind(&agent.runtime)?;
         let sandbox_id =
             agent.sandbox_id.clone().ok_or_else(|| KalypsoError::Invalid(format!("pick a sandbox for {} first", agent.name)))?;
+        sandbox::fit_ports(&self.db, &self.rt, ns, &sandbox_id).await?;
         let sb = sandbox::get(&self.db, ns, &sandbox_id)?;
         if sb.status != "running" {
             sandbox::start(&self.db, &self.rt, ns, &sandbox_id).await?;
@@ -589,6 +590,7 @@ mod tests {
             mem_mb: 256,
             network: "isolated".into(),
             provider: None,
+            profile: Default::default(),
         };
         let sb = sandbox::create(&db, &rt, &ns, spec).await.unwrap().id;
         let sup = Supervisor::with_backoff(db.clone(), vault, rt.clone(), Duration::from_millis(50));
