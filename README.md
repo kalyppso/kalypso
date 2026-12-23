@@ -189,7 +189,7 @@ It listens on `127.0.0.1:8420`. Sign in with the token from the link; the sessio
 
 ```bash
 cd src-tauri
-cargo run --release --features tui --bin kalypso-tui
+cargo tui        # or: cargo run --release --features tui --bin kalypso-tui
 ```
 
 - Pages sit in a sidebar: `1` to `9`, `H`/`L`, or a click. The foot of the sidebar shows the model, today's spend and tokens, and the month against your budget.
