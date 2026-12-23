@@ -237,10 +237,25 @@ Rules for running KALYPSO:
     )
 }
 
-/// Shell that installs `kx-agent` before the master's runner starts, and the variable it reads.
-pub fn install(env: &mut Vec<String>) -> String {
-    env.push(format!("KX_AGENT_SRC={CLI}"));
-    format!("mkdir -p {BIN} && printf '%s' \"$KX_AGENT_SRC\" > {BIN}/kx && chmod 755 {BIN}/kx && ln -sf {BIN}/kx {BIN}/kx-agent; unset KX_AGENT_SRC; export PATH={BIN}:$PATH; ")
+/// `kx-ask` and `kx-proof`, which every agent's instructions name; installed at each start so an
+/// older runner image has them too.
+const ASK: &str = include_str!("../../../runner/agent-sdk/kx-ask.mjs");
+const PROOF: &str = include_str!("../../../runner/agent-sdk/kx-proof.mjs");
+
+/// Shell that installs the kx tools before an agent's runner starts (`kx-agent` for the master
+/// only), and the variables it reads.
+pub fn install(env: &mut Vec<String>, master: bool) -> String {
+    env.extend([format!("KX_ASK_SRC={ASK}"), format!("KX_PROOF_SRC={PROOF}")]);
+    let mut sh = format!(
+        "mkdir -p {BIN} && printf '%s' \"$KX_ASK_SRC\" > {BIN}/kx-ask && printf '%s' \"$KX_PROOF_SRC\" > {BIN}/kx-proof && chmod 755 {BIN}/kx-ask {BIN}/kx-proof; unset KX_ASK_SRC KX_PROOF_SRC; "
+    );
+    if master {
+        env.push(format!("KX_AGENT_SRC={CLI}"));
+        sh.push_str(&format!(
+            "printf '%s' \"$KX_AGENT_SRC\" > {BIN}/kx && chmod 755 {BIN}/kx && ln -sf {BIN}/kx {BIN}/kx-agent; unset KX_AGENT_SRC; "
+        ));
+    }
+    sh + &format!("export PATH={BIN}:$PATH; ")
 }
 
 #[cfg(test)]
