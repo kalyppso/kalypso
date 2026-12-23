@@ -218,7 +218,7 @@ impl Chat {
 
 fn welcome(f: &mut ratatui::Frame, area: Rect, frame: usize) {
     // The figure only when she fits with the rest.
-    let mut lines = if area.height >= 30 { figure(frame) } else { Vec::new() };
+    let mut lines = if area.height >= 30 { crate::status::sprite(frame) } else { Vec::new() };
     let top = lines.len() + 3;
     lines.push(Line::default());
     lines.push(Line::from(gradient("kalypso", true)));

@@ -107,49 +107,6 @@ pub fn gauge(ratio: f64, width: usize, warn: f64) -> Vec<Span<'static>> {
         .collect()
 }
 
-/// Kalypso as the logo draws her (a wireframe head with braided hair, in braille dots), with
-/// light running slowly across her as `frame` moves.
-pub fn figure(frame: usize) -> Vec<Line<'static>> {
-    const ART: [&str; 14] = [
-        "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣈⡄⡀",
-        "⠀⠀⠀⠀⠀⠀⠀⠀⠀⠠⣼⢸⣴⣫⣴⣶⢶⣶⣤⡀⠆",
-        "⠀⠀⠀⣤⠱⠀⠀⠀⣸⡷⢾⣻⣿⣿⣧⣧⣬⣤⣟⣷⣥⡠⠄",
-        "⠀⠀⠀⢛⢀⡄⣰⣍⣌⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⡆",
-        "⠀⡠⡀⢻⢞⣊⠵⡦⣿⣿⣿⣿⣿⣽⣿⣿⣿⡿⠿⡿⠻⣿⣷⣄",
-        "⠀⢈⡿⣫⡾⣾⠑⣶⣿⣿⣿⣿⣿⣿⣿⠏⠉⠀⠀⠈⠀⠉⣽⣿",
-        "⠀⠘⣧⣾⣭⠿⠓⣿⣿⣿⣿⣿⣿⠏⠁⠰⠀⠁⠀⠃⠀⢰⢻⡷",
-        "⠀⢈⠑⢀⣀⡄⢺⣿⣿⣿⣿⣿⠟⢀⡜⠀⢠⣀⣠⠀⢠⡀⡴⠁",
-        "⠀⠀⠡⣾⠥⡙⢿⣿⣿⢏⡍⢰⡇⡍⠹⢿⣇⣿⣼⡄⣼⡿",
-        "⠀⠀⠀⠘⢆⣹⣸⣿⣿⣿⠾⠁⠀⢄⢠⠊⠘⠁⠃⠀⠈⠻",
-        "⠀⠀⠀⠀⠀⠀⢯⢿⣿⣏⣧⣧⠀⠈⣆⠠⠀⠴⣆⣠⣴",
-        "⠀⠀⠀⠀⠀⠀⢸⣿⡿⠀⡎⠘⣦⡁⠁⢘⡥⣀⣴⡷⠂",
-        "⠀⠀⠀⠀⠀⠀⠸⣯⠃⡠⢸⡘⠾⡝⠦⣦⣐⠟⠻⠁",
-        "⠀⠀⠀⠀⠀⠀⠀⠁⠊⠁⠊⠀⠑⠀⠌⠘⠙⠉⠁",
-    ];
-    let shift = (frame % 120) as f64 / 120.0;
-    ART.iter()
-        .enumerate()
-        .map(|(i, l)| {
-            // Every row as wide as the widest, so centring keeps her shape.
-            let width = ART.iter().map(|l| l.chars().count()).max().unwrap_or(0);
-            let n = width.max(2) as f64;
-            Line::from(
-                l.chars()
-                    .chain(std::iter::repeat('\u{2800}'))
-                    .take(width)
-                    .enumerate()
-                    .map(|(x, c)| {
-                        // A diagonal band of light that wraps around.
-                        let t = ((x as f64 / n + i as f64 / ART.len() as f64) / 2.0 + shift).fract();
-                        let glow = (1.0 - (t - 0.5).abs() * 2.0).powi(2);
-                        Span::styled(c.to_string(), Style::new().fg(mix(along(t), Color::White, glow * 0.45)))
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .collect()
-}
-
 pub fn dim(s: impl Into<String>) -> Span<'static> {
     Span::styled(s.into(), Style::new().fg(th().dim))
 }
