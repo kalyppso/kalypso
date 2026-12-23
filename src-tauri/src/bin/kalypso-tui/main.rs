@@ -834,7 +834,13 @@ async fn run(
                 }
                 app.frame += 1;
             }
-            Msg::Core(v) => app.apply(&v),
+            Msg::Core(v) => {
+                app.apply(&v);
+                if std::mem::take(&mut app.chat.turn_done) && !app.chat.queued.is_empty() {
+                    let text = std::mem::take(&mut app.chat.queued).join("\n\n");
+                    send_now(app, text, tx);
+                }
+            }
             Msg::Master(id) => app.chat.master = Some(id),
             Msg::Toast(text, error) => {
                 app.busy_ops = app.busy_ops.saturating_sub(1);
@@ -1253,14 +1259,13 @@ fn insert_key(app: &mut App, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) -> bo
         }
         KeyCode::Enter if !c.input.trim().is_empty() => {
             let text = std::mem::take(&mut c.input);
-            (c.back, c.busy, c.pending, c.since) = (0, true, Some(text.clone()), Some(Instant::now()));
-            let (state, ns, tx) = (app.state.clone(), app.ns.clone(), tx.clone());
-            let to = c.with.is_some().then(|| c.master.clone()).flatten();
-            tokio::spawn(async move {
-                if let Err(e) = send(&state, &ns, to, text, &tx).await {
-                    let _ = tx.send(Msg::Toast(e.to_string(), true));
-                }
-            });
+            // While it works, hold the message: what piles up goes in as one when the turn ends.
+            if c.busy {
+                c.queued.push(text);
+                c.back = 0;
+                return false;
+            }
+            send_now(app, text, tx);
         }
         KeyCode::Char(n @ '1'..='4') if c.input.is_empty() && c.lines.is_empty() && c.pending.is_none() => {
             c.input = STARTERS[n as usize - '1' as usize].to_string();
@@ -1762,6 +1767,19 @@ fn spawn_op(app: &mut App, op: Op, tx: &mpsc::UnboundedSender<Msg>) {
 }
 
 /// As the desktop chat sends: make kalypso if needed, start it if it's stopped, then send.
+/// Send a chat message now, to kalypso or the agent chat talks to.
+fn send_now(app: &mut App, text: String, tx: &mpsc::UnboundedSender<Msg>) {
+    let c = &mut app.chat;
+    (c.back, c.busy, c.pending, c.since) = (0, true, Some(text.clone()), Some(Instant::now()));
+    let (state, ns, tx) = (app.state.clone(), app.ns.clone(), tx.clone());
+    let to = c.with.is_some().then(|| c.master.clone()).flatten();
+    tokio::spawn(async move {
+        if let Err(e) = send(&state, &ns, to, text, &tx).await {
+            let _ = tx.send(Msg::Toast(e.to_string(), true));
+        }
+    });
+}
+
 /// `to`: an agent talked to directly (c on Crew); None is kalypso.
 async fn send(
     state: &AppState,

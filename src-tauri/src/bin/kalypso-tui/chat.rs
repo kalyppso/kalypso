@@ -79,6 +79,10 @@ pub struct Chat {
     pub after: i64,
     /// Sent, not stored yet: shown until its `input` event arrives.
     pub pending: Option<String>,
+    /// Written while the agent works: sent together, as one message, when its turn ends.
+    pub queued: Vec<String>,
+    /// Set when a turn ends, so the queue goes out.
+    pub turn_done: bool,
     pub status: String,
     /// Sent, and no reply yet.
     pub busy: bool,
@@ -106,6 +110,7 @@ impl Chat {
                     self.status = st.to_string();
                     if matches!(st, "failed" | "stopped" | "paused") {
                         self.busy = false;
+                        self.turn_done = true;
                     }
                 }
                 let e = &p["event"];
@@ -114,6 +119,7 @@ impl Chat {
                         "text" | "result" | "error" => {
                             self.partial.clear();
                             self.busy = false;
+                            self.turn_done |= s(e, "kind") != "text";
                         }
                         "input" if self.pending.as_deref() == Some(s(e, "text")) => self.pending = None,
                         _ => {}
@@ -204,6 +210,9 @@ impl Chat {
         }
         if self.busy {
             out.extend(self.working(frame));
+        }
+        for q in &self.queued {
+            out.push(Line::from(vec![Span::styled("   ⧗ queued  ", Style::new().fg(th().faint).italic()), dim(short(q, 200))]));
         }
         out
     }

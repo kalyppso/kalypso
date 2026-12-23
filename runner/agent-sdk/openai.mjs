@@ -605,13 +605,14 @@ async function work(task) {
 if (process.env.KALYPSO_MCP) watchMcp(mcp.check, emit);
 emit({ t: "ready", text: `${PROVIDER}/${MODEL} · ${TOOLS.length} tools` });
 
-// The task first, then whatever arrives on stdin, one at a time, until stdin closes.
+// The task first, then whatever arrives on stdin until stdin closes. Messages that arrive while
+// a turn runs wait, and go in together as one message: one request, not one per message.
 const queue = [];
 let busy = false;
 const next = async () => {
   if (busy || !queue.length) return;
   busy = true;
-  await work(queue.shift());
+  await work(queue.splice(0).join("\n\n"));
   busy = false;
   next();
 };
