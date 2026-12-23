@@ -311,6 +311,10 @@ impl App {
     /// Reload the open page if its data changed, and the status line's numbers.
     fn refresh(&mut self) {
         let (st, ns) = (self.state.clone(), self.ns.clone());
+        let agent = self.chat.with.as_ref().and(self.chat.master.clone());
+        if agent != self.stats.agent {
+            (self.stats.agent, self.stats.stale) = (agent, true);
+        }
         self.stats.refresh(&st, &ns);
         if self.page != self.last_page {
             (self.last_page, self.stale[self.page]) = (self.page, true);
@@ -1547,8 +1551,16 @@ fn command(app: &mut App, line: &str, tx: &mpsc::UnboundedSender<Msg>) -> bool {
             _ if rest == "kalypso" => chat_with(app, None, tx),
             _ => app.toast(format!("There is no agent called {rest}"), true),
         },
+        // For the agent chat talks to: kalypso, or the one picked with :talk.
+        "model" if rest.is_empty() && app.chat.with.is_some() => {
+            app.model_for = app.chat.master.clone();
+            pick_model(app, "agent-model", tx);
+        }
         "model" if rest.is_empty() => pick_model(app, "model", tx),
-        "model" => spawn_op(app, Op::UseModel { agent: None, model: rest.to_string() }, tx),
+        "model" => {
+            let agent = app.chat.with.as_ref().and(app.chat.master.clone());
+            spawn_op(app, Op::UseModel { agent, model: rest.to_string() }, tx);
+        }
         "agent-model" if !rest.is_empty() => {
             let agent = app.model_for.take();
             spawn_op(app, Op::UseModel { agent, model: rest.to_string() }, tx)
