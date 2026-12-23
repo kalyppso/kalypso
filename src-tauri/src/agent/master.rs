@@ -255,6 +255,10 @@ pub fn install(env: &mut Vec<String>, master: bool) -> String {
             "printf '%s' \"$KX_AGENT_SRC\" > {BIN}/kx && chmod 755 {BIN}/kx && ln -sf {BIN}/kx {BIN}/kx-agent; unset KX_AGENT_SRC; "
         ));
     }
+    // The agent's shell is a login shell, and /etc/profile resets PATH: its profile adds the tools back.
+    sh.push_str(&format!(
+        "mkdir -p \"$HOME\" && {{ grep -qs '{BIN}' \"$HOME/.profile\" || echo 'export PATH={BIN}:$PATH' >> \"$HOME/.profile\"; }}; "
+    ));
     sh + &format!("export PATH={BIN}:$PATH; ")
 }
 
