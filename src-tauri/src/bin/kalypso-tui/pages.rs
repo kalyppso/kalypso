@@ -679,7 +679,7 @@ impl Sandboxes {
             return empty(f, area, "No sandboxes", "Agents get one when they start.");
         }
         let head =
-            Row::new(["", "name", "status", "provider", "network", "cpu · memory", "image"].map(|h| Cell::from(dim(h)))).bottom_margin(1);
+            Row::new(["", "name", "status", "provider", "internet", "cpu · memory", "image"].map(|h| Cell::from(dim(h)))).bottom_margin(1);
         let rows = self.list.iter().enumerate().map(|(i, b)| {
             let picked = i == self.sel;
             let name = if picked { Span::from(b.name.clone()).bold() } else { Span::from(b.name.clone()) };
@@ -688,7 +688,11 @@ impl Sandboxes {
                 Cell::from(name),
                 Cell::from(Line::from(status(&b.status))),
                 Cell::from(b.runtime.clone()),
-                Cell::from(b.network.clone()),
+                Cell::from(if b.network == "internet" {
+                    Span::styled("● on", Style::new().fg(th().green).bold())
+                } else {
+                    Span::styled("○ off", Style::new().fg(th().dim))
+                }),
                 Cell::from(format!("{} · {} MB", b.cpu, b.mem_mb)),
                 Cell::from(dim(b.image.clone())),
             ])
@@ -899,6 +903,9 @@ impl Vault {
 pub struct Proofs {
     list: Vec<kalypso_lib::proofs::Proof>,
     sel: usize,
+    /// How far the proof's output is scrolled, and whether it fills the page.
+    scroll: u16,
+    wide: bool,
 }
 
 impl Proofs {
@@ -917,13 +924,26 @@ impl Proofs {
     }
 
     pub fn key(&mut self, k: &KeyEvent) -> Out {
-        up_down(k, &mut self.sel, self.list.len());
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        match k.code {
+            KeyCode::Char('d') if ctrl => self.scroll = self.scroll.saturating_add(15),
+            KeyCode::Char('u') if ctrl => self.scroll = self.scroll.saturating_sub(15),
+            KeyCode::Char('J') | KeyCode::PageDown | KeyCode::Char(' ') => self.scroll = self.scroll.saturating_add(3),
+            KeyCode::Char('K') | KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(3),
+            KeyCode::Enter | KeyCode::Char('f') => self.wide = !self.wide,
+            KeyCode::Esc if self.wide => self.wide = false,
+            _ => {
+                if up_down(k, &mut self.sel, self.list.len()) {
+                    self.scroll = 0;
+                }
+            }
+        }
         Out::None
     }
 
     pub fn click(&mut self, row: usize) {
-        if row < self.list.len() {
-            self.sel = row;
+        if row < self.list.len() && !self.wide {
+            (self.sel, self.scroll) = (row, 0);
         }
     }
 
@@ -937,7 +957,9 @@ impl Proofs {
             );
         }
         let t = th();
-        let [list, detail] = Layout::horizontal([Constraint::Percentage(42), Constraint::Min(30)]).spacing(1).areas(area);
+        let split =
+            if self.wide { [Constraint::Length(0), Constraint::Min(30)] } else { [Constraint::Percentage(42), Constraint::Min(30)] };
+        let [list, detail] = Layout::horizontal(split).spacing(1).areas(area);
         let passed = self.list.iter().filter(|p| p.passed()).count();
         let rows = self.list.iter().enumerate().map(|(i, p)| {
             let picked = i == self.sel;
@@ -997,13 +1019,21 @@ impl Proofs {
             lines.push(Line::default());
             lines.push(Line::from(vec![Span::styled("$ ", Style::new().fg(t.accent)), Span::from(p.command.clone()).bold()]));
         }
-        if !p.output.is_empty() {
+        // The output reads like a chat message: Markdown rendered, code and diffs coloured, full brightness.
+        let output = p.output.lines().map(crate::shell::strip_ansi).collect::<Vec<_>>().join("\n");
+        if !output.is_empty() {
             lines.push(Line::default());
-            for l in p.output.lines().rev().take(200).collect::<Vec<_>>().into_iter().rev() {
-                lines.push(Line::from(Span::styled(crate::shell::strip_ansi(l), Style::new().fg(t.dim))));
+            let mut body = Vec::new();
+            crate::chat::message(&mut body, "kalypso", t.faint, &output);
+            for mut l in body.into_iter().skip(1) {
+                if l.spans.first().is_some_and(|s| s.content.contains('▎')) {
+                    l.spans.remove(0); // the chat's message bar
+                }
+                lines.push(l);
             }
         }
-        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(panel("", false)), detail);
+        let hint = if self.wide { " J/K ctrl-d/u scroll · enter back " } else { " J/K ctrl-d/u scroll · enter full width " };
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((self.scroll, 0)).block(panel(hint, false)), detail);
     }
 }
 
