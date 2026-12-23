@@ -67,6 +67,10 @@ if (!title || title === "--") die(`give a title first\n\n${USAGE}`);
 if (what === "run") {
   const sep = rest.indexOf("--");
   if (sep !== 0 || rest.length < 2) die(`put the command after --\n\n${USAGE}`);
+  // Printing a file you wrote proves only that you wrote it. Proof checks the work itself.
+  const cmd = rest.slice(1).join(" ").trim();
+  if (/^(cat|less|more|head|tail|bat|ls|echo|printf|stat|wc|file|tree)\b/.test(cmd) && !/[|;&]/.test(cmd))
+    die(`that only prints something, which proves nothing. Run what shows the work works:\n  tests passing, curl getting the fixed page, the exploit returning the flag, a scan finding the port.\nTo hand over a report, say where it is in your reply instead.`);
   // One shell line: arguments are joined as typed.
   const out = await call("POST", "/_kalypso/proofs", { title, command: rest.slice(1).join(" ") });
   process.stdout.write(out.output.endsWith("\n") || !out.output ? out.output : out.output + "\n");
