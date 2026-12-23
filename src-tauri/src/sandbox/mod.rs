@@ -495,6 +495,28 @@ pub async fn create(db: &Db, rt: &Runtime, ns: &str, mut spec: NewSandbox) -> Re
     }
 }
 
+/// Make a sandbox again from its record, keeping its id, so what KALYPSO sets only when it makes
+/// one is current again: a microsandbox's gateway and egress ports (they move when another KALYPSO
+/// app holds the usual ones). Everything inside it, /work included, is lost; it comes back stopped.
+pub async fn rebuild(db: &Db, rt: &Runtime, ns: &str, id: &str) -> Result<SandboxRecord> {
+    let rec = get(db, ns, id)?;
+    let p = provider_for(rt, &rec)?;
+    let spec = NewSandbox {
+        name: rec.name.clone(),
+        image: rec.image.clone(),
+        cpu: rec.cpu,
+        mem_mb: rec.mem_mb,
+        network: rec.network.clone(),
+        provider: Some(rec.runtime.clone()),
+        profile: rec.profile,
+    };
+    p.remove(ns, id).await?;
+    let handle = p.create(ns, id, &spec).await?;
+    set_status(db, id, "stopped", Some(&handle))?;
+    db.audit(Some(ns), "user", "sandbox.rebuild", &rec.name)?;
+    get(db, ns, id)
+}
+
 /// The provider that runs this sandbox.
 fn provider_for(rt: &Runtime, rec: &SandboxRecord) -> Result<Arc<dyn SandboxProvider>> {
     rt.provider(&rec.runtime)
@@ -896,6 +918,20 @@ pub(crate) mod tests {
         reconcile(&db, &rt).await.unwrap();
         assert_eq!(status(&up), "running");
         assert!(!fake.boxes.lock().unwrap().contains_key(&down) && owed_removals(&db).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rebuild_makes_it_again_under_the_same_id() {
+        let fake = Arc::new(FakeProvider::default());
+        let rt = Runtime::with(vec![fake.clone()]);
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| Ok(c.execute("INSERT INTO namespaces (id, name) VALUES ('lab','lab')", [])?)).unwrap();
+        let b = create(&db, &rt, "lab", NewSandbox { network: "isolated".into(), ..spec("vm") }).await.unwrap();
+        start(&db, &rt, "lab", &b.id).await.unwrap();
+        let again = rebuild(&db, &rt, "lab", &b.id).await.unwrap();
+        assert_eq!((again.id.as_str(), again.name.as_str(), again.network.as_str()), (b.id.as_str(), "vm", "isolated"));
+        assert_eq!(again.status, "stopped");
+        assert_eq!(list(&db, "lab").unwrap().len(), 1);
     }
 
     #[tokio::test]

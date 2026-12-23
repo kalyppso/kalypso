@@ -609,6 +609,12 @@ pub async fn agent_delete(s: Core<'_>, ns: String, id: String) -> Result<()> {
 }
 
 #[tauri::command]
+pub async fn sandbox_rebuild(s: Core<'_>, ns: String, id: String) -> Result<SandboxRecord> {
+    ensure_ns(&s, &ns)?;
+    crate::sandbox::rebuild(&s.db, &s.rt, &ns, &id).await
+}
+
+#[tauri::command]
 pub async fn agent_start(s: Core<'_>, ns: String, id: String) -> Result<AgentRecord> {
     ensure_ns(&s, &ns)?;
     s.agents.start(&ns, &id).await

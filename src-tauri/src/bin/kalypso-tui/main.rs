@@ -608,7 +608,7 @@ impl App {
             2 => self.board.hints(),
             3 => vec![("j/k", "pick"), ("r", "run"), ("A", "approve"), ("x", "stop")],
             4 => vec![("j/k", "pick"), ("y/n", "approve/deny"), ("m", "read")],
-            5 => vec![("j/k", "pick"), ("s", "start/stop")],
+            5 => vec![("j/k", "pick"), ("s", "start/stop"), ("R R", "make again")],
             PROOFS => vec![("j/k", "pick")],
             MODELS => self.models.hints(),
             VAULT => vec![("j/k", "pick"), ("n", "add"), ("X X", "delete")],
@@ -1519,6 +1519,10 @@ fn spawn_op(app: &mut App, op: Op, tx: &mpsc::UnboundedSender<Msg>) {
                         _ => ipc::agent_resume(c(), ns, id).await?,
                     };
                     format!("{}: {}", a.name, a.status)
+                }
+                Op::SandboxRebuild { id } => {
+                    let b = ipc::sandbox_rebuild(c(), ns, id).await?;
+                    format!("{} made again; start its agent", b.name)
                 }
                 Op::SecretSet { key, value } => {
                     let m = ipc::secret_set(c(), ns, key, value, "namespace".into()).await?;

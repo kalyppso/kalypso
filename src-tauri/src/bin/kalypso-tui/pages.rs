@@ -84,6 +84,9 @@ pub enum Op {
         id: String,
         key: String,
     },
+    SandboxRebuild {
+        id: String,
+    },
 }
 
 pub enum Ask {
@@ -611,6 +614,8 @@ impl Inbox {
 pub struct Sandboxes {
     list: Vec<SandboxRecord>,
     sel: usize,
+    /// The sandbox `R` was pressed on once; a second `R` makes it again.
+    armed: Option<String>,
 }
 
 impl Sandboxes {
@@ -627,10 +632,19 @@ impl Sandboxes {
 
     pub fn key(&mut self, k: &KeyEvent) -> Out {
         if up_down(k, &mut self.sel, self.list.len()) {
+            self.armed = None;
             return Out::None;
         }
         match (k.code, self.list.get(self.sel)) {
             (KeyCode::Char('s'), Some(b)) => Out::Op(Op::Sandbox { id: b.id.clone(), start: b.status != "running" }),
+            (KeyCode::Char('R'), Some(b)) if self.armed.as_deref() == Some(b.id.as_str()) => {
+                self.armed = None;
+                Out::Op(Op::SandboxRebuild { id: b.id.clone() })
+            }
+            (KeyCode::Char('R'), Some(b)) => {
+                self.armed = Some(b.id.clone());
+                Out::Toast(format!("R again to make {} again: its files, /work included, are lost", b.name))
+            }
             _ => Out::None,
         }
     }

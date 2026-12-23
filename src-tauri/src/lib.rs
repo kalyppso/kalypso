@@ -145,6 +145,7 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
         ipc::sandbox_list,
         ipc::sandbox_create,
         ipc::sandbox_start,
+        ipc::sandbox_rebuild,
         ipc::sandbox_pause,
         ipc::sandbox_stop,
         ipc::sandbox_delete,
