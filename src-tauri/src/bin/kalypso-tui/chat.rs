@@ -284,7 +284,21 @@ pub fn message<'a>(out: &mut Vec<Line<'a>>, who: &'a str, color: Color, text: &'
     // Your messages sit on a raised band, as in a chat; kalypso's on the page.
     let band = if you { Style::new().bg(th().raised) } else { Style::new() };
     let mut code: Option<crate::code::Block> = None;
-    for l in text.lines() {
+    let mut table: Vec<&str> = Vec::new();
+    let lines: Vec<&str> = text.lines().collect();
+    for (i, l) in lines.iter().copied().enumerate() {
+        // A Markdown table, gathered and drawn when it ends: a terminal is too narrow for its
+        // columns, so each row becomes a small block of "column: value" lines.
+        if code.is_none() && l.trim_start().starts_with('|') {
+            table.push(l);
+            if lines.get(i + 1).is_some_and(|n| n.trim_start().starts_with('|')) {
+                continue;
+            }
+            for line in table_rows(&std::mem::take(&mut table)) {
+                out.push(Line::from([vec![bar.clone()], line].concat()).style(band));
+            }
+            continue;
+        }
         if l.trim_start().starts_with("```") {
             code = if code.is_some() { None } else { Some(crate::code::Block::start(l)) };
             continue;
@@ -359,5 +373,48 @@ mod inline_tests {
         assert_eq!(text("1. **Testing** window *now* in `scope.md`"), ["1. ", "Testing", " window ", "now", " in ", "scope.md"]);
         assert_eq!(text("snake_case_name and 2 * 3"), ["snake_case_name and 2 * 3"]);
         assert_eq!(text("an **open mark"), ["an **open mark"]);
+    }
+}
+
+/// A Markdown table's rows as blocks: the first cell in bold, then the other cells under it as
+/// "column: value", with a blank line between rows. `<br>` breaks become " · ".
+fn table_rows(rows: &[&str]) -> Vec<Vec<Span<'static>>> {
+    let cells = |l: &str| -> Vec<String> {
+        let t = l.trim().trim_start_matches('|').trim_end_matches('|');
+        t.split('|').map(|c| c.replace("<br/>", "<br>").split("<br>").map(str::trim).collect::<Vec<_>>().join(" · ")).collect()
+    };
+    let rule = |c: &[String]| c.iter().all(|c| !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':' | ' ')));
+    let mut rows = rows.iter().map(|l| cells(l)).filter(|c| !rule(c));
+    let head = rows.next().unwrap_or_default();
+    let mut out = Vec::new();
+    for row in rows {
+        // The title: the first cell, after a row number if the table has one ("1. Time window").
+        let numbered = row.first().is_some_and(|c| !c.is_empty() && c.chars().all(|ch| ch.is_ascii_digit() || ch == '.'));
+        let skip = if numbered { 2 } else { 1 };
+        let title = match numbered {
+            true => format!("{}. {}", row[0].trim_end_matches('.'), row.get(1).map_or("", |c| c.as_str())),
+            false => row.first().cloned().unwrap_or_default(),
+        };
+        out.push(inline(&title).into_iter().map(|s| s.bold()).collect());
+        for (h, v) in head.iter().zip(&row).skip(skip) {
+            if v.is_empty() {
+                continue;
+            }
+            let mut line = vec![Span::styled(format!("  {h}: "), Style::new().fg(th().dim))];
+            line.extend(inline(v));
+            out.push(line);
+        }
+        out.push(Vec::new());
+    }
+    out
+}
+
+#[cfg(test)]
+mod table_tests {
+    #[test]
+    fn a_table_becomes_blocks() {
+        let rows = ["| # | Question | Options |", "|---|---|---|", "| 1 | Time window | Default <br> Custom |"];
+        let text: Vec<String> = super::table_rows(&rows).iter().map(|l| l.iter().map(|s| s.content.to_string()).collect()).collect();
+        assert_eq!(text, ["1. Time window", "  Options: Default · Custom", ""]);
     }
 }
