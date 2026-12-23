@@ -1627,6 +1627,7 @@ mod parity {
     /// App command → why it stays the user's.
     const USERS_OWN: &[(&str, &str)] = &[
         ("core_info", "app internals"),
+        ("sandbox_rebuild", "making a sandbox again wipes its files, /work included: the user's call"),
         // Servers (#71): kalypso gets server tools, policy-checked, with #72 and #133.
         ("server_list", "the user's server inventory (kalypso's server tools come with #72)"),
         ("server_save", "server logins, which only the user hands over"),
