@@ -23,11 +23,52 @@ pub struct Shell {
     /// What runs now, and how to stop it.
     running: Option<(String, oneshot::Sender<()>)>,
     pub back: u16,
+    /// What's typed at the box's prompt (ctrl-t), earlier lines, and where Up is in them.
+    pub input: String,
+    history: Vec<String>,
+    hist: usize,
+    /// Where commands run: `cd` in the box changes it.
+    cwd: Option<std::path::PathBuf>,
 }
 
 impl Shell {
     pub fn busy(&self) -> bool {
         self.running.is_some()
+    }
+
+    /// Run what's typed at the prompt; `cd` is handled here, since each line is its own shell.
+    pub fn submit(&mut self, tx: &mpsc::UnboundedSender<Msg>) {
+        let line = std::mem::take(&mut self.input);
+        let line = line.trim();
+        if line.is_empty() {
+            return;
+        }
+        self.history.push(line.to_string());
+        self.hist = self.history.len();
+        if line == "cd" || line.starts_with("cd ") {
+            let to = line[2..].trim();
+            let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+            let base = self.cwd.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+            let to = if to.is_empty() || to == "~" { home.into() } else { base.join(to.replacen('~', &home, 1)) };
+            match to.canonicalize() {
+                Ok(dir) if dir.is_dir() => {
+                    self.push(format!("$ {line}"), false);
+                    self.cwd = Some(dir);
+                }
+                _ => self.push(format!("cd: no such directory: {}", to.display()), true),
+            }
+            return;
+        }
+        if line == "clear" {
+            return self.clear();
+        }
+        self.sh(line, tx);
+    }
+
+    /// Up and Down at the prompt walk through earlier lines.
+    pub fn recall(&mut self, up: bool) {
+        self.hist = if up { self.hist.saturating_sub(1) } else { (self.hist + 1).min(self.history.len()) };
+        self.input = self.history.get(self.hist).cloned().unwrap_or_default();
     }
 
     /// Run `line` with the user's shell.
@@ -55,6 +96,9 @@ impl Shell {
         self.open = true;
         self.back = 0;
         self.push(format!("$ {title}"), false);
+        if let Some(dir) = &self.cwd {
+            cmd.current_dir(dir);
+        }
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -110,9 +154,9 @@ impl Shell {
         self.lines.clear();
     }
 
-    pub fn draw(&self, f: &mut ratatui::Frame, area: Rect, frame: usize) {
+    pub fn draw(&self, f: &mut ratatui::Frame, area: Rect, frame: usize, focused: bool) {
         f.render_widget(Clear, area);
-        let height = area.height.saturating_sub(2) as usize;
+        let height = area.height.saturating_sub(3) as usize;
         let end = self.lines.len().saturating_sub(self.back as usize);
         let lines: Vec<Line> = self.lines[end.saturating_sub(height)..end]
             .iter()
@@ -130,8 +174,25 @@ impl Shell {
             Some((what, _)) => format!("{} {}", crate::SPIN[frame % crate::SPIN.len()], short(what, 50)),
             None => "terminal".into(),
         };
-        let block = panel(&title, self.running.is_some()).title_bottom(Line::from(dim(" ctrl-t hide · :kill · :clear ")).right_aligned());
+        let mut lines = lines;
+        // The prompt sits on the last row, as in a terminal.
+        while lines.len() < height {
+            lines.insert(0, Line::default());
+        }
+        let here = self.cwd.as_ref().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        lines.push(Line::from(vec![
+            dim(here.clone()),
+            Span::styled(" ❯ ", Style::new().fg(if focused { th().accent } else { th().faint }).bold()),
+            if self.input.is_empty() && !focused { dim("ctrl-t to type here") } else { Span::from(self.input.clone()) },
+        ]));
+        let keys = if focused { " esc leave · ctrl-t hide · ctrl-c stop " } else { " ctrl-t type · :kill · :clear " };
+        let block = panel(&title, focused || self.running.is_some()).title_bottom(Line::from(dim(keys)).right_aligned());
+        let inner = block.inner(area);
         f.render_widget(Paragraph::new(lines).block(block), area);
+        if focused {
+            let x = inner.x + here.chars().count() as u16 + 3 + self.input.chars().count() as u16;
+            f.set_cursor_position((x.min(inner.right().saturating_sub(1)), inner.bottom().saturating_sub(1)));
+        }
     }
 }
 

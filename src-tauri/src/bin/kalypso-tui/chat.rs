@@ -79,7 +79,13 @@ impl Chat {
         let mut out = Vec::new();
         for (kind, text) in &self.lines {
             match kind.as_str() {
-                "input" => message(&mut out, "you", Color::White, text),
+                // "Done · 2 turns · about $0.01": a quiet line, not a message.
+                "result" | "error" if text.starts_with("Done ·") => {
+                    let (mark, color) = if kind == "error" { ("✗", th().red) } else { ("✓", th().green) };
+                    out.push(Line::from(vec![Span::styled(format!("   {mark} "), Style::new().fg(color)), dim(text.clone())]));
+                    out.push(Line::default());
+                }
+                "input" => message(&mut out, "you", th().accent2, text),
                 "text" | "result" => message(&mut out, "kalypso", th().accent, text),
                 "error" => message(&mut out, "error", th().red, text),
                 // Tool calls and the like: one quiet line each.
@@ -91,7 +97,7 @@ impl Chat {
             }
         }
         if let Some(p) = &self.pending {
-            message(&mut out, "you", Color::White, p);
+            message(&mut out, "you", th().accent2, p);
         }
         if !self.partial.is_empty() {
             message(&mut out, "kalypso", th().accent, &self.partial);
@@ -158,8 +164,16 @@ fn welcome(f: &mut ratatui::Frame, area: Rect, frame: usize) {
 
 /// One message: a coloured name, then its text with a little Markdown (headings, bullets, code).
 pub fn message<'a>(out: &mut Vec<Line<'a>>, who: &'a str, color: Color, text: &'a str) {
-    out.push(Line::from(Span::styled(format!(" {who}"), Style::new().fg(color).bold())));
+    let you = who == "you";
+    let head = match who {
+        "you" => Line::from(Span::styled(" › you", Style::new().fg(color).bold())),
+        "kalypso" => Line::from([vec![Span::styled(" ✻ ", Style::new().fg(color))], gradient("kalypso", true)].concat()),
+        _ => Line::from(Span::styled(format!(" ✗ {who}"), Style::new().fg(color).bold())),
+    };
+    out.push(head);
     let bar = Span::styled(" ▎ ", Style::new().fg(color));
+    // Your messages sit on a raised band, as in a chat; kalypso's on the page.
+    let band = if you { Style::new().bg(th().raised) } else { Style::new() };
     let mut code = false;
     for l in text.lines() {
         if l.trim_start().starts_with("```") {
@@ -175,7 +189,7 @@ pub fn message<'a>(out: &mut Vec<Line<'a>>, who: &'a str, color: Color, text: &'
         } else {
             Span::from(l)
         };
-        out.push(Line::from(vec![bar.clone(), body]));
+        out.push(Line::from(vec![bar.clone(), body]).style(band));
     }
     out.push(Line::default());
 }

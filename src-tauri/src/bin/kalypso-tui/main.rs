@@ -33,7 +33,7 @@ use ratatui::crossterm::event::{
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Clear, Paragraph, Wrap};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -70,12 +70,31 @@ enum Mode {
     Normal,
     Insert,
     Command,
+    /// Typing in the terminal box.
+    Term,
+}
+
+struct Pick {
+    cmd: &'static str,
+    items: Vec<String>,
+    filter: String,
+    sel: usize,
+    /// The theme before a preview, to go back to on esc.
+    was: &'static str,
+}
+
+impl Pick {
+    fn shown(&self) -> Vec<&String> {
+        let f = self.filter.to_lowercase();
+        self.items.iter().filter(|i| i.to_lowercase().contains(&f)).collect()
+    }
 }
 
 enum Overlay {
     Help,
     /// Namespace picker: the ids and the one picked.
-    Spaces(Vec<String>, usize),
+    /// Pick a value for a command (`:theme`, `:ns`, `:model`, `:run`): typing filters.
+    Pick(Pick),
     /// A line of text for `Ask`.
     Prompt(Ask, String),
 }
@@ -116,6 +135,7 @@ struct App {
     pending_g: bool,
     frame: usize,
     busy_ops: usize,
+    started: Instant,
 }
 
 impl App {
@@ -151,6 +171,7 @@ impl App {
             pending_g: false,
             frame: 0,
             busy_ops: 0,
+            started: Instant::now(),
         }
     }
 
@@ -247,6 +268,7 @@ impl App {
         match self.mode {
             Mode::Normal => "NORMAL",
             Mode::Insert => "INSERT",
+            Mode::Term => "TERMINAL",
             Mode::Command => "COMMAND",
         }
     }
@@ -257,11 +279,10 @@ impl App {
             Constraint::Length(2),
             Constraint::Min(5),
             Constraint::Length(term),
-            Constraint::Length(1),
+            Constraint::Length(3),
             Constraint::Length(1),
         ])
         .areas(f.area());
-        f.render_widget(Block::new().style(Style::new().bg(th().bg)), f.area());
         self.header(f, header);
         let body = Rect { x: body.x + 1, width: body.width.saturating_sub(2), ..body };
         match self.page {
@@ -284,13 +305,21 @@ impl App {
             _ => self.models.draw(f, body),
         }
         if self.shell.open {
-            self.shell.draw(f, Rect { x: shell.x + 1, width: shell.width.saturating_sub(2), ..shell }, self.frame);
+            self.shell.draw(
+                f,
+                Rect { x: shell.x + 1, width: shell.width.saturating_sub(2), ..shell },
+                self.frame,
+                self.mode == Mode::Term && self.overlay.is_none(),
+            );
         }
         let here = status::Here {
             mode: self.mode_name(),
             ns: &self.ns,
             running: self.crew.agents.iter().filter(|a| a.status == "running").count(),
             waiting: self.approvals.len(),
+            engine: &self.engine,
+            up: self.started.elapsed(),
+            frame: self.frame,
         };
         self.stats.draw(f, status, &here);
         self.bottom_line(f, line);
@@ -300,23 +329,41 @@ impl App {
         }
         match &self.overlay {
             Some(Overlay::Help) => help(f, &self.plugins),
-            Some(Overlay::Spaces(list, sel)) => {
-                let area = centered(f.area(), 44, list.len() as u16 + 2);
+            Some(Overlay::Pick(p)) => {
+                let shown = p.shown();
+                let rows = shown.len().clamp(1, 12);
+                let area = centered(f.area(), 50, rows as u16 + 4);
                 f.render_widget(Clear, area);
-                let lines: Vec<Line> = list
-                    .iter()
-                    .enumerate()
-                    .map(|(i, n)| {
-                        let picked = i == *sel;
-                        let mark = if *n == self.ns { dim("  open") } else { Span::from("") };
-                        Line::from(vec![
-                            Span::styled(if picked { "▌ " } else { "  " }, Style::new().fg(th().accent)),
-                            if picked { Span::from(n.clone()).bold() } else { Span::from(n.clone()) },
-                            mark,
-                        ])
-                    })
-                    .collect();
-                f.render_widget(Paragraph::new(lines).block(panel("Namespace", true)), area);
+                let current = |n: &str| match p.cmd {
+                    "theme" => n == p.was,
+                    "ns" => n == self.ns,
+                    "model" => n == self.models.current,
+                    _ => false,
+                };
+                let mut lines = vec![Line::from(vec![
+                    Span::styled("› ", Style::new().fg(th().accent)),
+                    if p.filter.is_empty() { dim("type to filter") } else { Span::from(p.filter.clone()) },
+                ])];
+                lines.push(Line::from(Span::styled("─".repeat(46), Style::new().fg(th().faint))));
+                let skip = p.sel.saturating_sub(rows - 1);
+                for (i, n) in shown.iter().enumerate().skip(skip).take(rows) {
+                    let picked = i == p.sel;
+                    let mut l = vec![Span::styled(if picked { "▌ " } else { "  " }, Style::new().fg(th().accent))];
+                    l.push(if picked {
+                        Span::styled(n.to_string(), Style::new().fg(th().accent).bold())
+                    } else {
+                        Span::from(n.to_string())
+                    });
+                    if current(n) {
+                        l.push(Span::styled("  ✓", Style::new().fg(th().green)));
+                    }
+                    lines.push(Line::from(l));
+                }
+                if shown.is_empty() {
+                    lines.push(Line::from(dim("  nothing matches")));
+                }
+                let block = panel(&format!(":{}", p.cmd), true).title_bottom(Line::from(dim(" ↑↓ pick · enter · esc ")).right_aligned());
+                f.render_widget(Paragraph::new(lines).block(block), area);
             }
             Some(Overlay::Prompt(ask, text)) => {
                 let title = match ask {
@@ -339,7 +386,6 @@ impl App {
 
     fn header(&self, f: &mut ratatui::Frame, area: Rect) {
         let [tabs_area, rule_area] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
-        aura(f.buffer_mut(), tabs_area, 0.3, false);
         let name = " ✻ kalypso ";
         let n = name.chars().count() as f64;
         let mut tabs: Vec<Span> = name
@@ -352,8 +398,9 @@ impl App {
             let num = if i < 9 { format!("{}", i + 1) } else { String::new() };
             let badge = if i == INBOX && !self.approvals.is_empty() { format!(" {}", self.approvals.len()) } else { String::new() };
             if i == self.page {
-                tabs.push(Span::styled(format!(" {num} {page}"), Style::new().fg(th().accent).bg(th().raised).bold()));
-                tabs.push(Span::styled(format!("{badge} "), Style::new().fg(th().yellow).bg(th().raised).bold()));
+                tabs.push(Span::styled(format!(" {num} "), Style::new().fg(th().accent2)));
+                tabs.push(Span::styled(page.to_string(), Style::new().fg(th().accent).bold()));
+                tabs.push(Span::styled(format!("{badge} "), Style::new().fg(th().yellow).bold()));
             } else {
                 tabs.push(Span::styled(format!(" {num} "), Style::new().fg(th().faint)));
                 tabs.push(Span::styled(page.to_string(), Style::new().fg(th().dim)));
@@ -362,11 +409,19 @@ impl App {
         }
         f.render_widget(Paragraph::new(Line::from(tabs)), tabs_area);
         let plugins = if self.plugins.is_empty() { String::new() } else { format!("{} plugins  ", self.plugins.len()) };
-        f.render_widget(
-            Paragraph::new(Line::from(dim(format!("{plugins}{}  ? help  ", self.engine)))).alignment(Alignment::Right),
-            tabs_area,
-        );
-        f.render_widget(Paragraph::new(rule(rule_area.width)), rule_area);
+        f.render_widget(Paragraph::new(Line::from(dim(format!("{plugins}? help  ")))).alignment(Alignment::Right), tabs_area);
+        // A faint rule, lit with the gradient under the open tab.
+        let (a, b) = tab_spans(self).get(self.page).copied().unwrap_or((0, 0));
+        let line: Vec<Span> = (0..rule_area.width)
+            .map(|x| {
+                if (a..b).contains(&x) {
+                    Span::styled("━", Style::new().fg(along((x - a) as f64 / (b - a).max(2) as f64)))
+                } else {
+                    Span::styled("─", Style::new().fg(th().faint))
+                }
+            })
+            .collect();
+        f.render_widget(Paragraph::new(Line::from(line)), rule_area);
     }
 
     fn waiting(&self, f: &mut ratatui::Frame, area: Rect) {
@@ -431,6 +486,16 @@ impl App {
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         if self.mode == Mode::Insert {
             return vec![("enter", "send"), ("esc", "normal mode"), ("ctrl-w", "delete word")];
+        }
+        if self.mode == Mode::Term {
+            return vec![
+                ("enter", "run"),
+                ("↑/↓", "earlier"),
+                ("ctrl-c", "stop"),
+                ("ctrl-l", "clear"),
+                ("esc", "leave"),
+                ("ctrl-t", "hide"),
+            ];
         }
         let mut k = match self.page {
             0 => vec![("i", "write"), ("j/k", "scroll"), ("G", "latest")],
@@ -642,7 +707,14 @@ fn key(app: &mut App, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) -> bool {
             return true;
         }
         KeyCode::Char('t') if ctrl => {
-            app.shell.open = !app.shell.open;
+            // Closed: open it and type there. Typing there: hide it. Open: type there.
+            if app.shell.open && app.mode == Mode::Term {
+                app.shell.open = false;
+                app.mode = Mode::Normal;
+            } else {
+                app.shell.open = true;
+                app.mode = Mode::Term;
+            }
             return false;
         }
         _ => {}
@@ -656,8 +728,7 @@ fn key(app: &mut App, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) -> bool {
 
     match k.code {
         KeyCode::Char('p') if ctrl => {
-            let sel = app.namespaces.iter().position(|n| *n == app.ns).unwrap_or(0);
-            app.overlay = Some(Overlay::Spaces(app.namespaces.clone(), sel));
+            pick(app, "ns");
             return false;
         }
         KeyCode::Char(c @ ('y' | 'n')) if ctrl => {
@@ -674,6 +745,26 @@ fn key(app: &mut App, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) -> bool {
         Mode::Command => command_key(app, k, tx),
         Mode::Insert => insert_key(app, k, tx),
         Mode::Normal => normal_key(app, k, tx),
+        Mode::Term => {
+            let sh = &mut app.shell;
+            match k.code {
+                KeyCode::Esc => app.mode = Mode::Normal,
+                KeyCode::Enter => sh.submit(tx),
+                KeyCode::Backspace => {
+                    sh.input.pop();
+                }
+                KeyCode::Up => sh.recall(true),
+                KeyCode::Down => sh.recall(false),
+                KeyCode::PageUp => sh.back = sh.back.saturating_add(5),
+                KeyCode::PageDown => sh.back = sh.back.saturating_sub(5),
+                KeyCode::Char('w') if k.modifiers.contains(KeyModifiers::CONTROL) => delete_word(&mut sh.input),
+                KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => sh.input.clear(),
+                KeyCode::Char('l') if k.modifiers.contains(KeyModifiers::CONTROL) => sh.clear(),
+                KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => sh.input.push(c),
+                _ => {}
+            }
+            false
+        }
     }
 }
 
@@ -681,22 +772,41 @@ fn overlay_key(app: &mut App, overlay: Overlay, k: KeyEvent, tx: &mpsc::Unbounde
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
     match overlay {
         Overlay::Help => {}
-        Overlay::Spaces(list, mut sel) => match k.code {
-            KeyCode::Up | KeyCode::Char('k') => app.overlay = Some(Overlay::Spaces(list, sel.saturating_sub(1))),
-            KeyCode::Down | KeyCode::Char('j') => {
-                sel = (sel + 1).min(list.len().saturating_sub(1));
-                app.overlay = Some(Overlay::Spaces(list, sel));
+        Overlay::Pick(mut p) => {
+            let len = p.shown().len();
+            match k.code {
+                KeyCode::Esc => {
+                    set_theme(p.was);
+                    return;
+                }
+                KeyCode::Enter => {
+                    let Some(v) = p.shown().get(p.sel).map(|v| v.to_string()) else { return };
+                    set_theme(p.was); // :theme saves the pick itself.
+                    command(app, &format!("{} {v}", p.cmd), tx);
+                    return;
+                }
+                KeyCode::Up => p.sel = p.sel.saturating_sub(1),
+                KeyCode::Char('k') if ctrl => p.sel = p.sel.saturating_sub(1),
+                KeyCode::Down => p.sel = (p.sel + 1).min(len.saturating_sub(1)),
+                KeyCode::Char('j') if ctrl => p.sel = (p.sel + 1).min(len.saturating_sub(1)),
+                KeyCode::Backspace => {
+                    p.filter.pop();
+                    p.sel = 0;
+                }
+                KeyCode::Char(c) if !ctrl => {
+                    p.filter.push(c);
+                    p.sel = 0;
+                }
+                _ => {}
             }
-            KeyCode::Enter => {
-                if let Some(ns) = list.get(sel) {
-                    if let Err(e) = app.open(ns.clone()) {
-                        app.toast(e.to_string(), true);
-                    }
+            // Themes show as you move.
+            if p.cmd == "theme" {
+                if let Some(v) = p.shown().get(p.sel) {
+                    set_theme(v);
                 }
             }
-            KeyCode::Esc => {}
-            _ => app.overlay = Some(Overlay::Spaces(list, sel)),
-        },
+            app.overlay = Some(Overlay::Pick(p));
+        }
         Overlay::Prompt(ask, mut text) => match k.code {
             KeyCode::Esc => {}
             KeyCode::Enter if !text.trim().is_empty() => {
@@ -770,10 +880,10 @@ fn insert_key(app: &mut App, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) -> bo
         }
         KeyCode::Char('w') if ctrl => delete_word(&mut c.input),
         KeyCode::Char('u') if ctrl => c.input.clear(),
-        // Claude-style: a line starting with / is a command.
-        KeyCode::Enter if c.input.starts_with('/') && c.input.len() > 1 => {
-            let line = std::mem::take(&mut c.input);
-            return command(app, line[1..].trim(), tx);
+        // `/theme ocean` or `:theme ocean` runs here; other /commands (/usage) go to kalypso.
+        KeyCode::Enter if local_command(&c.input, &app.plugins).is_some() => {
+            let line = local_command(&std::mem::take(&mut c.input), &app.plugins).unwrap_or_default();
+            return command(app, &line, tx);
         }
         KeyCode::Enter if !c.input.trim().is_empty() => {
             let text = std::mem::take(&mut c.input);
@@ -845,6 +955,28 @@ fn normal_key(app: &mut App, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) -> bo
     false
 }
 
+/// Open the picker for `cmd`'s values, on the one in use.
+fn pick(app: &mut App, cmd: &str) {
+    let (cmd, items, now): (&'static str, Vec<String>, String) = match cmd {
+        "theme" => ("theme", THEMES.iter().map(|t| t.name.to_string()).collect(), th().name.into()),
+        "ns" => ("ns", app.namespaces.clone(), app.ns.clone()),
+        "model" => ("model", app.models.names(), app.models.current.clone()),
+        _ => ("run", app.books.names(), String::new()),
+    };
+    let sel = items.iter().position(|i| *i == now).unwrap_or(0);
+    app.overlay = Some(Overlay::Pick(Pick { cmd, items, filter: String::new(), sel, was: th().name }));
+}
+
+/// A chat line that is one of this app's commands: `/name …` or `:name …`, without the mark.
+fn local_command(input: &str, plugins: &[String]) -> Option<String> {
+    let rest = input.strip_prefix('/').or_else(|| input.strip_prefix(':'))?.trim();
+    let head = rest.split_whitespace().next()?;
+    let known = commands::COMMANDS.iter().any(|c| c.name == head)
+        || plugins.iter().any(|p| p == head)
+        || matches!(head, "q" | "q!" | "qa" | "wq" | "h" | "keys");
+    known.then(|| rest.to_string())
+}
+
 /// Where each tab sits on the top row: (first column, one past the last).
 fn tab_spans(app: &App) -> Vec<(u16, u16)> {
     let mut x = " ✻ kalypso ".chars().count() as u16 + 2;
@@ -869,7 +1001,7 @@ fn mouse(app: &mut App, m: MouseEvent, area: Rect, tx: &mpsc::UnboundedSender<Ms
         return false;
     }
     let term = if app.shell.open { (area.height / 3).clamp(6, 14) } else { 0 };
-    let body = Rect { x: 1, y: 2, width: area.width.saturating_sub(2), height: area.height.saturating_sub(4 + term) };
+    let body = Rect { x: 1, y: 2, width: area.width.saturating_sub(2), height: area.height.saturating_sub(6 + term) };
     let (x, y) = (m.column, m.row);
     let arrow = |code| KeyEvent::new(code, KeyModifiers::NONE);
     match m.kind {
@@ -956,7 +1088,12 @@ fn command(app: &mut App, line: &str, tx: &mpsc::UnboundedSender<Msg>) -> bool {
     match head {
         "q" | "q!" | "qa" | "quit" | "wq" => return true,
         "help" | "h" | "keys" => app.overlay = Some(Overlay::Help),
-        "model" if rest.is_empty() => app.page = MODELS,
+        "theme" | "ns" | "run" if rest.is_empty() => pick(app, head),
+        "model" if rest.is_empty() && !app.models.names().is_empty() => pick(app, "model"),
+        "model" if rest.is_empty() => {
+            app.page = MODELS;
+            app.toast("Pick a provider, press enter to list its models, then u to use one.".into(), false);
+        }
         "model" => spawn_op(app, Op::UseModel { model: rest.to_string() }, tx),
         "export" => {
             let path = app.dir.join("exports").join(format!("chat-{}.md", chrono::Local::now().format("%Y%m%d-%H%M%S")));

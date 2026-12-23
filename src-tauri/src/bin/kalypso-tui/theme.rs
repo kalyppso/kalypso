@@ -110,16 +110,6 @@ pub fn gauge(ratio: f64, width: usize, warn: f64) -> Vec<Span<'static>> {
         .collect()
 }
 
-/// A rule across `width`, fading from the accent into the faint colour.
-pub fn rule(width: u16) -> Line<'static> {
-    let w = width.max(2) as f64;
-    Line::from(
-        (0..width)
-            .map(|i| Span::styled("─", Style::new().fg(mix(th().accent, th().faint, (i as f64 / w * 2.5).min(1.0)))))
-            .collect::<Vec<_>>(),
-    )
-}
-
 /// Kalypso as the logo draws her (a wireframe head with braided hair, in braille dots), with
 /// light running slowly across her as `frame` moves.
 pub fn figure(frame: usize) -> Vec<Line<'static>> {
@@ -163,22 +153,6 @@ pub fn figure(frame: usize) -> Vec<Line<'static>> {
         .collect()
 }
 
-/// The aura: a row whose background glows with the theme's gradient at `from` and fades into
-/// the canvas toward the other end.
-pub fn aura(buf: &mut ratatui::buffer::Buffer, area: Rect, strength: f64, reverse: bool) {
-    let w = area.width.max(2) as f64;
-    for x in area.left()..area.right() {
-        let mut t = (x - area.left()) as f64 / w;
-        if reverse {
-            t = 1.0 - t;
-        }
-        let glow = mix(along(t * 1.6), th().bg, 1.0 - strength * (1.0 - t).powf(1.6));
-        for y in area.top()..area.bottom() {
-            buf[(x, y)].set_bg(glow);
-        }
-    }
-}
-
 pub fn dim(s: impl Into<String>) -> Span<'static> {
     Span::styled(s.into(), Style::new().fg(th().dim))
 }
@@ -190,11 +164,7 @@ pub fn accent(s: impl Into<String>) -> Span<'static> {
 /// A rounded panel; `focused` gets the accent border.
 pub fn panel(title: &str, focused: bool) -> Block<'static> {
     let color = if focused { th().accent } else { th().faint };
-    let mut b = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(color))
-        .style(Style::new().bg(th().bg))
-        .padding(Padding::horizontal(1));
+    let mut b = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(color)).padding(Padding::horizontal(1));
     if !title.is_empty() {
         b = b.title(Span::styled(format!(" {title} "), Style::new().fg(if focused { th().accent } else { th().dim }).bold()));
     }
