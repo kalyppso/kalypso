@@ -1,0 +1,42 @@
+# KALYPSO debug image: the agent runner plus a debugging toolkit (network, eBPF and tracing,
+# debuggers, compilers), for debug sandboxes. See "Debugger mode" in docs/ARCHITECTURE.md.
+# Build: docker build -t ghcr.io/kalyppso/agent-debug:latest runner/debug
+#        (--build-arg BASE=... to build on another runner image, such as a dev tag). Build it
+#        rootful: a rootless build may store the file capabilities for its user namespace only.
+#
+# Agents run as an unprivileged user, so the tools that need privileges carry file
+# capabilities. They take effect only in a debug sandbox, whose bounding set holds exactly
+# these (BPF, PERFMON, NET_RAW, NET_ADMIN, SYS_PTRACE) and which runs without
+# no-new-privileges. In any other sandbox those tools refuse to start (EPERM); the rest work.
+ARG BASE=ghcr.io/kalyppso/agent-runner:latest
+FROM ${BASE}
+
+USER root
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      iproute2 iputils-ping traceroute mtr-tiny dnsutils netcat-openbsd socat tcpdump tshark nmap iperf3 \
+      curl wget openssl ethtool conntrack iptables nftables \
+      bpftrace bpfcc-tools linux-perf strace ltrace sysstat lsof psmisc libcap2-bin \
+      gdb lldb valgrind binutils elfutils file patchelf \
+      build-essential clang llvm lld cmake ninja-build pkg-config make autoconf golang-go rustc cargo \
+      python3-pip python3-dev \
+      jq yq htop less vim-tiny xxd hexyl git \
+ && rm -rf /var/lib/apt/lists/*
+
+# File capabilities, each within the debug sandbox's bounding set: a binary asking for more
+# would fail to start there. bcc's tools are Python scripts, which file capabilities can't reach.
+RUN setcap cap_bpf,cap_perfmon+ep "$(command -v bpftrace)" \
+ && setcap cap_bpf,cap_perfmon,cap_sys_ptrace+ep "$(command -v perf)" \
+ && setcap cap_net_raw,cap_net_admin+ep "$(command -v tcpdump)" \
+ && setcap cap_net_raw,cap_net_admin+ep "$(command -v dumpcap)" \
+ && setcap cap_net_raw,cap_net_admin+ep "$(command -v nmap)" \
+ && for t in gdb strace ltrace; do setcap cap_sys_ptrace+ep "$(command -v $t)"; done \
+ && getcap -r /usr \
+ && ! getcap -r /usr | sed 's/^[^ ]* //' | tr ',+=' '\n\n\n' | grep '^cap_' | grep -vxE 'cap_(bpf|perfmon|net_raw|net_admin|sys_ptrace|chown)'
+
+LABEL org.opencontainers.image.title="KALYPSO agent debug" \
+      org.opencontainers.image.description="The KALYPSO agent runner with network, eBPF, tracing, debugger and compiler tools, for debug sandboxes" \
+      org.opencontainers.image.source="https://github.com/kalyppso/kalypso" \
+      dev.kalypso.runner="debug"
+WORKDIR /work

@@ -487,13 +487,23 @@ Evidence, from the agents' own work, that something works (`proofs` table, `src-
 
 A proof belongs to the task its agent is running, if any. Agents learn the command from their task brief. The terminal app shows them on its Proofs page; the desktop app doesn't yet.
 
+### 4.26 Debugger mode
+
+Debugging runs in a debug sandbox: a sandbox on the debug image (`runner/debug`, `ghcr.io/kalyppso/agent-debug`, `DEBUG_IMAGE`) with `debug` set (`sandboxes.debug`, `NewSandbox.debug`).
+
+- **The image** is the agent runner plus a toolkit: network (iproute2, dig, tcpdump, tshark, nmap, mtr, socat, iperf3, nftables), eBPF and tracing (bpftrace, bcc, perf, strace, ltrace, sysstat), debuggers (gdb, lldb, valgrind, elfutils) and compilers (gcc, clang, Go, Rust, cmake).
+- **Capabilities.** Agents run as a non-root user, so adding capabilities to the container alone gives their processes nothing. The image instead gives file capabilities to the tools that need them: bpftrace and perf get BPF and PERFMON, tcpdump, dumpcap and nmap get NET_RAW and NET_ADMIN, gdb, strace, ltrace and perf get SYS_PTRACE. A debug sandbox adds exactly those five (`sandbox::DEBUG_CAPS`) to its bounding set and runs without `no-new-privileges`, which would ignore file capabilities. The rest of the hardening stays: every other capability dropped, read-only root, resource limits, the same networks. In an ordinary sandbox on the debug image, the tools with file capabilities refuse to start (the kernel won't run them with less than they ask for); the rest work. Podman, unlike Docker, also gives a non-root user the added capabilities directly (as ambient capabilities), so there every process in a debug sandbox has them.
+- **Approval.** A user creating one in the app has chosen it. kalypso must ask every time: `kx sandbox create NAME --debug` and a preset with a debug sandbox name the capabilities, and that eBPF and perf tracing see the whole host kernel, before anything is made.
+- **Preset and playbook.** The `debugger` preset makes a `debugger` agent in a debug sandbox, with a persona: reproduce first, gather evidence with the right tools, state the root cause with evidence, fix minimally, prove it with `kx-proof run`. The `debug` playbook runs reproduce, investigate (`findings.md`), root-cause (a decide gate), fix (its gate runs the `repro.sh` the agent wrote), prove and ship (a pull request), and reuses the preset's agent. Run without the preset, it makes a `debugger` agent in an ordinary sandbox.
+- **Limits.** eBPF and perf need a rootful engine on Linux whose kernel allows them (BTF for bpftrace's kernel types, `perf_event_paranoid`, the engine's seccomp profile letting `bpf` and `perf_event_open` through for these capabilities, as Docker's and Podman's defaults do). Rootless Podman and engines in a VM (Docker Desktop, the Podman machine) don't give real BPF on the host. bcc's tools are Python scripts, which file capabilities can't reach. Only Docker and Podman on this machine make debug sandboxes; microsandbox and servers' engines refuse.
+
 ## 5. Data model (SQLite)
 
 **Keeping the store healthy (#130).** One file (`kalypso.db`) in the app data dir, opened with WAL, `busy_timeout = 5000`, `synchronous = NORMAL` and `auto_vacuum = INCREMENTAL`. On open: a restore chosen in Settings is applied first (after a `before-restore` copy of the current file), a database whose `user_version` is newer than the app is refused with a clear error, a `pre-v<N>` copy is taken before any migration, and `PRAGMA quick_check` runs after them. Backups are `VACUUM INTO` copies in `backups/` (daily, kept 7; safety copies kept 3); vault values stay sealed in them. An hourly job takes the daily copy and applies retention: finished runs and their transcripts and rule logs older than `data.retention_days` (default 30, 0 keeps forever), spend history after 400 days and the audit log after a year, then `incremental_vacuum` gives the space back. Settings → Data shows the size and backups, backs up now, schedules a restore and sets retention. Full-text search over transcripts (FTS5) arrives with #129.
 
 ```
 namespaces(id PK, name, color, description, created_at)
-sandboxes(id PK, ns FK, name, runtime, image, cpu, mem_mb, network, status, container_ref, created_at)
+sandboxes(id PK, ns FK, name, runtime, image, cpu, mem_mb, network, status, container_ref, created_at, debug)
 agents(id PK, ns FK, name, role, model, runtime, sandbox_id FK?, autonomy, max_turns, config_json, status)
 agent_skills(agent_id, skill_id)          agent_mcps(agent_id, mcp_id)
 secrets(id PK, ns FK, key, ciphertext, nonce, scope, updated_at)

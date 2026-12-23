@@ -4,4 +4,8 @@ export type SandboxRecord = { id: string, ns: string, name: string,
 /**
  * Which provider runs it ("docker", "podman", …).
  */
-runtime: string, image: string, cpu: number, mem_mb: number, network: string, status: string, container_id: string | null, created_at: string, };
+runtime: string, image: string, cpu: number, mem_mb: number, network: string, status: string, container_id: string | null, created_at: string, 
+/**
+ * Debug mode: eBPF, packet capture and ptrace for its tools (see [`DEBUG_CAPS`]).
+ */
+debug: boolean, };

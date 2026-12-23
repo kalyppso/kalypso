@@ -1295,6 +1295,69 @@ async fn a_preset_is_set_up_on_one_yes_with_undo_on_each_change() {
 }
 
 #[tokio::test]
+async fn kx_asks_before_a_debug_sandbox_and_only_docker_or_podman_makes_one() {
+    let db = Arc::new(Db::open_in_memory().unwrap());
+    db.with(|c| Ok(c.execute_batch("INSERT INTO namespaces (id, name) VALUES ('work','work');")?)).unwrap();
+    let vault = Arc::new(Vault::ephemeral());
+    vault.create_ns_key(&db, "work").unwrap();
+    db.with(|c| {
+        Ok(c.execute_batch(
+            "INSERT INTO sandboxes (id, ns, name, runtime, image, cpu, mem_mb, network) VALUES ('sb-m','work','kalypso','fake','img',1,512,'isolated');",
+        )?)
+    })
+    .unwrap();
+    let master = crate::agent::NewAgent {
+        name: "kalypso".into(),
+        role: None,
+        runtime: "command".into(),
+        model: None,
+        sandbox_id: Some("sb-m".into()),
+        command: Some("true".into()),
+        max_turns: None,
+        restart: None,
+        max_restarts: None,
+        repo: None,
+        repo_account: None,
+        effort: None,
+    };
+    let master = crate::agent::create(&db, "work", master).unwrap();
+    db.with(|c| Ok(c.execute("UPDATE agents SET master = 1 WHERE id = ?1", [&master.id])?)).unwrap();
+    let key = mint_for_sandbox(&db, "work", "sb-m", "kalypso").unwrap();
+
+    let rt = crate::sandbox::Runtime::with(vec![Arc::new(crate::sandbox::tests::FakeProvider::default())]);
+    let gw = Gateway::new(db.clone(), vault.clone(), Pricing::builtin());
+    gw.set_agents(crate::agent::supervisor::Supervisor::new(db.clone(), vault.clone(), rt.clone()));
+    gw.set_runtime(rt);
+    let mut asks = gw.approvals.subscribe();
+    let app = gw.sandbox_router();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/_kalypso/kx", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let http = reqwest::Client::new();
+    let body = serde_json::json!({ "name": "dbg", "network": "isolated", "debug": true });
+    let run = || http.post(format!("{base}/sandbox.create")).bearer_auth(&key).json(&body).send();
+    let made = || crate::sandbox::list(&db, "work").unwrap().iter().any(|s| s.name == "dbg");
+
+    // Always asked, naming the capabilities. A no changes nothing.
+    let pending = tokio::spawn(run());
+    let req = asks.recv().await.unwrap();
+    assert_eq!(req.action, "create debug sandbox dbg");
+    assert!(req.reason.contains("SYS_PTRACE") && req.reason.contains("whole host kernel"), "{}", req.reason);
+    gw.approvals.decide("work", &req.id, false, false).unwrap();
+    assert_eq!(pending.await.unwrap().unwrap().status(), 403);
+    assert!(!made());
+
+    // A yes on an engine that isn't Docker or Podman is still refused.
+    let pending = tokio::spawn(run());
+    let req = asks.recv().await.unwrap();
+    gw.approvals.decide("work", &req.id, true, false).unwrap();
+    let r = pending.await.unwrap().unwrap();
+    assert_eq!(r.status(), 400);
+    assert!(r.text().await.unwrap().contains("Docker or Podman"));
+    assert!(!made());
+}
+
+#[tokio::test]
 async fn an_agent_repeating_one_call_is_stopped() {
     let e = env().await;
     let gw = Gateway::new(e.db.clone(), e.vault.clone(), Pricing::builtin());

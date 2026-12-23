@@ -141,6 +141,8 @@ fn role_of(a: &AgentRecord, extra: &str) -> String {
 pub const RUNNER: &str = "/opt/kalypso/runner/runner.mjs";
 /// The image with the runner; images built FROM it work too.
 pub const RUNNER_IMAGE: &str = "ghcr.io/kalyppso/agent-runner:latest";
+/// The runner image with the debugging toolkit (`runner/debug`), for debug sandboxes.
+pub const DEBUG_IMAGE: &str = "ghcr.io/kalyppso/agent-debug:latest";
 
 /// What an agent's process exits with when its sandbox's image can't run it (no runner, no Claude
 /// Code). Starting it again can't help, so the supervisor doesn't (#195).

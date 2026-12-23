@@ -207,6 +207,7 @@ mod tests {
             mem_mb: 256,
             network: "isolated".into(),
             provider: Some(kind_of(&srv)),
+            debug: false,
         };
         let sb = sandbox::create(&db, &rt, &ns, spec).await.unwrap();
         sandbox::start(&db, &rt, &ns, &sb.id).await.unwrap();

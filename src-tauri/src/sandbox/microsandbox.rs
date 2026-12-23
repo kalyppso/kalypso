@@ -507,6 +507,7 @@ mod tests {
             mem_mb: 256,
             network: "isolated".into(),
             provider: Some(KIND.into()),
+            debug: false,
         }
     }
 

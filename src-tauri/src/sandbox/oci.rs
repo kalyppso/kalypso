@@ -586,8 +586,10 @@ impl SandboxProvider for OciProvider {
             init: Some(true),
             readonly_rootfs: Some(true),
             cap_drop: Some(vec!["ALL".into()]),
-            cap_add: Some(START_CAPS.iter().map(|c| c.to_string()).collect()),
-            security_opt: Some(vec!["no-new-privileges".into()]),
+            // Debug mode: the agent's user is not root, so on Docker these reach it only through the file
+            // capabilities of the debug image's tools, which no-new-privileges would block.
+            cap_add: Some(START_CAPS.iter().chain(if spec.debug { super::DEBUG_CAPS } else { &[] }).map(|c| c.to_string()).collect()),
+            security_opt: (!spec.debug).then(|| vec!["no-new-privileges".into()]),
             network_mode: Some(network_mode.clone()),
             nano_cpus: limits.then_some((spec.cpu * 1e9) as i64),
             memory: limits.then(|| spec.mem_mb * 1024 * 1024),

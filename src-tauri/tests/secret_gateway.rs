@@ -73,7 +73,8 @@ async fn env() -> Option<Env> {
     gw.set_runtime(rt.clone());
     gw.listen_unix(std::env::temp_dir().join(format!("kx-sg-{}", std::process::id()))).await.unwrap();
 
-    let spec = NewSandbox { name: "secrets".into(), image, cpu: 1.0, mem_mb: 512, network: "isolated".into(), provider: None };
+    let spec =
+        NewSandbox { name: "secrets".into(), image, cpu: 1.0, mem_mb: 512, network: "isolated".into(), provider: None, debug: false };
     let sb = sandbox::create(&db, &rt, &ns, spec).await.unwrap().id;
     sandbox::start(&db, &rt, &ns, &sb).await.unwrap();
     sandbox::deliver_secrets(&db, &vault, &rt, &ns, &sb).await.unwrap();

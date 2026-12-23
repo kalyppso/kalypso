@@ -57,7 +57,7 @@ async fn an_agent_works_on_its_repo_and_never_holds_the_token() {
     gw.set_github(gh);
     gw.listen_unix(std::env::temp_dir().join(format!("kx-ga-{}", std::process::id()))).await.unwrap();
 
-    let spec = NewSandbox { name: "repo".into(), image, cpu: 1.0, mem_mb: 512, network: "isolated".into(), provider: None };
+    let spec = NewSandbox { name: "repo".into(), image, cpu: 1.0, mem_mb: 512, network: "isolated".into(), provider: None, debug: false };
     let sb = sandbox::create(&db, &rt, &ns, spec).await.unwrap();
     sandbox::start(&db, &rt, &ns, &sb.id).await.unwrap();
     sandbox::deliver_secrets(&db, &vault, &rt, &ns, &sb.id).await.unwrap();

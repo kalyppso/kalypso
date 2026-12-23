@@ -36,6 +36,7 @@ const BUILT_IN: &[&str] = &[
     include_str!("playbooks/refactor.md"),
     include_str!("playbooks/pr-review.md"),
     include_str!("playbooks/research.md"),
+    include_str!("playbooks/debug.md"),
 ];
 const MAX_PLAYBOOK: usize = 40_000;
 const MAX_PHASES: usize = 12;
@@ -1535,7 +1536,7 @@ mod tests {
     fn the_built_in_playbooks_are_valid() {
         let all = list(&db(), "work").unwrap();
         let names: Vec<&str> = all.iter().map(|p| p.name.as_str()).collect();
-        assert_eq!(names, ["feature", "bugfix", "refactor", "pr-review", "research"]);
+        assert_eq!(names, ["feature", "bugfix", "refactor", "pr-review", "research", "debug"]);
         assert!(all.iter().all(|p| p.error.is_empty() && p.approved), "{all:?}");
     }
 

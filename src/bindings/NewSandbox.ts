@@ -4,4 +4,8 @@ export type NewSandbox = { name: string, image: string, cpu: number, mem_mb: num
 /**
  * Provider kind; the default provider when omitted.
  */
-provider?: string, };
+provider?: string, 
+/**
+ * Debug mode (see [`DEBUG_CAPS`]); Docker and Podman on this machine only.
+ */
+debug?: boolean, };
