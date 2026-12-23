@@ -1399,7 +1399,8 @@ fn command(app: &mut App, line: &str, tx: &mpsc::UnboundedSender<Msg>) -> bool {
                 Err(e) => app.toast(e.to_string(), true),
             }
         }
-        "new" => {
+        // Like /clear elsewhere: a fresh conversation, the old one kept in the history.
+        "new" | "clear" if !(head == "clear" && app.shell.open) => {
             let (st, ns, tx) = (app.state.clone(), app.ns.clone(), tx.clone());
             app.busy_ops += 1;
             tokio::spawn(async move {
@@ -1463,7 +1464,7 @@ fn command(app: &mut App, line: &str, tx: &mpsc::UnboundedSender<Msg>) -> bool {
                 app.toast("Nothing is running.".into(), false);
             }
         }
-        "clear" => app.shell.clear(),
+        "clear" if app.shell.open => app.shell.clear(),
         "plugins" => {
             let dir = app.dir.join("plugins");
             app.plugins = commands::plugins(&dir);

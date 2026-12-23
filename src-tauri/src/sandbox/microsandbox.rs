@@ -182,6 +182,14 @@ fn parse_name(name: &str) -> Option<(String, String)> {
 }
 
 /// The egress proxy's settings, pointed at its port on this machine instead of the relay.
+/// The gateway port a sandbox was made with, from `msb inspect`'s KALYPSO_GATEWAY_URL.
+fn baked_port(inspect: &str) -> Option<u16> {
+    let rest = &inspect[inspect.find("KALYPSO_GATEWAY_URL")?..];
+    let url = &rest[rest.find("http://")?..];
+    let port = &url[url.find(&format!("{HOST}:"))? + HOST.len() + 1..];
+    port[..port.find(|c: char| !c.is_ascii_digit()).unwrap_or(port.len())].parse().ok()
+}
+
 fn egress_env(id: &str, port: u16) -> Vec<(String, String)> {
     let relay = format!("@{}:{}", crate::egress::HOST, crate::egress::RELAY_PORT);
     crate::egress::sandbox_env(id)
@@ -423,6 +431,12 @@ impl SandboxProvider for MicrosandboxProvider {
         Ok(v["cpu_percent"].as_f64().zip(v["memory_bytes"].as_u64()).map(|(cpu_pct, mem_bytes)| SandboxStats { cpu_pct, mem_bytes }))
     }
 
+    async fn made_for_other_ports(&self, ns: &str, id: &str) -> bool {
+        let Some(port) = crate::gateway::sandbox_port() else { return false };
+        let Ok(out) = self.msb(&["inspect", &container_name(ns, id), "--format", "json"]).await else { return false };
+        baked_port(&out).is_some_and(|p| p != port)
+    }
+
     async fn address(&self, _: &str, _: &str) -> Result<Option<String>> {
         Ok(None)
     }
@@ -465,6 +479,13 @@ fn open_pty(rows: u16, cols: u16) -> Result<(OwnedFd, OwnedFd)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reads_the_gateway_port_a_sandbox_was_made_with() {
+        let j = r#"{"active_config":{"env":["A=1","KALYPSO_GATEWAY_URL=http://host.microsandbox.internal:47822","B=2"]}}"#;
+        assert_eq!(super::baked_port(j), Some(47822));
+        assert_eq!(super::baked_port(r#"{"env":[]}"#), None);
+    }
+
     use super::*;
     use crate::sandbox::{self as sb, Runtime};
     use crate::store::Db;

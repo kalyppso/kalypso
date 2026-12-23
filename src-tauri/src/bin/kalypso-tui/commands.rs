@@ -39,7 +39,7 @@ pub const COMMANDS: &[Cmd] = &[
     c("sh", "<command>", "run a shell command in the terminal box (or :!command)"),
     c("term", "", "show or hide the terminal box"),
     c("kill", "", "stop the command in the terminal box"),
-    c("clear", "", "clear the terminal box"),
+    c("clear", "", "a fresh conversation (the terminal box, when it is open)"),
     c("plugins", "", "list plugins and where to add them"),
     c("settings", "", "kalypso's and this app's settings (or , in normal mode)"),
     c("help", "", "every key and command"),
