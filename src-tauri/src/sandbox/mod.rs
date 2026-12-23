@@ -505,10 +505,24 @@ pub async fn set_network(db: &Db, rt: &Runtime, ns: &str, id: &str, network: &st
     if !provider_for(rt, &rec)?.info().network_modes.iter().any(|m| m == network) {
         return Err(KalypsoError::Invalid(format!("{} can't have a {network} network", rec.runtime)));
     }
-    db.with(|c| Ok(c.execute("UPDATE sandboxes SET network = ?2 WHERE id = ?1", (id, network))?))?;
-    rebuild(db, rt, ns, id).await.inspect_err(|_| {
-        let _ = db.with(|c| Ok(c.execute("UPDATE sandboxes SET network = ?2 WHERE id = ?1", (id, &rec.network))?));
-    })
+    let set = |n: &str| db.with(|c| Ok(c.execute("UPDATE sandboxes SET network = ?2 WHERE id = ?1", (id, n))?));
+    set(network)?;
+    remake(db, rt, ns, id, || set(&rec.network).map(drop)).await
+}
+
+/// Make a sandbox again with its changed settings; if that fails (an image that can't be pulled),
+/// put the old settings back and make it again with them, so the sandbox isn't left gone.
+async fn remake(db: &Db, rt: &Runtime, ns: &str, id: &str, restore: impl Fn() -> Result<()>) -> Result<SandboxRecord> {
+    match rebuild(db, rt, ns, id).await {
+        Ok(rec) => Ok(rec),
+        Err(e) => {
+            restore()?;
+            match rebuild(db, rt, ns, id).await {
+                Ok(_) => Err(KalypsoError::Runtime(format!("{e}; it was made again as it was"))),
+                Err(again) => Err(KalypsoError::Runtime(format!("{e}; making it again as it was failed too: {again}"))),
+            }
+        }
+    }
 }
 
 /// Change a sandbox's toolset: its profile and that profile's image. It is made again: /work is lost.
@@ -523,9 +537,7 @@ pub async fn set_profile(db: &Db, rt: &Runtime, ns: &str, id: &str, profile: Pro
     };
     set(profile, profile.image())?;
     db.audit(Some(ns), "user", "sandbox.profile", &format!("{} {}", rec.name, profile.as_str()))?;
-    rebuild(db, rt, ns, id).await.inspect_err(|_| {
-        let _ = set(rec.profile, &rec.image);
-    })
+    remake(db, rt, ns, id, || set(rec.profile, &rec.image).map(drop)).await
 }
 
 pub async fn rebuild(db: &Db, rt: &Runtime, ns: &str, id: &str) -> Result<SandboxRecord> {
@@ -890,7 +902,10 @@ pub(crate) mod tests {
         async fn teardown_namespace(&self, _: &str) -> Result<()> {
             Ok(())
         }
-        async fn create(&self, _: &str, id: &str, _: &NewSandbox) -> Result<String> {
+        async fn create(&self, _: &str, id: &str, spec: &NewSandbox) -> Result<String> {
+            if spec.image.contains("unpullable") {
+                return Err(KalypsoError::Runtime("can't pull".into()));
+            }
             self.boxes.lock().unwrap().insert(id.into(), "stopped");
             Ok(format!("fake-{id}"))
         }
@@ -998,6 +1013,17 @@ pub(crate) mod tests {
         // A network the provider can't give is refused, and the sandbox keeps its own.
         assert_eq!(set_network(&db, &rt, "lab", &b.id, "internet").await.unwrap_err().code(), "invalid");
         assert_eq!(get(&db, "lab", &b.id).unwrap().network, "isolated");
+
+        // A failed remake leaves the sandbox made again as it was, not gone.
+        db.with(|c| Ok(c.execute("UPDATE sandboxes SET image = 'x/unpullable' WHERE id = ?1", [&b.id])?)).unwrap();
+        fake.boxes.lock().unwrap().clear();
+        let err = remake(&db, &rt, "lab", &b.id, || {
+            db.with(|c| Ok(c.execute("UPDATE sandboxes SET image = 'x/ok' WHERE id = ?1", [&b.id])?)).map(drop)
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("made again as it was"), "{err}");
+        assert!(fake.boxes.lock().unwrap().contains_key(&b.id));
     }
 
     #[tokio::test]
