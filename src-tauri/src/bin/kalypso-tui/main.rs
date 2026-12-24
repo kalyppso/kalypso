@@ -48,7 +48,9 @@ use pages::{Ask, Op, Out};
 use theme::*;
 
 pub const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-const PAGES: [&str; 10] = ["Chat", "Crew", "Board", "Playbooks", "Inbox", "Sandboxes", "Spend", "Proofs", "Models", "Vault"];
+const PAGES: [&str; 11] = ["Chat", "Crew", "Board", "Playbooks", "Inbox", "Sandboxes", "Spend", "Proofs", "Models", "Vault", "Servers"];
+/// After Vault, with no number key: H/L, a click or :servers.
+const SERVERS: usize = 10;
 const PROOFS: usize = 7;
 /// The sidebar's width, its edge included, for a terminal `width` wide: narrower on medium
 /// terminals, and none on narrow ones (pages still open with their number keys).
@@ -66,12 +68,14 @@ fn sidebar(width: u16) -> u16 {
 }
 /// The first page's row in the sidebar.
 const NAV_TOP: u16 = 3;
-const ICONS: [&str; 10] = ["✻", "◉", "▦", "⟳", "◐", "⎔", "$", "✓", "◇", "⚿"];
+const ICONS: [&str; 11] = ["✻", "◉", "▦", "⟳", "◐", "⎔", "$", "✓", "◇", "⚿", "⌂"];
 const MODELS: usize = 8;
 const VAULT: usize = 9;
 const INBOX: usize = 4;
 
 pub enum Msg {
+    /// A picture taken from the clipboard and saved, or why there was none.
+    Image(Result<PathBuf, String>),
     /// Text pasted into the terminal (ctrl-v), whole.
     Paste(String),
     /// The terminal box now runs in this agent's sandbox.
@@ -151,6 +155,7 @@ struct App {
     spend: pages::Spend,
     proofs: pages::Proofs,
     vault: pages::Vault,
+    servers: pages::Servers,
     /// An agent's questions, as a form, while one waits for you.
     form: Option<form::Form>,
     models: pages::Models,
@@ -203,6 +208,7 @@ impl App {
             spend: Default::default(),
             proofs: Default::default(),
             vault: Default::default(),
+            servers: Default::default(),
             form: None,
             models: Default::default(),
             last_page: 0,
@@ -335,6 +341,7 @@ impl App {
             PROOFS => self.proofs.load(&st, &ns),
             MODELS => self.models.load(&st, &ns),
             VAULT => self.vault.load(&st, &ns),
+            SERVERS => self.servers.load(&st, &ns),
             _ => Ok(()),
         };
         if let Err(e) = loaded {
@@ -378,6 +385,7 @@ impl App {
             6 => self.spend.draw(f, body),
             PROOFS => self.proofs.draw(f, body),
             VAULT => self.vault.draw(f, body),
+            SERVERS => self.servers.draw(f, body),
             _ => self.models.draw(f, body),
         }
         if self.shell.open {
@@ -508,6 +516,7 @@ impl App {
                 }
                 PROOFS if !self.proofs.is_empty() => dim(self.proofs.len().to_string()),
                 VAULT if self.vault.len() > 0 => dim(self.vault.len().to_string()),
+                SERVERS if self.servers.len() > 0 => dim(self.servers.len().to_string()),
                 _ => Span::from(""),
             };
             let (bar, icon, name) = if open {
@@ -525,7 +534,7 @@ impl App {
             let mut row = label;
             row.push(Span::from(" ".repeat(pad)));
             row.push(count);
-            row.push(Span::styled(format!(" {}", (i + 1) % 10), Style::new().fg(t.faint)));
+            row.push(Span::styled(if i < 10 { format!(" {}", (i + 1) % 10) } else { "  ".into() }, Style::new().fg(t.faint)));
             let line = Line::from(row);
             lines.push(if open { line.style(Style::new().bg(t.raised)) } else { line });
         }
@@ -624,6 +633,7 @@ impl App {
             PROOFS => vec![("j/k", "pick"), ("enter", "open"), ("h", "up"), ("J/K", "scroll"), ("f", "full width"), ("a", "older")],
             MODELS => self.models.hints(),
             VAULT => vec![("j/k", "pick"), ("n", "add"), ("X X", "delete")],
+            SERVERS => vec![("j/k", "pick"), ("c", "check"), ("i", "import ~/.ssh/config"), ("T", "trust new key"), ("X X", "remove")],
             _ => vec![],
         };
         k.extend([("H/L", "page"), (":", "command"), ("!", "shell"), ("ctrl-t", "terminal")]);
@@ -874,6 +884,17 @@ async fn run(
             }
             // Typed into whatever has the keys, one character at a time; line breaks become
             // spaces so a paste never sends before you press enter.
+            Msg::Image(Ok(path)) => {
+                app.chat.images.push(path);
+                let n = app.chat.images.len();
+                let c = &mut app.chat.input;
+                if !c.is_empty() && !c.ends_with(' ') {
+                    c.push(' ');
+                }
+                c.push_str(&format!("[image {n}] "));
+                (app.page, app.mode) = (0, Mode::Insert);
+            }
+            Msg::Image(Err(e)) => app.toast(e, true),
             Msg::Paste(text) => {
                 // Not typing anywhere: a paste is for the chat, as a message.
                 if matches!(app.mode, Mode::Normal) && app.overlay.is_none() {
@@ -1294,6 +1315,15 @@ fn insert_key(app: &mut App, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) -> bo
             }
             send_now(app, text, tx);
         }
+        // A picture on the clipboard (a screenshot): Alt+V as in Claude Code, or Ctrl+V when the
+        // terminal passes it on because there's no text to paste.
+        KeyCode::Char('v') if ctrl || k.modifiers.contains(KeyModifiers::ALT) => {
+            let (dir, tx) = (data_dir().join("pastes"), tx.clone());
+            tokio::task::spawn_blocking(move || {
+                let _ = tx.send(Msg::Image(clipboard_image(&dir)));
+            });
+            app.toast("Taking the picture from the clipboard…".into(), false);
+        }
         KeyCode::Char(n @ '1'..='4') if c.input.is_empty() && c.lines.is_empty() && c.pending.is_none() => {
             c.input = STARTERS[n as usize - '1' as usize].to_string();
         }
@@ -1347,6 +1377,7 @@ fn normal_key(app: &mut App, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) -> bo
                 PROOFS => app.proofs.key(&k),
                 MODELS => app.models.key(&k),
                 VAULT => app.vault.key(&k),
+                SERVERS => app.servers.key(&k),
                 _ => Out::None,
             };
             act(app, out, tx);
@@ -1501,6 +1532,7 @@ fn mouse(app: &mut App, m: MouseEvent, area: Rect, tx: &mpsc::UnboundedSender<Ms
                 PROOFS => app.proofs.click(row),
                 MODELS => app.models.click(row),
                 VAULT => app.vault.click(row),
+                SERVERS => app.servers.click(row),
                 _ => {}
             }
             false
@@ -1755,6 +1787,51 @@ fn spawn_op(app: &mut App, op: Op, tx: &mpsc::UnboundedSender<Msg>) {
                     ipc::secret_delete(c(), ns, id).await?;
                     format!("{key} deleted")
                 }
+                Op::ServerCheck { id } => {
+                    let s = ipc::server_check(c(), ns, id).await?;
+                    match s.status.as_str() {
+                        "up" => format!("{} is up ({} ms)", s.name, s.latency_ms.unwrap_or(0)),
+                        _ => format!("{}: {} {}", s.name, s.status.replace('_', " "), s.reason),
+                    }
+                }
+                Op::ServerTrust { id } => format!("{}: new host key trusted", ipc::server_trust_key(c(), ns, id).await?.name),
+                Op::ServerDelete { id, name } => {
+                    ipc::server_delete(c(), ns, id)?;
+                    format!("{name} removed")
+                }
+                Op::ServerImport => {
+                    let have: Vec<String> = ipc::server_list(c(), ns.clone())?.into_iter().map(|s| s.name).collect();
+                    let (mut added, mut skipped) = (0, Vec::new());
+                    for h in ipc::server_import_ssh_config()? {
+                        // A key file is needed to reach it; a jump host would have to be added first.
+                        let (Some(key), None) = (h.identity_file.clone(), h.via.clone()) else {
+                            skipped.push(h.name);
+                            continue;
+                        };
+                        if have.contains(&h.name) {
+                            continue;
+                        }
+                        let input = kalypso_lib::servers::ServerInput {
+                            name: h.name.clone(),
+                            host: h.host,
+                            port: Some(h.port),
+                            user: h.user,
+                            auth: "key".into(),
+                            secret: Some(ipc::server_read_key(key)?),
+                            ..Default::default()
+                        };
+                        ipc::server_save(c(), ns.clone(), input).await?;
+                        added += 1;
+                    }
+                    match skipped.len() {
+                        0 => format!("Added {added} from ~/.ssh/config; c checks one"),
+                        _ => format!(
+                            "Added {added}; skipped {} with no key file or behind a jump host: {}",
+                            skipped.len(),
+                            skipped.join(", ")
+                        ),
+                    }
+                }
                 Op::Sandbox { id, start } => {
                     let b = if start { ipc::sandbox_start(c(), ns, id).await? } else { ipc::sandbox_stop(c(), ns, id).await? };
                     format!("{}: {}", b.name, b.status)
@@ -1805,6 +1882,11 @@ fn spawn_op(app: &mut App, op: Op, tx: &mpsc::UnboundedSender<Msg>) {
 /// Send a chat message now, to kalypso or the agent chat talks to.
 fn send_now(app: &mut App, text: String, tx: &mpsc::UnboundedSender<Msg>) {
     let c = &mut app.chat;
+    // `[image N]` becomes the saved picture's path, which `attach` puts in the sandbox.
+    let mut text = text;
+    for (i, p) in c.images.iter().enumerate() {
+        text = text.replace(&format!("[image {}]", i + 1), &p.display().to_string());
+    }
     (c.back, c.busy, c.pending, c.since) = (0, true, Some(text.clone()), Some(Instant::now()));
     let (state, ns, tx) = (app.state.clone(), app.ns.clone(), tx.clone());
     let to = c.with.is_some().then(|| c.master.clone()).flatten();
@@ -1922,6 +2004,37 @@ fn local_files(text: &str) -> Vec<(String, PathBuf)> {
         }
     }
     out
+}
+
+/// The picture on the clipboard, saved as a PNG in `dir`. On WSL it's Windows' clipboard,
+/// read through PowerShell; elsewhere wl-paste, xclip or pngpaste, whichever is installed.
+fn clipboard_image(dir: &std::path::Path) -> Result<PathBuf, String> {
+    use std::process::Command;
+    let none = "No picture on the clipboard: copy one (a screenshot, Win+Shift+S) and press Alt+V".to_string();
+    let bytes = if Command::new("powershell.exe").arg("-?").output().is_ok() {
+        let ps = "Add-Type -AssemblyName System.Windows.Forms; $i=[System.Windows.Forms.Clipboard]::GetImage(); \
+                  if ($i) { $p=Join-Path $env:TEMP 'kalypso-paste.png'; $i.Save($p,[System.Drawing.Imaging.ImageFormat]::Png); $p }";
+        let out = Command::new("powershell.exe").args(["-NoProfile", "-STA", "-Command", ps]).output().map_err(|e| e.to_string())?;
+        let win = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if win.is_empty() {
+            return Err(none);
+        }
+        let unix = Command::new("wslpath").args(["-u", &win]).output().map_err(|e| e.to_string())?;
+        std::fs::read(String::from_utf8_lossy(&unix.stdout).trim()).map_err(|e| e.to_string())?
+    } else {
+        let tries: [&[&str]; 3] =
+            [&["wl-paste", "--type", "image/png"], &["xclip", "-selection", "clipboard", "-t", "image/png", "-o"], &["pngpaste", "-"]];
+        tries
+            .iter()
+            .find_map(|c| Command::new(c[0]).args(&c[1..]).output().ok().filter(|o| o.status.success() && !o.stdout.is_empty()))
+            .map(|o| o.stdout)
+            .ok_or(none)?
+    };
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let path = dir.join(format!("paste-{at}.png"));
+    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    Ok(path)
 }
 
 fn env(key: &str) -> Option<String> {

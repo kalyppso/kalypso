@@ -92,6 +92,18 @@ pub enum Op {
         id: String,
         key: String,
     },
+    ServerCheck {
+        id: String,
+    },
+    ServerTrust {
+        id: String,
+    },
+    ServerDelete {
+        id: String,
+        name: String,
+    },
+    /// Add the hosts in ~/.ssh/config that name a key file.
+    ServerImport,
     SandboxRebuild {
         id: String,
     },
@@ -922,6 +934,114 @@ impl Vault {
         .header(Row::new(vec!["", "name", "scope", "value", "changed"]).style(Style::new().fg(t.dim)).bottom_margin(1))
         .block(panel(&format!("Vault · {}", self.list.len()), true));
         f.render_widget(table, area);
+    }
+}
+
+/// Servers: the machines agents may reach over SSH, checked by KALYPSO.
+#[derive(Default)]
+pub struct Servers {
+    list: Vec<kalypso_lib::servers::Server>,
+    sel: usize,
+    /// The server `X` was pressed on once; a second `X` deletes it.
+    armed: Option<String>,
+}
+
+impl Servers {
+    pub fn load(&mut self, st: &AppState, ns: &str) -> Res<()> {
+        self.list = ipc::server_list(Core(st), ns.into())?;
+        self.sel = self.sel.min(self.list.len().saturating_sub(1));
+        Ok(())
+    }
+
+    pub fn len(&self) -> usize {
+        self.list.len()
+    }
+
+    pub fn click(&mut self, row: usize) {
+        if row >= 3 && row - 3 < self.list.len() {
+            self.sel = row - 3;
+        }
+    }
+
+    pub fn key(&mut self, k: &KeyEvent) -> Out {
+        if up_down(k, &mut self.sel, self.list.len()) {
+            self.armed = None;
+            return Out::None;
+        }
+        let s = self.list.get(self.sel);
+        match (k.code, s) {
+            (KeyCode::Char('i'), _) => Out::Op(Op::ServerImport),
+            (KeyCode::Char('c') | KeyCode::Enter, Some(s)) => Out::Op(Op::ServerCheck { id: s.id.clone() }),
+            (KeyCode::Char('T'), Some(s)) if s.status == "host_key_changed" => Out::Op(Op::ServerTrust { id: s.id.clone() }),
+            (KeyCode::Char('X'), Some(s)) if self.armed.as_deref() == Some(s.id.as_str()) => {
+                self.armed = None;
+                Out::Op(Op::ServerDelete { id: s.id.clone(), name: s.name.clone() })
+            }
+            (KeyCode::Char('X'), Some(s)) => {
+                self.armed = Some(s.id.clone());
+                Out::Toast(format!("X again to remove {}", s.name))
+            }
+            _ => Out::None,
+        }
+    }
+
+    pub fn draw(&self, f: &mut ratatui::Frame, area: Rect) {
+        if self.list.is_empty() {
+            return empty(
+                f,
+                area,
+                "No servers yet",
+                "Press i to add the hosts in your ~/.ssh/config. Agents reach them through KALYPSO, never with the key.",
+            );
+        }
+        let t = th();
+        let rows = self.list.iter().enumerate().map(|(i, s)| {
+            let picked = i == self.sel;
+            let (mark, color, what) = match s.status.as_str() {
+                "up" => ("●", t.green, "up".to_string()),
+                "down" => ("●", t.red, "down".to_string()),
+                "host_key_changed" => ("!", t.yellow, "key changed (T)".to_string()),
+                _ => ("○", t.faint, "not checked".to_string()),
+            };
+            let port = if s.port == 22 { String::new() } else { format!(":{}", s.port) };
+            let system = [s.os.as_str(), s.arch.as_str()].iter().filter(|x| !x.is_empty()).copied().collect::<Vec<_>>().join(" · ");
+            Row::new(vec![
+                Cell::from(if picked { "▌" } else { " " }).style(Style::new().fg(t.accent)),
+                Cell::from(s.name.clone()).style(if picked { Style::new().fg(t.accent).bold() } else { Style::new() }),
+                Cell::from(Line::from(vec![
+                    Span::styled(format!("{mark} "), Style::new().fg(color)),
+                    Span::styled(what, Style::new().fg(color)),
+                ])),
+                Cell::from(dim(format!("{}@{}{port}", s.user, s.host))),
+                Cell::from(dim(system)),
+                Cell::from(dim(s.engines.join(" "))),
+                Cell::from(dim(s.latency_ms.map(|m| format!("{m} ms")).unwrap_or_default())),
+            ])
+        });
+        let table = Table::new(
+            rows,
+            [
+                Constraint::Length(1),
+                Constraint::Min(14),
+                Constraint::Length(17),
+                Constraint::Min(24),
+                Constraint::Length(22),
+                Constraint::Length(14),
+                Constraint::Length(7),
+            ],
+        )
+        .header(Row::new(vec!["", "name", "status", "address", "system", "engines", "ping"]).style(Style::new().fg(t.dim)).bottom_margin(1))
+        .column_spacing(2)
+        .block(panel(&format!("Servers · {}", self.list.len()), true));
+        f.render_widget(table, area);
+        // Why a server is down, under the table.
+        if let Some(s) = self.list.get(self.sel).filter(|s| !s.reason.is_empty()) {
+            let y = area.y + 4 + self.list.len() as u16 + 1;
+            if y + 1 < area.bottom() {
+                let line = Rect { x: area.x + 3, y, width: area.width.saturating_sub(6), height: 1 };
+                f.render_widget(Paragraph::new(dim(format!("{}: {}", s.name, s.reason))), line);
+            }
+        }
     }
 }
 
