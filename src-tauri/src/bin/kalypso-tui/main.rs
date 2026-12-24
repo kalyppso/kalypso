@@ -745,6 +745,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
             let msg = match event::read() {
+                // Keys already queued behind this one came faster than anyone types: a paste
+                // from a terminal without bracketed paste. Its line breaks mustn't send.
+                Ok(Event::Key(k)) if k.kind == KeyEventKind::Press && event::poll(Duration::ZERO).unwrap_or(false) => {
+                    let (text, rest) = burst(k);
+                    let msgs =
+                        if text.contains('\n') { vec![Msg::Paste(text)] } else { text.chars().map(|c| Msg::Key(typed(c))).collect() };
+                    if msgs.into_iter().chain(rest.map(Msg::Key)).any(|m| tx.send(m).is_err()) {
+                        return;
+                    }
+                    continue;
+                }
                 Ok(Event::Key(k)) if k.kind == KeyEventKind::Press => Msg::Key(k),
                 Ok(Event::Resize(..)) => Msg::Redraw,
                 Ok(Event::Paste(text)) => Msg::Paste(text),
@@ -2016,6 +2027,42 @@ fn local_files(text: &str) -> Vec<(String, PathBuf)> {
         }
     }
     out
+}
+
+/// The key as a character of pasted text, or None for keys a paste doesn't hold.
+fn pasted(k: &KeyEvent) -> Option<char> {
+    match k.code {
+        KeyCode::Enter => Some('\n'),
+        KeyCode::Tab => Some('\t'),
+        KeyCode::Char(c) if !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => Some(c),
+        _ => None,
+    }
+}
+
+fn typed(c: char) -> KeyEvent {
+    match c {
+        '\n' => KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        '\t' => KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+        c => KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+    }
+}
+
+/// Reads the keys queued right behind `first` as text; stops at the first that isn't text,
+/// which comes back as `rest`.
+fn burst(first: KeyEvent) -> (String, Option<KeyEvent>) {
+    let Some(c) = pasted(&first) else { return (String::new(), Some(first)) };
+    let mut text = String::from(c);
+    while event::poll(Duration::from_millis(2)).unwrap_or(false) {
+        match event::read() {
+            Ok(Event::Key(k)) if k.kind != KeyEventKind::Press => {}
+            Ok(Event::Key(k)) => match pasted(&k) {
+                Some(c) => text.push(c),
+                None => return (text, Some(k)),
+            },
+            _ => {}
+        }
+    }
+    (text, None)
 }
 
 /// The picture on the clipboard, saved as a PNG in `dir`. On WSL it's Windows' clipboard,

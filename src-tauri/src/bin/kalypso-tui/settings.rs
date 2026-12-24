@@ -43,15 +43,7 @@ struct Saved {
 
 impl Default for Saved {
     fn default() -> Self {
-        Saved {
-            tips: true,
-            quotes: true,
-            reduce_motion: false,
-            ask_to_leave: true,
-            sidebar: 0,
-            clicks: true,
-            start_sandboxes: false,
-        }
+        Saved { tips: true, quotes: true, reduce_motion: false, ask_to_leave: true, sidebar: 0, clicks: true, start_sandboxes: false }
     }
 }
 
