@@ -220,7 +220,7 @@ impl Crew {
             KeyCode::Char('p') if live => "pause",
             KeyCode::Char('t') if !a.master => return Out::Ask(Ask::NewTask { agent: a.id.clone() }),
             KeyCode::Char('m') => return Out::AgentModel(a.id.clone()),
-            KeyCode::Char('c') if !a.master => return Out::ChatWith(a.id.clone()),
+            KeyCode::Enter | KeyCode::Char('c') if !a.master => return Out::ChatWith(a.id.clone()),
             KeyCode::Char('r') => "restart",
             _ => return Out::None,
         };
@@ -320,12 +320,12 @@ impl Board {
                     None => Out::Toast("Add an agent first: tasks go to a crew member.".into()),
                 }
             }
-            KeyCode::Char('a') => {
+            KeyCode::Char('y' | 'a') => {
                 if let Some(t) = self.selected().filter(|t| t.status == "review") {
                     return Out::Op(Op::TaskReview { id: t.id.clone(), approve: true, note: String::new() });
                 }
             }
-            KeyCode::Char('r') => {
+            KeyCode::Char('x' | 'r') => {
                 if let Some(t) = self.selected().filter(|t| t.status == "review") {
                     return Out::Ask(Ask::SendBack { id: t.id.clone() });
                 }
@@ -394,7 +394,7 @@ impl Board {
     pub fn hints(&self) -> Vec<(&'static str, &'static str)> {
         let mut k = vec![("←→↑↓", "move"), ("n", "new task")];
         if self.selected().is_some_and(|t| t.status == "review") {
-            k.extend([("a", "approve"), ("r", "send back")]);
+            k.extend([("y", "approve"), ("x", "send back")]);
         }
         k
     }
@@ -452,9 +452,9 @@ impl Playbooks {
             KeyCode::Enter | KeyCode::Char('r') if !b.error.is_empty() => {
                 Out::Toast(format!("{} can't run: {}", b.name, short(&b.error, 80)))
             }
-            KeyCode::Enter | KeyCode::Char('r') if !b.approved => Out::Toast("Read it, then press A to approve this version first.".into()),
+            KeyCode::Enter | KeyCode::Char('r') if !b.approved => Out::Toast("Read it, then press y to approve this version first.".into()),
             KeyCode::Enter | KeyCode::Char('r') => Out::Ask(Ask::RunPlaybook { source: b.source.clone(), name: b.name.clone() }),
-            KeyCode::Char('A') => match ipc::playbook_approve(Core(st), ns.into(), b.source.clone(), b.content.clone()) {
+            KeyCode::Char('y' | 'A') => match ipc::playbook_approve(Core(st), ns.into(), b.source.clone(), b.content.clone()) {
                 Ok(p) => {
                     let name = p.name.clone();
                     self.books[self.sel] = p;
@@ -670,10 +670,10 @@ impl Sandboxes {
         let pick = |k: &'static str, what: &'static str, again: &'static str| (k, if k == armed { again } else { what });
         vec![
             ("j/k", "pick"),
-            ("o", "open shell"),
+            ("enter", "shell"),
             ("s", "start/stop"),
             pick("R", "make again", "›again to make it again"),
-            pick("n", "internet", "›again to change internet"),
+            pick("i", "internet", "›again to change internet"),
             pick("t", "tools", "›again to change tools"),
         ]
     }
@@ -687,11 +687,11 @@ impl Sandboxes {
             (KeyCode::Char('s'), Some(b)) => Out::Op(Op::Sandbox { id: b.id.clone(), start: b.status != "running" }),
             (KeyCode::Char('o') | KeyCode::Enter, Some(b)) => Out::SandboxShell { id: b.id.clone(), start: b.status != "running" },
             // Both make the sandbox again, so each asks for a second press; armed is "key:id".
-            (KeyCode::Char(c @ ('R' | 'n' | 't')), Some(b)) if self.armed.as_deref() == Some(format!("{c}:{}", b.id).as_str()) => {
+            (KeyCode::Char(c @ ('R' | 'i' | 't')), Some(b)) if self.armed.as_deref() == Some(format!("{c}:{}", b.id).as_str()) => {
                 self.armed = None;
                 match c {
                     'R' => Out::Op(Op::SandboxRebuild { id: b.id.clone() }),
-                    'n' => Out::Op(Op::SandboxNetwork { id: b.id.clone(), network: flip(&b.network).into() }),
+                    'i' => Out::Op(Op::SandboxNetwork { id: b.id.clone(), network: flip(&b.network).into() }),
                     _ => Out::Op(Op::SandboxProfile { id: b.id.clone(), profile: next_tools(b.profile) }),
                 }
             }
@@ -699,9 +699,9 @@ impl Sandboxes {
                 self.armed = Some(format!("R:{}", b.id));
                 Out::Toast(format!("R again to make {} again: its files, /work included, are lost", b.name))
             }
-            (KeyCode::Char('n'), Some(b)) => {
-                self.armed = Some(format!("n:{}", b.id));
-                Out::Toast(format!("n again to make {} again with internet {}: /work is lost", b.name, net_label(flip(&b.network))))
+            (KeyCode::Char('i'), Some(b)) => {
+                self.armed = Some(format!("i:{}", b.id));
+                Out::Toast(format!("i again to make {} again with internet {}: /work is lost", b.name, net_label(flip(&b.network))))
             }
             (KeyCode::Char('t'), Some(b)) => {
                 self.armed = Some(format!("t:{}", b.id));
@@ -892,14 +892,14 @@ impl Vault {
         }
         match k.code {
             KeyCode::Char('n') => Out::Ask(Ask::SecretName),
-            KeyCode::Char('X') => match self.list.get(self.sel) {
+            KeyCode::Char('d' | 'X') => match self.list.get(self.sel) {
                 Some(s) if self.armed.as_deref() == Some(s.id.as_str()) => {
                     self.armed = None;
                     Out::Op(Op::SecretDelete { id: s.id.clone(), key: s.key.clone() })
                 }
                 Some(s) => {
                     self.armed = Some(s.id.clone());
-                    Out::Toast(format!("X again to delete {}", s.key))
+                    Out::Toast(format!("d again to delete {}", s.key))
                 }
                 None => Out::None,
             },
@@ -970,16 +970,16 @@ impl Servers {
         }
         let s = self.list.get(self.sel);
         match (k.code, s) {
-            (KeyCode::Char('i'), _) => Out::Op(Op::ServerImport),
-            (KeyCode::Char('c') | KeyCode::Enter, Some(s)) => Out::Op(Op::ServerCheck { id: s.id.clone() }),
+            (KeyCode::Char('n'), _) => Out::Op(Op::ServerImport),
+            (KeyCode::Char('r' | 'c') | KeyCode::Enter, Some(s)) => Out::Op(Op::ServerCheck { id: s.id.clone() }),
             (KeyCode::Char('T'), Some(s)) if s.status == "host_key_changed" => Out::Op(Op::ServerTrust { id: s.id.clone() }),
-            (KeyCode::Char('X'), Some(s)) if self.armed.as_deref() == Some(s.id.as_str()) => {
+            (KeyCode::Char('d' | 'X'), Some(s)) if self.armed.as_deref() == Some(s.id.as_str()) => {
                 self.armed = None;
                 Out::Op(Op::ServerDelete { id: s.id.clone(), name: s.name.clone() })
             }
-            (KeyCode::Char('X'), Some(s)) => {
+            (KeyCode::Char('d' | 'X'), Some(s)) => {
                 self.armed = Some(s.id.clone());
-                Out::Toast(format!("X again to remove {}", s.name))
+                Out::Toast(format!("d again to remove {}", s.name))
             }
             _ => Out::None,
         }
@@ -991,7 +991,7 @@ impl Servers {
                 f,
                 area,
                 "No servers yet",
-                "Press i to add the hosts in your ~/.ssh/config. Agents reach them through KALYPSO, never with the key.",
+                "Press n to add the hosts in your ~/.ssh/config. Agents reach them through KALYPSO, never with the key.",
             );
         }
         let t = th();
@@ -1470,6 +1470,8 @@ pub struct Models {
     msel: usize,
     /// kalypso's model now.
     pub current: String,
+    /// The provider `d` was pressed on once; a second `d` removes its key.
+    armed: Option<String>,
 }
 
 impl Models {
@@ -1522,8 +1524,15 @@ impl Models {
             return Out::None;
         }
         match k.code {
-            KeyCode::Char('K') | KeyCode::Char('c') => Out::Ask(Ask::ProviderKey { id: p.id.clone(), name: p.name.clone() }),
-            KeyCode::Char('X') if p.connected => Out::Op(Op::ProviderRemove { id: p.id.clone() }),
+            KeyCode::Char('n' | 'K' | 'c') => Out::Ask(Ask::ProviderKey { id: p.id.clone(), name: p.name.clone() }),
+            KeyCode::Char('d' | 'X') if p.connected && self.armed.as_deref() == Some(p.id.as_str()) => {
+                self.armed = None;
+                Out::Op(Op::ProviderRemove { id: p.id.clone() })
+            }
+            KeyCode::Char('d' | 'X') if p.connected => {
+                self.armed = Some(p.id.clone());
+                Out::Toast(format!("d again to remove the {} key", p.name))
+            }
             KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter if p.connected || !p.needs_key => {
                 if models.is_empty() {
                     return Out::Models(p.id.clone());
@@ -1540,7 +1549,7 @@ impl Models {
         if self.inside {
             return vec![("j/k", "pick"), ("u", "use for kalypso"), ("h", "back")];
         }
-        vec![("j/k", "pick"), ("enter", "models"), ("c", "connect key"), ("X", "remove key")]
+        vec![("j/k", "pick"), ("enter", "models"), ("n", "add key"), ("d d", "remove key")]
     }
 
     pub fn draw(&self, f: &mut ratatui::Frame, area: Rect) {
@@ -1576,7 +1585,7 @@ impl Models {
         lines.push(if p.connected {
             Line::from(Span::styled("● connected", Style::new().fg(t.green)))
         } else if p.needs_key {
-            Line::from(vec![Span::styled("○ not connected", Style::new().fg(t.dim)), dim("  press c to paste a key")])
+            Line::from(vec![Span::styled("○ not connected", Style::new().fg(t.dim)), dim("  press n to paste a key")])
         } else {
             Line::from(Span::styled("○ needs no key: enter lists its models", Style::new().fg(t.dim)))
         });

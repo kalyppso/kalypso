@@ -625,15 +625,25 @@ impl App {
         }
         let mut k = match self.page {
             0 => vec![("i", "write"), ("j/k", "scroll"), ("G", "latest")],
-            1 => vec![("j/k", "pick"), ("c", "chat"), ("s", "start/stop"), ("r", "restart"), ("p", "pause"), ("t", "task"), ("m", "model")],
+            1 => vec![
+                ("j/k", "pick"),
+                ("enter", "chat"),
+                ("s", "start/stop"),
+                ("r", "restart"),
+                ("p", "pause"),
+                ("t", "task"),
+                ("m", "model"),
+            ],
             2 => self.board.hints(),
-            3 => vec![("j/k", "pick"), ("r", "run"), ("A", "approve"), ("x", "stop")],
+            3 => vec![("j/k", "pick"), ("enter", "run"), ("y", "approve"), ("x", "stop")],
             4 => vec![("j/k", "pick"), ("y/n", "approve/deny"), ("m", "read")],
             5 => self.boxes.hints(),
             PROOFS => vec![("j/k", "pick"), ("enter", "open"), ("h", "up"), ("J/K", "scroll"), ("f", "full width"), ("a", "older")],
             MODELS => self.models.hints(),
-            VAULT => vec![("j/k", "pick"), ("n", "add"), ("X X", "delete")],
-            SERVERS => vec![("j/k", "pick"), ("c", "check"), ("i", "import ~/.ssh/config"), ("T", "trust new key"), ("X X", "remove")],
+            VAULT => vec![("j/k", "pick"), ("n", "add"), ("d d", "delete")],
+            SERVERS => {
+                vec![("j/k", "pick"), ("enter", "check"), ("n", "add from ~/.ssh/config"), ("T", "trust new key"), ("d d", "remove")]
+            }
             _ => vec![],
         };
         k.extend([("H/L", "page"), (":", "command"), ("!", "shell"), ("ctrl-t", "terminal")]);
@@ -650,6 +660,8 @@ fn help(f: &mut ratatui::Frame, plugins: &[String]) {
         (":", "command line · tab completes · ↑↓ history"),
         ("!", "shell command in the terminal box · ctrl-t shows it"),
         ("ctrl-y ctrl-n", "approve / deny the oldest waiting call"),
+        ("", ""),
+        ("on every page", "enter open · n new · d d delete · s start/stop · r restart/run · y approve · x reject/stop · esc h back"),
         ("ctrl-p", "switch namespace"),
         ("ctrl-c ctrl-d", "ctrl-c stops what runs (a command, kalypso); then either leaves, after asking"),
     ];
@@ -1461,7 +1473,7 @@ fn pick_model(app: &mut App, cmd: &'static str, tx: &mpsc::UnboundedSender<Msg>)
     if missing.is_empty() {
         if app.models.names().is_empty() {
             app.page = MODELS;
-            return app.toast("No provider is connected yet: pick one here and press c to add its key.".into(), true);
+            return app.toast("No provider is connected yet: pick one here and press n to add its key.".into(), true);
         }
         return pick(app, cmd);
     }
