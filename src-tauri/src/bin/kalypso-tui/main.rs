@@ -750,7 +750,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(Event::Key(k)) if k.kind == KeyEventKind::Press && event::poll(Duration::ZERO).unwrap_or(false) => {
                     let (text, rest) = burst(k);
                     let msgs =
-                        if text.contains('\n') { vec![Msg::Paste(text)] } else { text.chars().map(|c| Msg::Key(typed(c))).collect() };
+                        // One Enter at the end is a typed command (:servers⏎), not a paste.
+                        if text.trim_end_matches('\n').contains('\n') { vec![Msg::Paste(text)] } else { text.chars().map(|c| Msg::Key(typed(c))).collect() };
                     if msgs.into_iter().chain(rest.map(Msg::Key)).any(|m| tx.send(m).is_err()) {
                         return;
                     }
