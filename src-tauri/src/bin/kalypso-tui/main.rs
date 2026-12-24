@@ -33,8 +33,8 @@ use std::time::{Duration, Instant};
 use kalypso_lib::ipc::{self, AppState, Core};
 use kalypso_lib::{events, server};
 use ratatui::crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
-    MouseEventKind,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
@@ -72,6 +72,8 @@ const VAULT: usize = 9;
 const INBOX: usize = 4;
 
 pub enum Msg {
+    /// Text pasted into the terminal (ctrl-v), whole.
+    Paste(String),
     /// The terminal box now runs in this agent's sandbox.
     Inside(shell::Inside),
     /// Chat now talks to this agent directly: its record and its latest run's events.
@@ -723,6 +725,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let msg = match event::read() {
                 Ok(Event::Key(k)) if k.kind == KeyEventKind::Press => Msg::Key(k),
                 Ok(Event::Resize(..)) => Msg::Redraw,
+                Ok(Event::Paste(text)) => Msg::Paste(text),
                 Ok(Event::Mouse(m)) if !matches!(m.kind, MouseEventKind::Moved | MouseEventKind::Drag(_)) => Msg::Mouse(m),
                 Ok(_) => continue,
                 Err(_) => return,
@@ -760,12 +763,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut term = ratatui::init();
+    // A paste arrives whole, so its newlines don't send it line by line.
+    let _ = ratatui::crossterm::execute!(std::io::stdout(), EnableBracketedPaste);
     if settings::on(&settings::MOUSE) {
         let _ = ratatui::crossterm::execute!(std::io::stdout(), EnableMouseCapture);
     }
     let result = run(&mut term, &mut app, &tx, &mut rx).await;
     app.shell.kill();
-    let _ = ratatui::crossterm::execute!(std::io::stdout(), DisableMouseCapture);
+    let _ = ratatui::crossterm::execute!(std::io::stdout(), DisableMouseCapture, DisableBracketedPaste);
     ratatui::restore();
     result
 }
@@ -865,6 +870,17 @@ async fn run(
             Msg::Key(k) => {
                 if key(app, k, tx) {
                     return Ok(());
+                }
+            }
+            // Typed into whatever has the keys, one character at a time; line breaks become
+            // spaces so a paste never sends before you press enter.
+            Msg::Paste(text) => {
+                // Not typing anywhere: a paste is for the chat, as a message.
+                if matches!(app.mode, Mode::Normal) && app.overlay.is_none() {
+                    (app.page, app.mode) = (0, Mode::Insert);
+                }
+                for ch in text.replace("\r\n", " ").replace(['\n', '\r'], " ").chars() {
+                    let _ = key(app, KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), tx);
                 }
             }
             Msg::Mouse(m) => {
