@@ -64,6 +64,13 @@ pub async fn give(State(gw): State<Arc<Gateway>>, headers: HeaderMap, body: Byte
         );
     };
     let task = crate::proofs::current_task(&gw.db, &ns, &agent.id).unwrap_or_default();
+    // A proof marks a milestone: a task's result. Outside a task there's nothing to prove.
+    if task.is_empty() {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            "proofs are for milestones: the result that shows a task is done, and you have no task now. Say what you did in your reply instead",
+        );
+    }
     let command = req.command.trim();
     if command.is_empty() {
         if req.note.len() > MAX_NOTE {

@@ -933,6 +933,8 @@ pub struct Proofs {
     groups: Vec<Group>,
     /// The roots shown open, by key.
     open: std::collections::HashSet<String>,
+    /// Show proofs from no task too (from before proofs needed one): hidden, they aren't milestones.
+    loose: bool,
     sel: usize,
     /// How far the detail is scrolled, and whether it fills the page.
     scroll: u16,
@@ -975,6 +977,9 @@ impl Proofs {
     fn rows(&self) -> Vec<Node> {
         let mut rows = Vec::new();
         for (g, gr) in self.groups.iter().enumerate() {
+            if gr.key.starts_with("agent:") && !self.loose {
+                continue;
+            }
             rows.push(Node::Root(g));
             if self.open.contains(&gr.key) {
                 rows.extend(gr.steps.iter().map(|&p| Node::Step(g, p)));
@@ -1003,6 +1008,7 @@ impl Proofs {
             (KeyCode::Char('J') | KeyCode::PageDown, _) => self.scroll = self.scroll.saturating_add(3),
             (KeyCode::Char('K') | KeyCode::PageUp, _) => self.scroll = self.scroll.saturating_sub(3),
             (KeyCode::Char('f'), _) => self.wide = !self.wide,
+            (KeyCode::Char('a'), _) => (self.loose, self.sel, self.scroll) = (!self.loose, 0, 0),
             (KeyCode::Esc, _) if self.wide => self.wide = false,
             // Open or close a root; on a step, enter shows it full width and h goes back up.
             (KeyCode::Enter | KeyCode::Char(' '), Some(Node::Root(g))) => self.toggle(g, None),
@@ -1044,11 +1050,20 @@ impl Proofs {
                 "Task checks land here, and anything an agent shows with `kx-proof run \"what\" -- command`.",
             );
         }
+        let rows = self.rows();
+        let loose = self.groups.iter().filter(|g| g.key.starts_with("agent:")).map(|g| g.steps.len()).sum::<usize>();
+        if rows.is_empty() {
+            return empty(
+                f,
+                area,
+                "No milestones proven yet",
+                &format!("Proofs mark a task's milestones. a shows {loose} older ones from no task."),
+            );
+        }
         let t = th();
         let split =
             if self.wide { [Constraint::Length(0), Constraint::Min(30)] } else { [Constraint::Percentage(42), Constraint::Min(30)] };
         let [list, detail] = Layout::horizontal(split).spacing(1).areas(area);
-        let rows = self.rows();
         let when = |p: &kalypso_lib::proofs::Proof| dim(p.created_at.get(5..16).unwrap_or_default().replace('T', " "));
         let table = rows.iter().enumerate().map(|(i, n)| {
             let picked = i == self.sel;
