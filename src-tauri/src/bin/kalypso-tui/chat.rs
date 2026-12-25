@@ -81,6 +81,8 @@ pub struct Chat {
     pub pending: Option<String>,
     /// Written while the agent works: sent together, as one message, when its turn ends.
     pub queued: Vec<String>,
+    /// Pictures pasted from the clipboard: `[image N]` in a message is `images[N-1]`.
+    pub images: Vec<std::path::PathBuf>,
     /// Set when a turn ends, so the queue goes out.
     pub turn_done: bool,
     pub status: String,

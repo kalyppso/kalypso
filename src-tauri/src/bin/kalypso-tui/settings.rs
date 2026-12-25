@@ -18,6 +18,8 @@ pub static STILL: AtomicBool = AtomicBool::new(false);
 pub static ASK_TO_LEAVE: AtomicBool = AtomicBool::new(true);
 /// 0 auto (by width), 1 always, 2 hidden.
 pub static SIDEBAR: AtomicU8 = AtomicU8::new(0);
+/// Clicks go to kalypso. Off by default: then the terminal keeps the mouse, so dragging selects
+/// and ctrl-c / ctrl-v copy and paste as anywhere else.
 pub static MOUSE: AtomicBool = AtomicBool::new(true);
 /// Start the namespace's stopped sandboxes when the app opens.
 pub static AUTOSTART: AtomicBool = AtomicBool::new(false);
@@ -34,13 +36,14 @@ struct Saved {
     reduce_motion: bool,
     ask_to_leave: bool,
     sidebar: u8,
-    mouse: bool,
+    /// Was `mouse`, then `mouse_clicks` (off); renamed so clicks start on again. Shift-drag selects.
+    clicks: bool,
     start_sandboxes: bool,
 }
 
 impl Default for Saved {
     fn default() -> Self {
-        Saved { tips: true, quotes: true, reduce_motion: false, ask_to_leave: true, sidebar: 0, mouse: true, start_sandboxes: false }
+        Saved { tips: true, quotes: true, reduce_motion: false, ask_to_leave: true, sidebar: 0, clicks: true, start_sandboxes: false }
     }
 }
 
@@ -51,7 +54,7 @@ pub fn load(dir: &std::path::Path) {
     STILL.store(s.reduce_motion, Ordering::Relaxed);
     ASK_TO_LEAVE.store(s.ask_to_leave, Ordering::Relaxed);
     SIDEBAR.store(s.sidebar.min(2), Ordering::Relaxed);
-    MOUSE.store(s.mouse, Ordering::Relaxed);
+    MOUSE.store(s.clicks, Ordering::Relaxed);
     AUTOSTART.store(s.start_sandboxes, Ordering::Relaxed);
 }
 
@@ -62,7 +65,7 @@ fn save(dir: &std::path::Path) {
         reduce_motion: on(&STILL),
         ask_to_leave: on(&ASK_TO_LEAVE),
         sidebar: SIDEBAR.load(Ordering::Relaxed),
-        mouse: on(&MOUSE),
+        clicks: on(&MOUSE),
         start_sandboxes: on(&AUTOSTART),
     };
     let _ = std::fs::write(dir.join("tui-settings.json"), serde_json::to_vec_pretty(&s).unwrap_or_default());
@@ -99,7 +102,7 @@ pub fn rows(app: &crate::App) -> Vec<Row> {
         row("tips", "Show tips while kalypso works", yes(on(&TIPS)), Change::Flip),
         row("quotes", "Show a quote on the welcome screen", yes(on(&QUOTES)), Change::Flip),
         row("still", "Reduce motion", yes(on(&STILL)), Change::Flip),
-        row("mouse", "Mouse", yes(on(&MOUSE)), Change::Flip),
+        row("mouse", "Clicks go to kalypso (shift-drag still selects text)", yes(on(&MOUSE)), Change::Flip),
         row("sidebar", "Sidebar", ["auto (by width)", "always", "hidden"][SIDEBAR.load(Ordering::Relaxed) as usize].into(), Change::Next),
         row("leave", "Ask before leaving", yes(on(&ASK_TO_LEAVE)), Change::Flip),
         row("autostart", "Start sandboxes when kalypso opens", yes(on(&AUTOSTART)), Change::Flip),

@@ -1858,3 +1858,32 @@ async fn the_second_opinion_only_escalates() {
     e.gateway.approvals.decide("lab", &req.id, true, false).unwrap();
     assert_eq!(pending.await.unwrap().decision, "allow");
 }
+
+#[tokio::test]
+async fn proofs_are_for_milestones_so_an_agent_without_a_task_gets_none() {
+    let e = env().await;
+    e.db.with(|c| {
+        Ok(c.execute_batch(
+            "INSERT INTO sandboxes (id, ns, name, runtime, image, cpu, mem_mb, network) VALUES ('sb-1','work','box','docker','img',1,512,'isolated');
+             INSERT INTO agents (id, ns, name, runtime, sandbox_id) VALUES ('a1','work','pentester','command','sb-1');",
+        )?)
+    })
+    .unwrap();
+    let key = mint_for_sandbox(&e.db, "work", "sb-1", "pentester").unwrap();
+    let app = e.gateway.sandbox_router();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/_kalypso/proofs", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let note = serde_json::json!({ "title": "pr open", "note": "done", "link": "https://github.com/o/r/pull/1" });
+    let post = || reqwest::Client::new().post(&url).bearer_auth(&key).json(&note).send();
+
+    let r = post().await.unwrap();
+    assert_eq!(r.status(), 400);
+    assert!(r.text().await.unwrap().contains("milestones"));
+
+    // With a task it's kept, under that task.
+    e.db.with(|c| Ok(c.execute("INSERT INTO tasks (id, ns, agent_id, title, status) VALUES ('t1','work','a1','Fix it','running')", [])?))
+        .unwrap();
+    assert_eq!(post().await.unwrap().status(), 200);
+    assert_eq!(crate::proofs::list(&e.db, "work", 5).unwrap()[0].task_id, "t1");
+}

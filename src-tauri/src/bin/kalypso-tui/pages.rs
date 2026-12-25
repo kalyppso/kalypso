@@ -92,6 +92,18 @@ pub enum Op {
         id: String,
         key: String,
     },
+    ServerCheck {
+        id: String,
+    },
+    ServerTrust {
+        id: String,
+    },
+    ServerDelete {
+        id: String,
+        name: String,
+    },
+    /// Add the hosts in ~/.ssh/config that name a key file.
+    ServerImport,
     SandboxRebuild {
         id: String,
     },
@@ -208,7 +220,7 @@ impl Crew {
             KeyCode::Char('p') if live => "pause",
             KeyCode::Char('t') if !a.master => return Out::Ask(Ask::NewTask { agent: a.id.clone() }),
             KeyCode::Char('m') => return Out::AgentModel(a.id.clone()),
-            KeyCode::Char('c') if !a.master => return Out::ChatWith(a.id.clone()),
+            KeyCode::Enter | KeyCode::Char('c') if !a.master => return Out::ChatWith(a.id.clone()),
             KeyCode::Char('r') => "restart",
             _ => return Out::None,
         };
@@ -308,12 +320,12 @@ impl Board {
                     None => Out::Toast("Add an agent first: tasks go to a crew member.".into()),
                 }
             }
-            KeyCode::Char('a') => {
+            KeyCode::Char('y' | 'a') => {
                 if let Some(t) = self.selected().filter(|t| t.status == "review") {
                     return Out::Op(Op::TaskReview { id: t.id.clone(), approve: true, note: String::new() });
                 }
             }
-            KeyCode::Char('r') => {
+            KeyCode::Char('x' | 'r') => {
                 if let Some(t) = self.selected().filter(|t| t.status == "review") {
                     return Out::Ask(Ask::SendBack { id: t.id.clone() });
                 }
@@ -382,7 +394,7 @@ impl Board {
     pub fn hints(&self) -> Vec<(&'static str, &'static str)> {
         let mut k = vec![("←→↑↓", "move"), ("n", "new task")];
         if self.selected().is_some_and(|t| t.status == "review") {
-            k.extend([("a", "approve"), ("r", "send back")]);
+            k.extend([("y", "approve"), ("x", "send back")]);
         }
         k
     }
@@ -440,9 +452,9 @@ impl Playbooks {
             KeyCode::Enter | KeyCode::Char('r') if !b.error.is_empty() => {
                 Out::Toast(format!("{} can't run: {}", b.name, short(&b.error, 80)))
             }
-            KeyCode::Enter | KeyCode::Char('r') if !b.approved => Out::Toast("Read it, then press A to approve this version first.".into()),
+            KeyCode::Enter | KeyCode::Char('r') if !b.approved => Out::Toast("Read it, then press y to approve this version first.".into()),
             KeyCode::Enter | KeyCode::Char('r') => Out::Ask(Ask::RunPlaybook { source: b.source.clone(), name: b.name.clone() }),
-            KeyCode::Char('A') => match ipc::playbook_approve(Core(st), ns.into(), b.source.clone(), b.content.clone()) {
+            KeyCode::Char('y' | 'A') => match ipc::playbook_approve(Core(st), ns.into(), b.source.clone(), b.content.clone()) {
                 Ok(p) => {
                     let name = p.name.clone();
                     self.books[self.sel] = p;
@@ -658,10 +670,10 @@ impl Sandboxes {
         let pick = |k: &'static str, what: &'static str, again: &'static str| (k, if k == armed { again } else { what });
         vec![
             ("j/k", "pick"),
-            ("o", "open shell"),
+            ("enter", "shell"),
             ("s", "start/stop"),
             pick("R", "make again", "›again to make it again"),
-            pick("n", "internet", "›again to change internet"),
+            pick("i", "internet", "›again to change internet"),
             pick("t", "tools", "›again to change tools"),
         ]
     }
@@ -675,11 +687,11 @@ impl Sandboxes {
             (KeyCode::Char('s'), Some(b)) => Out::Op(Op::Sandbox { id: b.id.clone(), start: b.status != "running" }),
             (KeyCode::Char('o') | KeyCode::Enter, Some(b)) => Out::SandboxShell { id: b.id.clone(), start: b.status != "running" },
             // Both make the sandbox again, so each asks for a second press; armed is "key:id".
-            (KeyCode::Char(c @ ('R' | 'n' | 't')), Some(b)) if self.armed.as_deref() == Some(format!("{c}:{}", b.id).as_str()) => {
+            (KeyCode::Char(c @ ('R' | 'i' | 't')), Some(b)) if self.armed.as_deref() == Some(format!("{c}:{}", b.id).as_str()) => {
                 self.armed = None;
                 match c {
                     'R' => Out::Op(Op::SandboxRebuild { id: b.id.clone() }),
-                    'n' => Out::Op(Op::SandboxNetwork { id: b.id.clone(), network: flip(&b.network).into() }),
+                    'i' => Out::Op(Op::SandboxNetwork { id: b.id.clone(), network: flip(&b.network).into() }),
                     _ => Out::Op(Op::SandboxProfile { id: b.id.clone(), profile: next_tools(b.profile) }),
                 }
             }
@@ -687,9 +699,9 @@ impl Sandboxes {
                 self.armed = Some(format!("R:{}", b.id));
                 Out::Toast(format!("R again to make {} again: its files, /work included, are lost", b.name))
             }
-            (KeyCode::Char('n'), Some(b)) => {
-                self.armed = Some(format!("n:{}", b.id));
-                Out::Toast(format!("n again to make {} again with internet {}: /work is lost", b.name, net_label(flip(&b.network))))
+            (KeyCode::Char('i'), Some(b)) => {
+                self.armed = Some(format!("i:{}", b.id));
+                Out::Toast(format!("i again to make {} again with internet {}: /work is lost", b.name, net_label(flip(&b.network))))
             }
             (KeyCode::Char('t'), Some(b)) => {
                 self.armed = Some(format!("t:{}", b.id));
@@ -880,14 +892,14 @@ impl Vault {
         }
         match k.code {
             KeyCode::Char('n') => Out::Ask(Ask::SecretName),
-            KeyCode::Char('X') => match self.list.get(self.sel) {
+            KeyCode::Char('d' | 'X') => match self.list.get(self.sel) {
                 Some(s) if self.armed.as_deref() == Some(s.id.as_str()) => {
                     self.armed = None;
                     Out::Op(Op::SecretDelete { id: s.id.clone(), key: s.key.clone() })
                 }
                 Some(s) => {
                     self.armed = Some(s.id.clone());
-                    Out::Toast(format!("X again to delete {}", s.key))
+                    Out::Toast(format!("d again to delete {}", s.key))
                 }
                 None => Out::None,
             },
@@ -925,13 +937,145 @@ impl Vault {
     }
 }
 
+/// Servers: the machines agents may reach over SSH, checked by KALYPSO.
+#[derive(Default)]
+pub struct Servers {
+    list: Vec<kalypso_lib::servers::Server>,
+    sel: usize,
+    /// The server `X` was pressed on once; a second `X` deletes it.
+    armed: Option<String>,
+}
+
+impl Servers {
+    pub fn load(&mut self, st: &AppState, ns: &str) -> Res<()> {
+        self.list = ipc::server_list(Core(st), ns.into())?;
+        self.sel = self.sel.min(self.list.len().saturating_sub(1));
+        Ok(())
+    }
+
+    pub fn len(&self) -> usize {
+        self.list.len()
+    }
+
+    pub fn click(&mut self, row: usize) {
+        if row >= 3 && row - 3 < self.list.len() {
+            self.sel = row - 3;
+        }
+    }
+
+    pub fn key(&mut self, k: &KeyEvent) -> Out {
+        if up_down(k, &mut self.sel, self.list.len()) {
+            self.armed = None;
+            return Out::None;
+        }
+        let s = self.list.get(self.sel);
+        match (k.code, s) {
+            (KeyCode::Char('n'), _) => Out::Op(Op::ServerImport),
+            (KeyCode::Char('r' | 'c') | KeyCode::Enter, Some(s)) => Out::Op(Op::ServerCheck { id: s.id.clone() }),
+            (KeyCode::Char('T'), Some(s)) if s.status == "host_key_changed" => Out::Op(Op::ServerTrust { id: s.id.clone() }),
+            (KeyCode::Char('d' | 'X'), Some(s)) if self.armed.as_deref() == Some(s.id.as_str()) => {
+                self.armed = None;
+                Out::Op(Op::ServerDelete { id: s.id.clone(), name: s.name.clone() })
+            }
+            (KeyCode::Char('d' | 'X'), Some(s)) => {
+                self.armed = Some(s.id.clone());
+                Out::Toast(format!("d again to remove {}", s.name))
+            }
+            _ => Out::None,
+        }
+    }
+
+    pub fn draw(&self, f: &mut ratatui::Frame, area: Rect) {
+        if self.list.is_empty() {
+            return empty(
+                f,
+                area,
+                "No servers yet",
+                "Press n to add the hosts in your ~/.ssh/config. Agents reach them through KALYPSO, never with the key.",
+            );
+        }
+        let t = th();
+        let rows = self.list.iter().enumerate().map(|(i, s)| {
+            let picked = i == self.sel;
+            let (mark, color, what) = match s.status.as_str() {
+                "up" => ("●", t.green, "up".to_string()),
+                "down" => ("●", t.red, "down".to_string()),
+                "host_key_changed" => ("!", t.yellow, "key changed (T)".to_string()),
+                _ => ("○", t.faint, "not checked".to_string()),
+            };
+            let port = if s.port == 22 { String::new() } else { format!(":{}", s.port) };
+            let system = [s.os.as_str(), s.arch.as_str()].iter().filter(|x| !x.is_empty()).copied().collect::<Vec<_>>().join(" · ");
+            Row::new(vec![
+                Cell::from(if picked { "▌" } else { " " }).style(Style::new().fg(t.accent)),
+                Cell::from(s.name.clone()).style(if picked { Style::new().fg(t.accent).bold() } else { Style::new() }),
+                Cell::from(Line::from(vec![
+                    Span::styled(format!("{mark} "), Style::new().fg(color)),
+                    Span::styled(what, Style::new().fg(color)),
+                ])),
+                Cell::from(dim(format!("{}@{}{port}", s.user, s.host))),
+                Cell::from(dim(system)),
+                Cell::from(dim(s.engines.join(" "))),
+                Cell::from(dim(s.latency_ms.map(|m| format!("{m} ms")).unwrap_or_default())),
+            ])
+        });
+        let table = Table::new(
+            rows,
+            [
+                Constraint::Length(1),
+                Constraint::Min(14),
+                Constraint::Length(17),
+                Constraint::Min(24),
+                Constraint::Length(22),
+                Constraint::Length(14),
+                Constraint::Length(7),
+            ],
+        )
+        .header(Row::new(vec!["", "name", "status", "address", "system", "engines", "ping"]).style(Style::new().fg(t.dim)).bottom_margin(1))
+        .column_spacing(2)
+        .block(panel(&format!("Servers · {}", self.list.len()), true));
+        f.render_widget(table, area);
+        // Why a server is down, under the table.
+        if let Some(s) = self.list.get(self.sel).filter(|s| !s.reason.is_empty()) {
+            let y = area.y + 4 + self.list.len() as u16 + 1;
+            if y + 1 < area.bottom() {
+                let line = Rect { x: area.x + 3, y, width: area.width.saturating_sub(6), height: 1 };
+                f.render_widget(Paragraph::new(dim(format!("{}: {}", s.name, s.reason))), line);
+            }
+        }
+    }
+}
+
+/// Proofs as a tree: one root per task (its check is the verdict), and under it the steps the
+/// agent showed on the way. Proofs from no task group under their agent.
 #[derive(Default)]
 pub struct Proofs {
     list: Vec<kalypso_lib::proofs::Proof>,
+    groups: Vec<Group>,
+    /// The roots shown open, by key.
+    open: std::collections::HashSet<String>,
+    /// Show proofs from no task too (from before proofs needed one): hidden, they aren't milestones.
+    loose: bool,
     sel: usize,
-    /// How far the proof's output is scrolled, and whether it fills the page.
+    /// How far the detail is scrolled, and whether it fills the page.
     scroll: u16,
     wide: bool,
+}
+
+struct Group {
+    key: String,
+    title: String,
+    agent: String,
+    /// The task's check, if one ran: the root's verdict (the newest).
+    check: Option<usize>,
+    /// The agent's own proofs, oldest first.
+    steps: Vec<usize>,
+}
+
+/// One row of the tree: a root, or a step under it.
+#[derive(Clone, Copy)]
+enum Node {
+    Root(usize),
+    Step(usize, usize),
 }
 
 impl Proofs {
@@ -940,26 +1084,64 @@ impl Proofs {
     }
 
     pub fn len(&self) -> usize {
-        self.list.len()
+        self.groups.len()
     }
 
     pub fn load(&mut self, st: &AppState, ns: &str) -> Res<()> {
-        self.list = kalypso_lib::proofs::list(&st.db, ns, 300)?;
-        self.sel = self.sel.min(self.list.len().saturating_sub(1));
+        self.list = kalypso_lib::proofs::list(&st.db, ns, 500)?;
+        self.groups = group(&self.list);
+        self.sel = self.sel.min(self.rows().len().saturating_sub(1));
         Ok(())
+    }
+
+    fn rows(&self) -> Vec<Node> {
+        let mut rows = Vec::new();
+        for (g, gr) in self.groups.iter().enumerate() {
+            if gr.key.starts_with("agent:") && !self.loose {
+                continue;
+            }
+            rows.push(Node::Root(g));
+            if self.open.contains(&gr.key) {
+                rows.extend(gr.steps.iter().map(|&p| Node::Step(g, p)));
+            }
+        }
+        rows
+    }
+
+    fn toggle(&mut self, g: usize, open: Option<bool>) {
+        let key = self.groups[g].key.clone();
+        let now = open.unwrap_or(!self.open.contains(&key));
+        if now {
+            self.open.insert(key)
+        } else {
+            self.open.remove(&key)
+        };
     }
 
     pub fn key(&mut self, k: &KeyEvent) -> Out {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-        match k.code {
-            KeyCode::Char('d') if ctrl => self.scroll = self.scroll.saturating_add(15),
-            KeyCode::Char('u') if ctrl => self.scroll = self.scroll.saturating_sub(15),
-            KeyCode::Char('J') | KeyCode::PageDown | KeyCode::Char(' ') => self.scroll = self.scroll.saturating_add(3),
-            KeyCode::Char('K') | KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(3),
-            KeyCode::Enter | KeyCode::Char('f') => self.wide = !self.wide,
-            KeyCode::Esc if self.wide => self.wide = false,
+        let rows = self.rows();
+        let at = rows.get(self.sel).copied();
+        match (k.code, at) {
+            (KeyCode::Char('d'), _) if ctrl => self.scroll = self.scroll.saturating_add(15),
+            (KeyCode::Char('u'), _) if ctrl => self.scroll = self.scroll.saturating_sub(15),
+            (KeyCode::Char('J') | KeyCode::PageDown, _) => self.scroll = self.scroll.saturating_add(3),
+            (KeyCode::Char('K') | KeyCode::PageUp, _) => self.scroll = self.scroll.saturating_sub(3),
+            (KeyCode::Char('f'), _) => self.wide = !self.wide,
+            (KeyCode::Char('a'), _) => (self.loose, self.sel, self.scroll) = (!self.loose, 0, 0),
+            (KeyCode::Esc, _) if self.wide => self.wide = false,
+            // Open or close a root; on a step, enter shows it full width and h goes back up.
+            (KeyCode::Enter | KeyCode::Char(' '), Some(Node::Root(g))) => self.toggle(g, None),
+            (KeyCode::Char('l') | KeyCode::Right, Some(Node::Root(g))) => self.toggle(g, Some(true)),
+            (KeyCode::Char('h') | KeyCode::Left, Some(Node::Root(g))) => self.toggle(g, Some(false)),
+            (KeyCode::Char('h') | KeyCode::Left, Some(Node::Step(g, _))) => {
+                self.sel = rows.iter().position(|n| matches!(n, Node::Root(r) if *r == g)).unwrap_or(0);
+                self.toggle(g, Some(false));
+                self.scroll = 0;
+            }
+            (KeyCode::Enter, Some(Node::Step(..))) => self.wide = !self.wide,
             _ => {
-                if up_down(k, &mut self.sel, self.list.len()) {
+                if up_down(k, &mut self.sel, rows.len()) {
                     self.scroll = 0;
                 }
             }
@@ -968,8 +1150,14 @@ impl Proofs {
     }
 
     pub fn click(&mut self, row: usize) {
-        if row < self.list.len() && !self.wide {
-            (self.sel, self.scroll) = (row, 0);
+        if self.wide {
+            return;
+        }
+        match self.rows().get(row).copied() {
+            // A click on the picked root opens or closes it.
+            Some(Node::Root(g)) if row == self.sel => self.toggle(g, None),
+            Some(_) => (self.sel, self.scroll) = (row, 0),
+            None => {}
         }
     }
 
@@ -982,91 +1170,226 @@ impl Proofs {
                 "Task checks land here, and anything an agent shows with `kx-proof run \"what\" -- command`.",
             );
         }
+        let rows = self.rows();
+        let loose = self.groups.iter().filter(|g| g.key.starts_with("agent:")).map(|g| g.steps.len()).sum::<usize>();
+        if rows.is_empty() {
+            return empty(
+                f,
+                area,
+                "No milestones proven yet",
+                &format!("Proofs mark a task's milestones. a shows {loose} older ones from no task."),
+            );
+        }
         let t = th();
         let split =
             if self.wide { [Constraint::Length(0), Constraint::Min(30)] } else { [Constraint::Percentage(42), Constraint::Min(30)] };
         let [list, detail] = Layout::horizontal(split).spacing(1).areas(area);
-        let checks = self.list.iter().filter(|p| p.kind == "check").count();
-        let verified = self.list.iter().filter(|p| p.verified()).count();
-        let rows = self.list.iter().enumerate().map(|(i, p)| {
+        let when = |p: &kalypso_lib::proofs::Proof| dim(p.created_at.get(5..16).unwrap_or_default().replace('T', " "));
+        let table = rows.iter().enumerate().map(|(i, n)| {
             let picked = i == self.sel;
-            let (mark, color) = mark(p);
-            let title = if picked { Span::from(p.title.clone()).bold() } else { Span::from(p.title.clone()) };
-            Row::new(vec![
-                Cell::from(Line::from(vec![
-                    Span::styled(if picked { "▌" } else { " " }, Style::new().fg(t.accent)),
-                    Span::styled(format!("{mark} "), Style::new().fg(color)),
-                    title,
-                ])),
-                Cell::from(dim(p.agent.clone())),
-                Cell::from(dim(p.created_at.get(5..16).unwrap_or_default().replace('T', " "))),
-            ])
+            let bar = Span::styled(if picked { "▌" } else { " " }, Style::new().fg(t.accent));
+            let bold = |s: String| if picked { Span::from(s).bold() } else { Span::from(s) };
+            match *n {
+                Node::Root(g) => {
+                    let gr = &self.groups[g];
+                    let (mark, color) = root_mark(gr, &self.list);
+                    let arrow = if gr.steps.is_empty() {
+                        "  "
+                    } else if self.open.contains(&gr.key) {
+                        "▾ "
+                    } else {
+                        "▸ "
+                    };
+                    let newest = gr.check.into_iter().chain(gr.steps.iter().copied()).min().map(|p| &self.list[p]);
+                    Row::new(vec![
+                        Cell::from(Line::from(vec![
+                            bar,
+                            dim(arrow),
+                            Span::styled(format!("{mark} "), Style::new().fg(color)),
+                            bold(gr.title.clone()),
+                        ])),
+                        Cell::from(dim(match gr.steps.len() {
+                            0 => String::new(),
+                            1 => "1 step".into(),
+                            n => format!("{n} steps"),
+                        })),
+                        Cell::from(newest.map(when).unwrap_or_default()),
+                    ])
+                }
+                Node::Step(g, p) => {
+                    let pr = &self.list[p];
+                    let last = self.groups[g].steps.last() == Some(&p);
+                    let (mark, color) = mark(pr);
+                    Row::new(vec![
+                        Cell::from(Line::from(vec![
+                            bar,
+                            Span::styled(if last { "  └ " } else { "  ├ " }, Style::new().fg(t.faint)),
+                            Span::styled(format!("{mark} "), Style::new().fg(color)),
+                            if picked { Span::from(pr.title.clone()).bold() } else { dim(pr.title.clone()) },
+                        ])),
+                        Cell::from(dim(pr.exit_code.map(|n| format!("exit {n}")).unwrap_or_default())),
+                        Cell::from(when(pr)),
+                    ])
+                }
+            }
         });
-        let title = format!("Proofs · {verified}/{checks} verified · {} by agents", self.list.len() - checks);
+        let verified = self.list.iter().filter(|p| p.verified()).count();
+        let title = format!("Proofs · {} tasks · {verified} verified", self.groups.iter().filter(|g| !g.key.starts_with("agent:")).count());
         f.render_widget(
-            Table::new(rows, [Constraint::Min(16), Constraint::Length(12), Constraint::Length(11)]).block(panel(&title, true)),
+            Table::new(table, [Constraint::Min(16), Constraint::Length(9), Constraint::Length(11)]).block(panel(&title, true)),
             list,
         );
 
-        let Some(p) = self.list.get(self.sel) else { return };
-        let (mark, color) = mark(p);
-        let field = |k: &str, v: String| Line::from(vec![dim(format!("{k:<9}")), Span::from(v)]);
-        let exit = match p.exit_code {
-            Some(n) => format!("exit {n}"),
-            None => "timed out".into(),
-        };
-        let verdict = match p.kind.as_str() {
-            "note" => "the agent's word, not checked".to_string(),
-            "check" if p.passed() => "verified: the task's check passed (KALYPSO ran it)".to_string(),
-            "check" => format!("the task's check failed: {exit}"),
-            _ if own_script(&p.command) => format!("not verified: the agent chose it and runs its own script; KALYPSO ran it, {exit}"),
-            _ => format!("not verified: the agent chose the command; KALYPSO ran it, {exit}"),
-        };
-        let mut lines = vec![
-            Line::from(vec![Span::styled(format!("{mark} "), Style::new().fg(color).bold()), Span::from(p.title.clone()).bold()]),
-            Line::from(Span::styled(verdict, Style::new().fg(color))),
-            Line::default(),
-            field("agent", if p.agent.is_empty() { p.agent_id.clone() } else { p.agent.clone() }),
-        ];
-        if !p.task.is_empty() {
-            lines.push(field("task", p.task.clone()));
-        }
-        lines.push(field(
-            "kind",
-            match p.kind.as_str() {
-                "check" => "task check",
-                "run" => "shown by the agent",
-                _ => "note",
+        let Some(&node) = rows.get(self.sel) else { return };
+        let (lines, output);
+        match node {
+            Node::Step(_, p) => {
+                output = clean(&self.list[p].output);
+                lines = proof_detail(&self.list[p], &output);
             }
-            .into(),
-        ));
-        lines.push(field("when", p.created_at.replace('T', " ")));
-        if !p.link.is_empty() {
-            lines.push(Line::from(vec![
-                dim(format!("{:<9}", "link")),
-                Span::styled(p.link.clone(), Style::new().fg(t.accent2).underlined()),
-            ]));
-        }
-        if !p.command.is_empty() {
-            lines.push(Line::default());
-            lines.push(Line::from(vec![Span::styled("$ ", Style::new().fg(t.accent)), Span::from(p.command.clone()).bold()]));
-        }
-        // The output reads like a chat message: Markdown rendered, code and diffs coloured, full brightness.
-        let output = p.output.lines().map(crate::shell::strip_ansi).collect::<Vec<_>>().join("\n");
-        if !output.is_empty() {
-            lines.push(Line::default());
-            let mut body = Vec::new();
-            crate::chat::message(&mut body, "kalypso", t.faint, &output);
-            for mut l in body.into_iter().skip(1) {
-                if l.spans.first().is_some_and(|s| s.content.contains('▎')) {
-                    l.spans.remove(0); // the chat's message bar
-                }
-                lines.push(l);
+            Node::Root(g) => {
+                let gr = &self.groups[g];
+                output = gr.check.map(|c| clean(&self.list[c].output)).unwrap_or_default();
+                lines = root_detail(gr, &self.list, &output);
             }
         }
-        let hint = if self.wide { " J/K ctrl-d/u scroll · enter back " } else { " J/K ctrl-d/u scroll · enter full width " };
+        let hint = match (node, self.wide) {
+            (_, true) => " J/K scroll · f back ",
+            (Node::Root(_), _) => " enter open · J/K scroll · f full width ",
+            _ => " h back up · J/K scroll · enter full width ",
+        };
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((self.scroll, 0)).block(panel(hint, false)), detail);
     }
+}
+
+/// Proofs into roots: by task, else by agent; newest root first, steps oldest first.
+fn group(list: &[kalypso_lib::proofs::Proof]) -> Vec<Group> {
+    let mut groups: Vec<Group> = Vec::new();
+    for (i, p) in list.iter().enumerate() {
+        let key = if p.task_id.is_empty() { format!("agent:{}", p.agent_id) } else { p.task_id.clone() };
+        let g = match groups.iter().position(|g| g.key == key) {
+            Some(g) => g,
+            None => {
+                let agent = if p.agent.is_empty() { p.agent_id.clone() } else { p.agent.clone() };
+                let title = match p.task.as_str() {
+                    "" if p.task_id.is_empty() => format!("{agent}: not part of a task"),
+                    "" => "a task that's gone".into(),
+                    t => t.to_string(),
+                };
+                groups.push(Group { key, title, agent, check: None, steps: Vec::new() });
+                groups.len() - 1
+            }
+        };
+        match p.kind.as_str() {
+            "check" if groups[g].check.is_none() => groups[g].check = Some(i),
+            "check" => {}
+            _ => groups[g].steps.insert(0, i),
+        }
+    }
+    groups
+}
+
+fn root_mark(g: &Group, list: &[kalypso_lib::proofs::Proof]) -> (&'static str, ratatui::style::Color) {
+    match g.check.map(|c| &list[c]) {
+        Some(c) => mark(c),
+        None => ("○", th().faint),
+    }
+}
+
+fn clean(output: &str) -> String {
+    output.lines().map(crate::shell::strip_ansi).collect::<Vec<_>>().join("\n")
+}
+
+/// A root: its verdict, its check's command and output, and how the agent got there.
+fn root_detail<'a>(g: &Group, list: &[kalypso_lib::proofs::Proof], output: &'a str) -> Vec<Line<'a>> {
+    let t = th();
+    let (root, color) = root_mark(g, list);
+    let check = g.check.map(|c| &list[c]);
+    let verdict = match check {
+        Some(c) if c.passed() => "verified: the task's check passed (KALYPSO ran it)".to_string(),
+        Some(c) => format!("the task's check failed: {}", c.exit_code.map_or("timed out".into(), |n| format!("exit {n}"))),
+        None if g.key.starts_with("agent:") => "not part of a task, so nothing here is verified".to_string(),
+        None => "no check has run for this task: nothing here is verified".to_string(),
+    };
+    let mut lines = vec![
+        Line::from(vec![Span::styled(format!("{root} "), Style::new().fg(color).bold()), Span::from(g.title.clone()).bold()]),
+        Line::from(Span::styled(verdict, Style::new().fg(color))),
+        Line::default(),
+        Line::from(vec![dim(format!("{:<9}", "agent")), Span::from(g.agent.clone())]),
+    ];
+    if let Some(c) = check {
+        lines.push(Line::default());
+        lines.push(Line::from(vec![Span::styled("$ ", Style::new().fg(t.accent)), Span::from(c.command.clone()).bold()]));
+        lines.extend(rendered(output));
+    }
+    if !g.steps.is_empty() {
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled("How it got there", Style::new().fg(t.accent).bold())));
+        for &p in &g.steps {
+            let p = &list[p];
+            let (m, c) = mark(p);
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {m} "), Style::new().fg(c)),
+                Span::from(p.title.clone()),
+                dim(format!("  {}", p.exit_code.map(|n| format!("exit {n}")).unwrap_or_default())),
+            ]));
+        }
+    }
+    lines
+}
+
+/// One proof: what it is, who chose it, the command and its output.
+fn proof_detail<'a>(p: &kalypso_lib::proofs::Proof, output: &'a str) -> Vec<Line<'a>> {
+    let t = th();
+    let (mark, color) = mark(p);
+    let field = |k: &str, v: String| Line::from(vec![dim(format!("{k:<9}")), Span::from(v)]);
+    let exit = match p.exit_code {
+        Some(n) => format!("exit {n}"),
+        None => "timed out".into(),
+    };
+    let verdict = match p.kind.as_str() {
+        "note" => "the agent's word, not checked".to_string(),
+        "check" if p.passed() => "verified: the task's check passed (KALYPSO ran it)".to_string(),
+        "check" => format!("the task's check failed: {exit}"),
+        _ if own_script(&p.command) => format!("not verified: the agent chose it and runs its own script; KALYPSO ran it, {exit}"),
+        _ => format!("not verified: the agent chose the command; KALYPSO ran it, {exit}"),
+    };
+    let mut lines = vec![
+        Line::from(vec![Span::styled(format!("{mark} "), Style::new().fg(color).bold()), Span::from(p.title.clone()).bold()]),
+        Line::from(Span::styled(verdict, Style::new().fg(color))),
+        Line::default(),
+        field("agent", if p.agent.is_empty() { p.agent_id.clone() } else { p.agent.clone() }),
+    ];
+    if !p.task.is_empty() {
+        lines.push(field("task", p.task.clone()));
+    }
+    lines.push(field("when", p.created_at.replace('T', " ")));
+    if !p.link.is_empty() {
+        lines.push(Line::from(vec![dim(format!("{:<9}", "link")), Span::styled(p.link.clone(), Style::new().fg(t.accent2).underlined())]));
+    }
+    if !p.command.is_empty() {
+        lines.push(Line::default());
+        lines.push(Line::from(vec![Span::styled("$ ", Style::new().fg(t.accent)), Span::from(p.command.clone()).bold()]));
+    }
+    lines.extend(rendered(output));
+    lines
+}
+
+/// Output read like a chat message: Markdown rendered, code and diffs coloured, full brightness.
+fn rendered(output: &str) -> Vec<Line<'_>> {
+    if output.is_empty() {
+        return Vec::new();
+    }
+    let mut body = Vec::new();
+    crate::chat::message(&mut body, "kalypso", th().faint, output);
+    let mut lines = vec![Line::default()];
+    for mut l in body.into_iter().skip(1) {
+        if l.spans.first().is_some_and(|s| s.content.contains('▎')) {
+            l.spans.remove(0); // the chat's message bar
+        }
+        lines.push(l);
+    }
+    lines
 }
 
 /// ✓ and ✗ only for task checks; what the agent ran itself is "·", whatever its exit code.
@@ -1095,6 +1418,34 @@ fn own_script(cmd: &str) -> bool {
 
 #[cfg(test)]
 mod proof_tests {
+    fn proof(id: i64, task: &str, kind: &str) -> kalypso_lib::proofs::Proof {
+        kalypso_lib::proofs::Proof {
+            id,
+            ns: "w".into(),
+            agent_id: "a1".into(),
+            agent: "pentester".into(),
+            task_id: task.into(),
+            task: if task.is_empty() { String::new() } else { format!("task {task}") },
+            kind: kind.into(),
+            title: format!("p{id}"),
+            command: String::new(),
+            exit_code: Some(0),
+            output: String::new(),
+            link: String::new(),
+            created_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn proofs_group_under_their_task_with_the_check_on_top() {
+        // Newest first, as the store lists them.
+        let list = [proof(5, "t1", "check"), proof(4, "", "run"), proof(3, "t1", "run"), proof(2, "t1", "run")];
+        let g = super::group(&list);
+        assert_eq!(g.len(), 2);
+        assert_eq!((g[0].title.as_str(), g[0].check, g[0].steps.clone()), ("task t1", Some(0), vec![3, 2]));
+        assert_eq!((g[1].title.as_str(), g[1].check, g[1].steps.clone()), ("pentester: not part of a task", None, vec![1]));
+    }
+
     #[test]
     fn spots_a_script_the_agent_wrote() {
         for own in ["python3 check_all.py", "bash ./run.sh", "/work/t.sh", "./t", "python3 -u /work/a.py"] {
@@ -1119,6 +1470,8 @@ pub struct Models {
     msel: usize,
     /// kalypso's model now.
     pub current: String,
+    /// The provider `d` was pressed on once; a second `d` removes its key.
+    armed: Option<String>,
 }
 
 impl Models {
@@ -1171,8 +1524,15 @@ impl Models {
             return Out::None;
         }
         match k.code {
-            KeyCode::Char('K') | KeyCode::Char('c') => Out::Ask(Ask::ProviderKey { id: p.id.clone(), name: p.name.clone() }),
-            KeyCode::Char('X') if p.connected => Out::Op(Op::ProviderRemove { id: p.id.clone() }),
+            KeyCode::Char('n' | 'K' | 'c') => Out::Ask(Ask::ProviderKey { id: p.id.clone(), name: p.name.clone() }),
+            KeyCode::Char('d' | 'X') if p.connected && self.armed.as_deref() == Some(p.id.as_str()) => {
+                self.armed = None;
+                Out::Op(Op::ProviderRemove { id: p.id.clone() })
+            }
+            KeyCode::Char('d' | 'X') if p.connected => {
+                self.armed = Some(p.id.clone());
+                Out::Toast(format!("d again to remove the {} key", p.name))
+            }
             KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter if p.connected || !p.needs_key => {
                 if models.is_empty() {
                     return Out::Models(p.id.clone());
@@ -1189,7 +1549,7 @@ impl Models {
         if self.inside {
             return vec![("j/k", "pick"), ("u", "use for kalypso"), ("h", "back")];
         }
-        vec![("j/k", "pick"), ("enter", "models"), ("c", "connect key"), ("X", "remove key")]
+        vec![("j/k", "pick"), ("enter", "models"), ("n", "add key"), ("d d", "remove key")]
     }
 
     pub fn draw(&self, f: &mut ratatui::Frame, area: Rect) {
@@ -1225,7 +1585,7 @@ impl Models {
         lines.push(if p.connected {
             Line::from(Span::styled("● connected", Style::new().fg(t.green)))
         } else if p.needs_key {
-            Line::from(vec![Span::styled("○ not connected", Style::new().fg(t.dim)), dim("  press c to paste a key")])
+            Line::from(vec![Span::styled("○ not connected", Style::new().fg(t.dim)), dim("  press n to paste a key")])
         } else {
             Line::from(Span::styled("○ needs no key: enter lists its models", Style::new().fg(t.dim)))
         });
