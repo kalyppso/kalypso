@@ -2016,7 +2016,8 @@ fn local_files(text: &str) -> Vec<(String, PathBuf)> {
         }
         let path = word.strip_prefix("file://").unwrap_or(&word).to_string();
         let path = match path.as_bytes() {
-            [d, b':', b'\\', ..] if d.is_ascii_alphabetic() => {
+            // A Windows path pasted into WSL: the same file under /mnt.
+            [d, b':', b'\\', ..] if !cfg!(windows) && d.is_ascii_alphabetic() => {
                 format!("/mnt/{}/{}", (*d as char).to_ascii_lowercase(), path[3..].replace('\\', "/"))
             }
             [b'~', b'/', ..] => format!("{}{}", std::env::var("HOME").unwrap_or_default(), &path[1..]),
