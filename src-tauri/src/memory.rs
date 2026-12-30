@@ -174,13 +174,13 @@ pub fn recall(db: &Db, ns: &str, viewer: Viewer, query: &str, limit: usize) -> R
     Ok(found)
 }
 
-/// Hybrid search: keywords (BM25) and, once the local model is there, meaning; merged by
+/// Hybrid search: keywords (BM25) and, once an embedding model is there, meaning; merged by
 /// reciprocal rank fusion, so a memory either one finds is in.
 fn search(db: &Db, ns: &str, viewer: Viewer, text: &str, limit: usize) -> Result<Vec<Memory>> {
     let limit = limit.clamp(1, 50);
     let words = keyword(db, ns, viewer, text, limit)?;
-    let Some(model) = crate::embed::local(db) else { return Ok(words) };
-    Ok(fuse([words, semantic(db, &model, ns, viewer, text, limit)?], limit))
+    let Some(embedder) = crate::embed::for_ns(db, ns) else { return Ok(words) };
+    Ok(fuse([words, semantic(db, &embedder, ns, viewer, text, limit)?], limit))
 }
 
 fn fuse(rankings: [Vec<Memory>; 2], limit: usize) -> Vec<Memory> {
@@ -200,27 +200,49 @@ fn fuse(rankings: [Vec<Memory>; 2], limit: usize) -> Vec<Memory> {
 }
 
 /// Memories close in meaning to `text`, closest first. Vectors missing or made by another model
-/// are made first, so only vectors from the current model are compared.
-fn semantic(db: &Db, model: &crate::embed::Model, ns: &str, viewer: Viewer, text: &str, limit: usize) -> Result<Vec<Memory>> {
-    let Some(q) = model.embed(text) else { return Ok(vec![]) };
+/// are made first, so only vectors from the current model are compared. A provider that fails
+/// leaves recall to keywords.
+fn semantic(db: &Db, e: &crate::embed::Embedder, ns: &str, viewer: Viewer, text: &str, limit: usize) -> Result<Vec<Memory>> {
+    let name = e.name();
+    let stale: Vec<(String, String)> = db.with(|c| {
+        Ok(c.prepare("SELECT id, COALESCE(abstract, '') || char(10) || text FROM memories WHERE ns = ?1 AND embedding_model IS NOT ?2")?
+            .query_map((ns, &name), |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    })?;
+    // The query rides along with the stale memories: one request to a provider.
+    let mut texts: Vec<String> = stale.iter().map(|(_, t)| t.clone()).collect();
+    texts.push(text.to_string());
+    let mut vectors = match e.embed(&texts) {
+        Ok(v) => v,
+        Err(err) => {
+            tracing::warn!(error = %err, model = %name, "memory embeddings failed; recalling by keywords");
+            return Ok(vec![]);
+        }
+    };
+    let q = vectors.pop().flatten();
+    db.with(|c| {
+        for ((id, t), v) in stale.iter().zip(vectors) {
+            // No known word: an empty vector, which matches nothing and isn't retried.
+            let v = v.map(|v| crate::embed::to_blob(&v)).unwrap_or_default();
+            // Only if it wasn't edited meanwhile: an edit's vector is made by the next search.
+            c.execute(
+                "UPDATE memories SET embedding = ?1, embedding_model = ?2 WHERE id = ?3 AND COALESCE(abstract, '') || char(10) || text = ?4",
+                (v, &name, id, t),
+            )?;
+        }
+        Ok(())
+    })?;
+    let Some(q) = q else { return Ok(vec![]) };
     let (sees, me) = viewer.sees();
     db.with(|c| {
-        let stale: Vec<(String, String, String)> = c
-            .prepare("SELECT id, text, abstract FROM memories WHERE ns = ?1 AND embedding_model IS NOT ?2")?
-            .query_map((ns, crate::embed::MODEL), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        for (id, text, summary) in stale {
-            // No known word: an empty vector, which matches nothing and isn't retried.
-            let v = model.embed(&format!("{summary}\n{text}")).map(|v| crate::embed::to_blob(&v)).unwrap_or_default();
-            c.execute("UPDATE memories SET embedding = ?1, embedding_model = ?2 WHERE id = ?3", (v, crate::embed::MODEL, &id))?;
-        }
         let sql = format!("SELECT {COLS}, m.embedding FROM memories m WHERE m.ns = ?1 AND ({sees}) AND m.embedding_model = ?2")
             .replace("?9", "?3");
         let mut st = c.prepare(&sql)?;
         let mut hits = Vec::new();
-        for r in st.query_map(rusqlite::params![ns, crate::embed::MODEL, me], |r| Ok((row(r)?, r.get::<_, Vec<u8>>(9)?)))? {
+        for r in st.query_map(rusqlite::params![ns, name, me], |r| Ok((row(r)?, r.get::<_, Vec<u8>>(9)?)))? {
             let (m, v) = r?;
             let s = crate::embed::cosine(&q, &v);
+            // shortcut: one threshold for every model, measured on the local one; tune per model if provider recall is noisy.
             if s >= MEANING_MIN {
                 hits.push((s, m));
             }

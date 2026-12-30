@@ -5,11 +5,14 @@
 //! needs no inference runtime and takes microseconds on any CPU. It is downloaded once (30 MB, at
 //! a pinned revision, checked by SHA-256) into the data folder; from then on it works offline and
 //! memories never leave the machine. Until it is there, recall uses keywords only.
+//!
+//! A namespace can pick a provider's embedding model instead (Settings → Memory recall model): its
+//! `/embeddings` endpoint, called through the gateway with the namespace's key ([`Embedder`]).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use sha2::{Digest, Sha256};
 
@@ -140,6 +143,60 @@ pub fn cosine(q: &[f32], blob: &[u8]) -> f32 {
         return 0.0;
     }
     blob.as_chunks::<4>().0.iter().zip(q).map(|(c, x)| f32::from_le_bytes(*c) * x).sum()
+}
+
+/// What makes a namespace's vectors: the local model, or a provider's (`provider/model`).
+pub enum Embedder {
+    Local(Arc<Model>),
+    Provider { gw: Arc<crate::gateway::Gateway>, ns: String, provider: String, model: String },
+}
+
+impl Embedder {
+    /// Recorded with each vector: vectors from another model are made again, never compared.
+    pub fn name(&self) -> String {
+        match self {
+            Embedder::Local(_) => MODEL.into(),
+            Embedder::Provider { provider, model, .. } => format!("{provider}/{model}"),
+        }
+    }
+
+    /// Each text's unit vector (None when it has nothing to embed).
+    pub fn embed(&self, texts: &[String]) -> Result<Vec<Option<Vec<f32>>>> {
+        match self {
+            Embedder::Local(m) => Ok(texts.iter().map(|t| m.embed(t)).collect()),
+            // Memory calls are synchronous: the request runs on its own thread and runtime, so it
+            // works from any caller, inside the async runtime or not.
+            Embedder::Provider { gw, ns, provider, model } => std::thread::scope(|s| {
+                s.spawn(|| {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?
+                        .block_on(crate::gateway::embeddings::embeddings(gw, ns, provider, model, texts))
+                })
+                .join()
+                .unwrap_or_else(|_| Err(bad("the embedding request failed")))
+            }),
+        }
+    }
+}
+
+// shortcut: memory functions take only the store, so the gateway that serves it is found here; pass it in if memory goes async.
+static GATEWAYS: Mutex<Vec<Weak<crate::gateway::Gateway>>> = Mutex::new(Vec::new());
+
+/// Called by every new gateway, so provider embeddings can go through it.
+pub fn register(gw: &Arc<crate::gateway::Gateway>) {
+    let mut all = GATEWAYS.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|g| g.strong_count() > 0);
+    all.push(Arc::downgrade(gw));
+}
+
+/// What embeds memories in `ns`: its chosen provider model, or else the local model once it is
+/// downloaded. None means keywords only.
+pub fn for_ns(db: &Db, ns: &str) -> Option<Embedder> {
+    let choice = crate::prompts::chat_settings(db, ns).map(|s| s.embeddings).unwrap_or_default();
+    let Some((provider, model)) = choice.split_once('/') else { return local(db).map(Embedder::Local) };
+    let gw = GATEWAYS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).find(|g| std::ptr::eq(&*g.db, db))?;
+    Some(Embedder::Provider { gw, ns: ns.into(), provider: provider.into(), model: model.into() })
 }
 
 static LOADED: Mutex<Option<(PathBuf, Arc<Model>)>> = Mutex::new(None);

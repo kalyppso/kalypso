@@ -38,6 +38,7 @@ use pricing::Pricing;
 
 pub mod agents;
 pub mod cleanup;
+pub mod embeddings;
 pub mod git;
 pub mod kx;
 pub mod links;
@@ -597,7 +598,7 @@ pub struct GatewayInfo {
 impl Gateway {
     pub fn new(db: Arc<Db>, vault: Arc<Vault>, pricing: Pricing) -> Arc<Self> {
         let http = reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(15)).build().expect("HTTP client builds");
-        Arc::new(Self {
+        let gw = Arc::new(Self {
             db,
             vault,
             pricing,
@@ -618,7 +619,9 @@ impl Gateway {
             loops: Default::default(),
             verdicts: Default::default(),
             warm: Default::default(),
-        })
+        });
+        crate::embed::register(&gw);
+        gw
     }
 
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<UsageEvent> {

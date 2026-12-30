@@ -116,6 +116,45 @@ function JudgeSetting() {
   );
 }
 
+/** What finds memories by meaning (#129): the local model, or a provider's embedding model. */
+function EmbeddingSetting() {
+  const { state } = useStore();
+  const toast = useToast();
+  const [current, setCurrent] = useState<string | null>(null);
+  const [lists, setLists] = useState<Record<string, string[]>>({});
+  const { connected } = useProviders();
+  const ids = connected.filter((p) => p.id !== "anthropic").map((p) => p.id);
+  useEffect(() => { setCurrent(null); api.chatSettingsGet(state.ns).then((s) => setCurrent(s.embeddings)).catch(() => {}); }, [state.ns]);
+  useEffect(() => {
+    let live = true;
+    for (const id of ids) api.providerModels(state.ns, id).then((ms) => live && setLists((l) => ({ ...l, [id]: ms.filter((m) => /embed/i.test(m)) }))).catch(() => {});
+    return () => { live = false; };
+  }, [state.ns, ids.join(",")]);
+  const listed = Object.entries(lists).some(([p, ms]) => ms.some((m) => `${p}/${m}` === current));
+  const pick = async (model: string) => {
+    try {
+      const s = await api.chatSettingsGet(state.ns);
+      setCurrent((await api.chatSettingsSet(state.ns, { ...s, embeddings: model })).embeddings);
+      toast(model ? "Memories are embedded again with this model on the next search" : "Back to the model on this computer");
+    } catch (e) {
+      toast(errorMessage(e), "err");
+    }
+  };
+  return (
+    <Setting title="Memory recall model" desc={`What finds memories by meaning in ${state.ns}. The default runs on this computer, offline. A provider's model uses your key for that provider and counts toward this namespace's budget.`}>
+      <select className="select" value={current ?? ""} disabled={current === null} onChange={(e) => pick(e.target.value)} style={{ width: 200 }} aria-label="Memory recall model">
+        <option value="">On this computer</option>
+        {current && !listed && <option value={current}>{current}</option>}
+        {connected.filter((p) => lists[p.id]?.length).map((p) => (
+          <optgroup key={p.id} label={p.name}>
+            {lists[p.id].map((m) => <option key={m} value={`${p.id}/${m}`}>{m}</option>)}
+          </optgroup>
+        ))}
+      </select>
+    </Setting>
+  );
+}
+
 /** The judge's model also looks at calls the rules let through, and can only ask you first (#132). */
 function SecondOpinionSetting() {
   const { state } = useStore();
@@ -185,6 +224,7 @@ function Preferences() {
         </Setting>
         {live && <JudgeSetting />}
         {live && <SecondOpinionSetting />}
+        {live && <EmbeddingSetting />}
         <Setting title="Refresh model prices" desc="Once a day, download LiteLLM's public price list from GitHub, so new models count toward budgets. Your pricing.toml still wins.">
           <Toggle on={p.refreshPrices} onChange={(v) => set({ refreshPrices: v })} label="Refresh model prices" />
         </Setting>
