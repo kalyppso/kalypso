@@ -633,6 +633,9 @@ pub async fn remove(db: &Db, rt: &Runtime, ns: &str, id: &str) -> Result<()> {
         }
     }
     db.with(|c| Ok(c.execute("DELETE FROM sandboxes WHERE id = ?1", [id])?))?;
+    if let Some(dir) = crate::skills::host_dir(ns, id) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
     db.audit(Some(ns), "user", "sandbox.delete", &rec.name)
 }
 

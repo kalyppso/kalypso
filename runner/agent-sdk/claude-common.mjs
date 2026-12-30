@@ -121,9 +121,6 @@ export function mcpServers(json, secretsDir, skip, baseEnv = {}) {
   return Object.keys(out).length ? out : undefined;
 }
 
-// Skills KALYPSO gives this agent (Toolkit, #24), from KALYPSO_SKILLS, written to dir: the
-// agent's own config folder, where Claude finds user skills, never your project. The folder
-// is emptied first, so it holds exactly these. Returns their names.
 /**
  * A skill may come from any public repository. Claude Code runs !`command` lines in a SKILL.md
  * when the skill loads, before any tool call the policy hooks see, and `allowed-tools` lets a
@@ -147,7 +144,13 @@ export function defang(md) {
   return out.join("\n");
 }
 
-export function installSkills(json, dir) {
+// Skills KALYPSO gives this agent (Toolkit, #24), named in KALYPSO_SKILLS and copied from the
+// sandbox's read-only skills mount, or whole in KALYPSO_SKILLS where there is none (content and
+// files). Written to dir: the agent's own config folder, where Claude finds user skills, never
+// your project. The folder is emptied first, so it holds exactly these. Returns their names.
+export const SKILLS_MOUNT = "/opt/kalypso/skills";
+
+export function installSkills(json, dir, mount = SKILLS_MOUNT) {
   let list = [];
   try { list = JSON.parse(json || "[]"); } catch { return []; }
   try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* first run */ }
@@ -155,6 +158,16 @@ export function installSkills(json, dir) {
   for (const k of list) {
     if (!/^[a-z0-9][a-z0-9-]*$/.test(k.name)) continue;
     const home = path.join(dir, k.name);
+    if (k.content == null) {
+      // A copy, so its SKILL.md can be defanged; KALYPSO writes only plain files there.
+      try {
+        fs.cpSync(path.join(mount, k.name), home, { recursive: true });
+        const md = path.join(home, "SKILL.md");
+        fs.writeFileSync(md, defang(fs.readFileSync(md, "utf8")));
+      } catch { continue; }
+      names.push(k.name);
+      continue;
+    }
     fs.mkdirSync(home, { recursive: true });
     fs.writeFileSync(path.join(home, "SKILL.md"), defang(String(k.content ?? "")));
     // The other files in its folder (scripts, references), kept inside it.

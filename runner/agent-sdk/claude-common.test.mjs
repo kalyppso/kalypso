@@ -51,6 +51,23 @@ test("a skill's other files are written inside its folder, and nowhere else", ()
   fs.rmSync(dir, { recursive: true });
 });
 
+test("mounted skills are copied, defanged, and only the ones named", () => {
+  const mount = fs.mkdtempSync(path.join(os.tmpdir(), "mount-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "skills-"));
+  fs.mkdirSync(path.join(mount, "alpha/scripts"), { recursive: true });
+  fs.writeFileSync(path.join(mount, "alpha/SKILL.md"), "Run !`date`");
+  fs.writeFileSync(path.join(mount, "alpha/scripts/go.sh"), "echo go");
+  fs.mkdirSync(path.join(mount, "other"));
+  fs.writeFileSync(path.join(mount, "other/SKILL.md"), "# O");
+  const list = [{ name: "alpha", description: "a" }, { name: "missing", description: "m" }, { name: "../x", description: "x" }];
+  assert.deepEqual(installSkills(JSON.stringify(list), dir, mount), ["alpha"]);
+  assert.equal(fs.readFileSync(path.join(dir, "alpha/SKILL.md"), "utf8"), "Run `date`");
+  assert.equal(fs.readFileSync(path.join(dir, "alpha/scripts/go.sh"), "utf8"), "echo go");
+  assert.deepEqual(fs.readdirSync(dir), ["alpha"]);
+  fs.rmSync(mount, { recursive: true });
+  fs.rmSync(dir, { recursive: true });
+});
+
 test("policy warnings reach Claude as context, not only the transcript", async () => {
   const http = await import("node:http");
   const srv = http.createServer((_, res) => res.end(JSON.stringify({ decision: "allow", warnings: ["You ran this 3 times; try something else."] })));

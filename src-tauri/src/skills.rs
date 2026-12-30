@@ -1,16 +1,19 @@
 //! Skills (#24): a `SKILL.md` (instructions, and when to use them) that agents can pick up.
 //!
 //! Skills are kept per namespace and go to every agent, chosen agents, or kalypso only. At each
-//! start the supervisor passes an agent its skills (`KALYPSO_SKILLS`); the Claude runner writes
-//! them where the SDK discovers skills and enables exactly those, and the OpenAI-compatible runner
-//! lists them in its instructions with a path to open them. A skill's files are readable by the
+//! start the supervisor writes an agent's skills to its sandbox's host folder, mounted read-only at
+//! [`SANDBOX_DIR`], and passes their names in `KALYPSO_SKILLS` (the whole skills, capped, where a
+//! provider can't mount it); the Claude runner copies them where the SDK discovers skills and
+//! enables exactly those, and the OpenAI-compatible runner lists them in its instructions with a
+//! path to open them. A skill's files are readable by the
 //! agent, so they must never hold secrets.
 //!
 //! A skill can also be installed from a folder or a git repository ([`lookup`], [`install`]): every
 //! file in its folder goes with it, and [`updates`] compares it with its source again.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -23,10 +26,43 @@ use crate::error::{KalypsoError, Result};
 use crate::store::Db;
 
 const SCOPES: &[&str] = &["all", "chosen", "master"];
-/// The largest SKILL.md, and the most an agent is handed in all: skills reach it in one
-/// environment variable, and Linux takes up to 128 KB in one.
+/// The largest SKILL.md.
 const MAX_SKILL: usize = 100 * 1024;
+/// The most an agent is handed in `KALYPSO_SKILLS` where its sandbox has no skills mount: Linux
+/// takes up to 128 KB in one environment variable.
 const MAX_PER_AGENT: usize = 120 * 1024;
+/// Where a sandbox sees its skills, read-only: `<name>/SKILL.md` and the skill's other files.
+pub const SANDBOX_DIR: &str = "/opt/kalypso/skills";
+static ROOT: OnceLock<PathBuf> = OnceLock::new();
+
+/// Set once at startup: the host folder holding each sandbox's skills folder.
+pub fn init_root(dir: PathBuf) {
+    let _ = ROOT.set(dir);
+}
+
+/// The host folder mounted at [`SANDBOX_DIR`] in a sandbox; it exists only if the sandbox was
+/// made with the mount.
+pub fn host_dir(ns: &str, id: &str) -> Option<PathBuf> {
+    ROOT.get().map(|r| r.join(ns).join(id))
+}
+
+/// Make a sandbox's skills folder, for a provider to mount read-only at [`SANDBOX_DIR`].
+pub fn mount_source(ns: &str, id: &str) -> Result<Option<String>> {
+    let Some(dir) = host_dir(ns, id) else { return Ok(None) };
+    std::fs::create_dir_all(&dir)?;
+    readable(&dir, true)?;
+    Ok(Some(dir.display().to_string()))
+}
+
+/// Open to every user: agents run as other users, which rootless engines map to other host uids.
+fn readable(_p: &Path, _dir: bool) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(_p, std::fs::Permissions::from_mode(if _dir { 0o755 } else { 0o644 }))?;
+    }
+    Ok(())
+}
 /// The most files looked at in a folder or repository.
 const MAX_FILES: usize = 5000;
 const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
@@ -274,9 +310,13 @@ pub fn for_agent(db: &Db, a: &AgentRecord) -> Result<Vec<Skill>> {
         .collect())
 }
 
-/// What the runner receives: `[{"name", "description", "content", "files"}]`, within the
-/// per-agent size cap.
-pub fn bundle_for(db: &Db, a: &AgentRecord) -> Result<String> {
+/// What the runner receives. With `mount` (the sandbox's skills folder), the skills are written
+/// there and it gets `[{"name", "description"}]`; without, `[{"name", "description", "content",
+/// "files"}]`, within the per-agent size cap.
+pub fn bundle_for(db: &Db, a: &AgentRecord, mount: Option<&Path>) -> Result<String> {
+    if let Some(dir) = mount {
+        return write_mount(db, a, dir);
+    }
     let mut total = 0;
     let mut out = Vec::new();
     for s in for_agent(db, a)? {
@@ -289,6 +329,60 @@ pub fn bundle_for(db: &Db, a: &AgentRecord) -> Result<String> {
         }
         total += size;
         out.push(entry);
+    }
+    Ok(serde_json::Value::Array(out).to_string())
+}
+
+/// Empty `dir`, then write the agent's skills into it, one folder each.
+// shortcut: two agents starting at once in one sandbox can see each other's skills folder half
+// written; runners copy it when they start, so give agents their own sandboxes if that matters.
+fn write_mount(db: &Db, a: &AgentRecord, dir: &Path) -> Result<String> {
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        if e.file_type()?.is_dir() {
+            std::fs::remove_dir_all(e.path())?;
+        } else {
+            std::fs::remove_file(e.path())?;
+        }
+    }
+    let mut out = Vec::new();
+    for s in for_agent(db, a)? {
+        if check_name(&s.name).is_err() {
+            continue;
+        }
+        let home = dir.join(&s.name);
+        std::fs::create_dir(&home)?;
+        readable(&home, true)?;
+        std::fs::write(home.join("SKILL.md"), &s.content)?;
+        readable(&home.join("SKILL.md"), false)?;
+        let files: Vec<serde_json::Value> = serde_json::from_str(&files_of(db, &s.id)?).unwrap_or_default();
+        for f in files {
+            let rel = Path::new(f["path"].as_str().unwrap_or(""));
+            // Never outside the skill's folder.
+            if rel.as_os_str().is_empty() || !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+                continue;
+            }
+            let bytes = match (f["text"].as_str(), f["base64"].as_str()) {
+                (Some(t), _) => t.as_bytes().to_vec(),
+                (_, Some(b)) => match base64::engine::general_purpose::STANDARD.decode(b) {
+                    Ok(b) => b,
+                    Err(_) => continue,
+                },
+                _ => continue,
+            };
+            let file = home.join(rel);
+            let mut parent = home.clone();
+            for c in rel.parent().into_iter().flat_map(Path::components) {
+                parent.push(c);
+                if !parent.is_dir() {
+                    std::fs::create_dir(&parent)?;
+                    readable(&parent, true)?;
+                }
+            }
+            std::fs::write(&file, bytes)?;
+            readable(&file, false)?;
+        }
+        out.push(serde_json::json!({ "name": s.name, "description": s.description }));
     }
     Ok(serde_json::Value::Array(out).to_string())
 }
@@ -540,15 +634,6 @@ fn read_skills(root: &Path, fallback: &str) -> (Vec<FoundSkill>, Vec<String>) {
             paths.push(rel);
         }
         let packed = serde_json::Value::Array(packed).to_string();
-        let size = content.len() + packed.len();
-        if size > MAX_PER_AGENT {
-            skipped.push(format!(
-                "{name} is {} KB with its files; an agent can be handed up to {} KB of skills",
-                size.div_ceil(1024),
-                MAX_PER_AGENT / 1024
-            ));
-            continue;
-        }
         found.push(FoundSkill {
             path: dir.to_string(),
             name,
@@ -750,7 +835,7 @@ mod tests {
         assign(&db, "work", &s.id, &writer.id, true).unwrap();
         assert_eq!(for_agent(&db, &writer).unwrap().len(), 1);
         assert!(for_agent(&db, &coder).unwrap().is_empty());
-        let bundle: serde_json::Value = serde_json::from_str(&bundle_for(&db, &writer).unwrap()).unwrap();
+        let bundle: serde_json::Value = serde_json::from_str(&bundle_for(&db, &writer, None).unwrap()).unwrap();
         assert_eq!(bundle[0]["name"], "release-notes");
         assign(&db, "work", &s.id, &writer.id, false).unwrap();
         assert!(for_agent(&db, &writer).unwrap().is_empty());
@@ -835,10 +920,32 @@ mod tests {
         let s = install(&db, "work", &found.source, "", &["a".into()]).await.unwrap().remove(0);
         assert_eq!(s.source, root.join("a").to_string_lossy());
         assign(&db, "work", &s.id, &writer.id, true).unwrap();
-        let bundle: serde_json::Value = serde_json::from_str(&bundle_for(&db, &writer).unwrap()).unwrap();
+        let bundle: serde_json::Value = serde_json::from_str(&bundle_for(&db, &writer, None).unwrap()).unwrap();
         let files = bundle[0]["files"].as_array().unwrap();
         assert!(files.iter().any(|f| f["path"] == "scripts/go.sh" && f["text"] == "echo go"));
         assert!(files.iter().any(|f| f["path"] == "logo.png" && f["base64"] == "iVD/AA=="));
+
+        // A sandbox with a skills mount: written to its folder, which then holds only these;
+        // the runner gets names and descriptions, and a path leaving the skill's folder is skipped.
+        let mount = tempfile::tempdir().unwrap();
+        write(mount.path(), &[("stale/SKILL.md", b"old")]);
+        let before = files_of(&db, &s.id).unwrap();
+        db.with(|c| {
+            let bad = r#"[{"path":"../escape","text":"x"},{"path":"/etc/x","text":"x"},{"path":"scripts/go.sh","text":"echo go"},{"path":"logo.png","base64":"iVD/AA=="}]"#;
+            Ok(c.execute("UPDATE skills SET files = ?1 WHERE id = ?2", (bad, &s.id))?)
+        })
+        .unwrap();
+        let named: serde_json::Value = serde_json::from_str(&bundle_for(&db, &writer, Some(mount.path())).unwrap()).unwrap();
+        assert_eq!(named, serde_json::json!([{ "name": "alpha", "description": s.description }]));
+        let alpha_dir = mount.path().join("alpha");
+        assert_eq!(std::fs::read_to_string(alpha_dir.join("scripts/go.sh")).unwrap(), "echo go");
+        assert_eq!(std::fs::read(alpha_dir.join("logo.png")).unwrap(), [0x89, 0x50, 0xff, 0x00]);
+        assert_eq!(std::fs::read_to_string(alpha_dir.join("SKILL.md")).unwrap(), s.content);
+        let mut left: Vec<_> = std::fs::read_dir(mount.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        left.sort();
+        assert_eq!(left, ["alpha"], "the stale skill is gone, nothing escaped");
+        assert!(!mount.path().join("escape").exists());
+        db.with(|c| Ok(c.execute("UPDATE skills SET files = ?1 WHERE id = ?2", (&before, &s.id))?)).unwrap();
 
         assert!(updates(&db, "work", None).await.unwrap().is_empty(), "up to date");
         write(root, &[("a/scripts/go.sh", b"echo went")]);

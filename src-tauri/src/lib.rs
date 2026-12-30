@@ -312,6 +312,8 @@ pub async fn boot(dir: &std::path::Path) -> std::result::Result<AppState, Box<dy
     if let Err(e) = gw.listen_sandbox_tcp().await {
         tracing::warn!(error = %e, "sandbox gateway port unavailable; sandboxes on VM engines cannot reach the gateway");
     }
+    // Each sandbox's skills, mounted read-only (#24).
+    skills::init_root(dir.join("skills"));
     // Sandboxes reach the gateway through this socket (Linux engines can mount it).
     #[cfg(target_os = "linux")]
     if let Err(e) = gw.listen_unix(dir.join("run")).await {

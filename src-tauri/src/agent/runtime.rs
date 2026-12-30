@@ -24,7 +24,8 @@ pub struct AgentCtx<'a> {
     pub extra: String,
     /// Its MCP servers as the SDK's `mcpServers` JSON (`mcp::config_for`); "{}" for none.
     pub mcp: String,
-    /// Its skills as `[{"name", "description", "content"}]` (`skills::bundle_for`); "[]" for none.
+    /// Its skills as `[{"name", "description"}]`, with `content` and `files` where its sandbox has
+    /// no skills mount (`skills::bundle_for`); "[]" for none.
     pub skills: String,
 }
 
