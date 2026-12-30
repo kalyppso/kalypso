@@ -244,6 +244,9 @@ export function policyHook(gw, emit) {
       emit({ t: "policy", text: `Blocked ${summary(input.tool_name, input.tool_input)}: ${reason}` });
       return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason } };
     }
-    return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } };
+    const allow = { hookEventName: "PreToolUse", permissionDecision: "allow" };
+    // The model sees the warnings too (a repeated call, say), not only the user.
+    if (d.warnings?.length) allow.additionalContext = `KALYPSO policy warnings:\n${d.warnings.map((w) => `- ${w}`).join("\n")}`;
+    return { hookSpecificOutput: allow };
   };
 }
