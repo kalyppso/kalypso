@@ -23,7 +23,7 @@ import { connectMcp, watchMcp } from "./mcp.mjs";
 import { assembleResponse, fromResponse, toResponses, usesResponses } from "./responses.mjs";
 import { SUMMARY_PROMPT, afterSummary, clearToolResults, estimate, kTokens, resultLimit, tailStart, thresholds, windowFor } from "./context.mjs";
 import { metaTools, split } from "./tool-search.mjs";
-import { DONE_NUDGE, checkpoint, clip as clipEnds, collector, notesMessage, overflowed, parseArgs, shouldNudge, stuckDetector } from "./loop.mjs";
+import { DONE_NUDGE, checkpoint, clip as clipEnds, collector, notesText, overflowed, parseArgs, shouldNudge, stuckDetector, withUserText } from "./loop.mjs";
 
 const SOCK = process.env.KALYPSO_GATEWAY_SOCK || "/run/kalypso/gateway/gateway.sock";
 const KEY_FILE = process.env.KALYPSO_GATEWAY_KEY_FILE || "/run/kalypso/secrets/KALYPSO_GATEWAY_KEY";
@@ -32,12 +32,12 @@ const AGENT_ID = process.env.KALYPSO_AGENT_ID || "agent";
 const PROVIDER = process.env.KALYPSO_PROVIDER || "";
 const MODEL = process.env.KALYPSO_MODEL || "";
 const STATE = path.join(process.env.KALYPSO_STATE_DIR || "/work/.kalypso", "agents", AGENT_ID);
+// Notes the agent keeps for itself, its own and not copied with the work; shown back to it at the end of every prompt.
+const NOTES = path.join(STATE, "notes.md");
 const MAX_OUT = 20000;
 // 0 means no limit; still stop a runaway loop eventually.
 const MAX_TURNS = Number(process.env.KALYPSO_MAX_TURNS) || 200;
 const WORK = process.env.KALYPSO_REPO_DIR || process.env.KALYPSO_CWD || "/work";
-// Notes the agent keeps for itself; shown back to it at the end of every prompt.
-const NOTES = path.join(process.env.KALYPSO_STATE_DIR || "/work/.kalypso", "notes.md");
 
 // Partial reply text ("delta") is shown live but never stored: it is gathered for a moment and
 // sent as one line, so a fast model doesn't print a line per token. Any other event drops what
@@ -545,9 +545,9 @@ async function work(task) {
     let res;
     for (let retried = false; ; retried = true) {
       // The notes go last and aren't stored: recited fresh each turn.
-      const notes = notesMessage(NOTES);
+      const notes = notesText(NOTES);
       try {
-        res = await complete({ model: MODEL, messages: withCacheMarks(notes ? [...messages, notes] : messages), tools: toolSpecs, tool_choice: "auto", ...effortParams(), ...cacheParams() });
+        res = await complete({ model: MODEL, messages: withCacheMarks(notes ? withUserText(messages, notes) : messages), tools: toolSpecs, tool_choice: "auto", ...effortParams(), ...cacheParams() });
       } catch (e) {
         emit({ t: "error", text: `Couldn't reach the model through KALYPSO: ${e.message}` });
         return;
@@ -561,7 +561,9 @@ async function work(task) {
       return;
     }
     if (shownAt >= 0 && Array.isArray(messages[shownAt]?.content)) {
-      messages[shownAt] = { role: "user", content: `${messages[shownAt].content[0].text} (shown earlier; open them again to look again)` };
+      // Text that joined the message (a checkpoint) stays.
+      const [first, ...more] = messages[shownAt].content.filter((c) => c.type === "text").map((c) => c.text);
+      messages[shownAt] = { role: "user", content: [`${first} (shown earlier; open them again to look again)`, ...more].join("\n\n") };
       shownAt = -1;
     }
     tokens.in += res.body.usage?.prompt_tokens ?? 0;
@@ -584,11 +586,11 @@ async function work(task) {
     if (msg.content?.trim()) emit({ t: "text", text: msg.content.trim() });
     const calls = msg.tool_calls ?? [];
     if (!calls.length) {
-      if (!shouldNudge({ nudged, usedTools, content: msg.content })) { finished = true; break; }
-      nudged = true;
       // An empty reply adds nothing; some APIs refuse one sent back.
       if (!msg.content?.trim()) messages.pop();
-      messages.push({ role: "user", content: DONE_NUDGE });
+      if (!shouldNudge({ nudged, usedTools, content: msg.content })) { finished = true; break; }
+      nudged = true;
+      messages = withUserText(messages, DONE_NUDGE);
       continue;
     }
     usedTools = true;
@@ -635,7 +637,7 @@ async function work(task) {
       images = [];
     }
     const halfway = checkpoint(turns, MAX_TURNS);
-    if (halfway) messages.push({ role: "user", content: halfway });
+    if (halfway) messages = withUserText(messages, halfway);
     save();
   }
   save();

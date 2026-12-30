@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { checkpoint, clip, collector, notesMessage, overflowed, parseArgs, shouldNudge, stuckDetector } from "./loop.mjs";
+import { checkpoint, clip, collector, notesText, overflowed, parseArgs, shouldNudge, stuckDetector, withUserText } from "./loop.mjs";
 
 test("clip keeps a third from the start and two thirds from the end", () => {
   assert.equal(clip("short", 10), "short");
@@ -35,6 +35,8 @@ test("arguments that aren't a JSON object are reported, not run", () => {
   for (const bad of ['{"command": "ls', "null", "[1]", '"ls"']) {
     assert.match(parseArgs(bad).error, /^Your arguments were not valid JSON: .*Call the tool again with valid JSON\.$/s, bad);
   }
+  assert.deepEqual(parseArgs({ command: "ls" }), { args: { command: "ls" } }, "already parsed by the server");
+  assert.match(parseArgs(42).error, /not valid JSON: 42\./);
   assert.equal(parseArgs("x".repeat(500)).error.length, "Your arguments were not valid JSON: . Call the tool again with valid JSON.".length + 200);
 });
 
@@ -60,14 +62,14 @@ test("checkpoints at a third and two thirds of the turns", () => {
 test("notes are read from their file, the end kept when long", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kx-notes-"));
   const file = path.join(dir, "notes.md");
-  assert.equal(notesMessage(file), null, "no file, no message");
+  assert.equal(notesText(file), null, "no file, no notes");
   fs.writeFileSync(file, "  \n");
-  assert.equal(notesMessage(file), null, "nothing written yet");
+  assert.equal(notesText(file), null, "nothing written yet");
   fs.writeFileSync(file, "- the build needs node 22\n");
-  assert.deepEqual(notesMessage(file), { role: "user", content: `Your notes (${file}):\n- the build needs node 22` });
+  assert.equal(notesText(file), `Your notes (${file}):\n- the build needs node 22`);
   fs.writeFileSync(file, "old ".repeat(1000) + "LATEST");
-  const m = notesMessage(file, 100);
-  assert.ok(m.content.endsWith("LATEST") && m.content.length < 100 + file.length + 20);
+  const m = notesText(file, 100);
+  assert.ok(m.endsWith("LATEST") && m.length < 100 + file.length + 20);
   fs.rmSync(dir, { recursive: true });
 });
 
@@ -109,11 +111,10 @@ test("two actions alternating over six steps fire", () => {
 
 test("eight steps that find nothing new fire", () => {
   const d = stuckDetector();
-  const seen = ["a", "b", "c"].map((x) => ["read_file", { path: x }, `content ${x}`]);
-  run(d, seen);
-  // Different actions in no fixed pattern, all answered with something seen before.
-  const again = [0, 1, 2, 0, 2, 1, 0, 2].map((i, k) => ["bash", { command: `cat ${k}` }, `content ${"abc"[i]}`]);
-  const r = run(d, again);
+  const read = (i) => ["read_file", { path: "abc"[i] }, `content ${"abc"[i]}`];
+  run(d, [0, 1, 2].map(read));
+  // Earlier actions again, in no fixed pattern, each answered as before.
+  const r = run(d, [0, 2, 1, 0, 1, 2, 0, 2].map(read));
   assert.deepEqual(r.slice(0, 7), Array(7).fill(null));
   assert.equal(r[7].pattern, "stale");
   assert.equal(r[7].count, 8);
@@ -125,4 +126,38 @@ test("only a working agent, or an empty stop, gets the nudge, and only once", ()
   assert.equal(shouldNudge({ nudged: false, usedTools: false, content: "  " }), true, "an empty stop");
   assert.equal(shouldNudge({ nudged: false, usedTools: false, content: null }), true);
   assert.equal(shouldNudge({ nudged: true, usedTools: true, content: "" }), false, "once per task");
+});
+
+test("normal work is not stuck: edits that all say edited, commands with no output", () => {
+  const d = stuckDetector();
+  const edits = Array.from({ length: 9 }, (_, i) => ["edit_file", { path: "a.js", old_text: `v${i}`, new_text: `v${i + 1}` }, "edited a.js"]);
+  assert.ok(run(d, edits).every((x) => x === null), "nine different edits");
+  const quiet = stuckDetector();
+  const cmds = Array.from({ length: 9 }, (_, i) => ["bash", { command: `mkdir -p d${i}` }, "(no output)\n[exit 0]"]);
+  assert.ok(run(quiet, cmds).every((x) => x === null), "nine different quiet commands");
+});
+
+test("polling a long build is not a loop", () => {
+  for (const command of ["sleep 60; tail -3 build.log", "tail -f out.log", "wait $PID; echo done", "timeout 30 curl localhost:8080", "watch -n5 ls"]) {
+    const d = stuckDetector();
+    assert.ok(run(d, Array(9).fill(["bash", { command }, "building…\n[exit 0]"])).every((x) => x === null), command);
+  }
+  const d = stuckDetector();
+  assert.equal(run(d, Array(3).fill(["bash", { command: "tail -3 build.log" }, "building…\n[exit 0]"]))[2]?.pattern, "repeat", "reading without waiting still counts");
+});
+
+test("added text joins a last user message, in a copy, so roles keep alternating", () => {
+  const tool = [{ role: "user", content: "go" }, { role: "tool", tool_call_id: "1", content: "ok" }];
+  assert.deepEqual(withUserText(tool, "Your notes"), [...tool, { role: "user", content: "Your notes" }]);
+  const said = [{ role: "system", content: "s" }, { role: "user", content: "go" }];
+  const out = withUserText(said, "Your notes");
+  assert.deepEqual(out, [{ role: "system", content: "s" }, { role: "user", content: "go\n\nYour notes" }]);
+  assert.equal(said[1].content, "go", "the stored history is untouched");
+  const image = [{ role: "user", content: [{ type: "text", text: "The image you opened: a.png" }, { type: "image_url", image_url: { url: "data:" } }] }];
+  const withImage = withUserText(image, "checkpoint");
+  assert.deepEqual(withImage[0].content.at(-1), { type: "text", text: "checkpoint" });
+  assert.equal(image[0].content.length, 2);
+  for (const msgs of [out, withImage, withUserText(tool, "n")]) {
+    for (let i = 1; i < msgs.length; i++) assert.ok(!(msgs[i].role === "user" && msgs[i - 1].role === "user"), "never two user messages in a row");
+  }
 });

@@ -45,7 +45,8 @@ export const shouldNudge = ({ nudged, usedTools, content }) => !nudged && (usedT
 
 /** Arguments the model sent, or `{ error }` (the tool result) when they aren't a JSON object. */
 export function parseArgs(raw) {
-  const text = raw || "{}";
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) return { args: raw };
+  const text = raw == null || raw === "" ? "{}" : String(raw);
   try {
     const v = JSON.parse(text);
     if (v && typeof v === "object" && !Array.isArray(v)) return { args: v };
@@ -67,18 +68,32 @@ export function checkpoint(turns, max) {
   return `You've used ${turns} of ${max} turns. List what is verified done, what is left, and whether your approach is working. If it isn't, change it now.`;
 }
 
-/** The agent's notes file as a message for the end of the prompt (not stored), or null. */
-export function notesMessage(file, cap = 2000) {
+/** The agent's notes file as text for the end of the prompt (not stored), or null. */
+export function notesText(file, cap = 2000) {
   let text;
   try { text = fs.readFileSync(file, "utf8").trim(); } catch { return null; }
   if (!text) return null;
   if (text.length > cap) text = "…" + text.slice(-cap);
-  return { role: "user", content: `Your notes (${file}):\n${text}` };
+  return `Your notes (${file}):\n${text}`;
+}
+
+/**
+ * The messages with `text` added for the model as a user message. When the last message already
+ * is one, the text joins it: local chat templates (Mistral, Gemma) refuse two user messages in a
+ * row. Returns a new array; the messages given are not changed.
+ */
+export function withUserText(messages, text) {
+  const last = messages.at(-1);
+  if (last?.role !== "user") return [...messages, { role: "user", content: text }];
+  const content = Array.isArray(last.content) ? [...last.content, { type: "text", text }] : `${last.content ?? ""}\n\n${text}`;
+  return [...messages.slice(0, -1), { ...last, content }];
 }
 
 const hash = (s) => crypto.createHash("sha1").update(String(s)).digest("hex");
 // A failed step: a non-zero exit, or one of the tools' own failure messages.
 const failed = (r) => /\[exit (?!0\])[^\]]*\]/.test(r) || /^(failed:|could not run|not changed:|Blocked by KALYPSO|There is no tool|Your arguments were not valid JSON)/.test(r);
+// Waiting on something that changes by itself: the same command seeing the same output is no loop.
+const polls = (tool, args) => tool === "bash" && /\b(sleep|wait|timeout|watch)\b|\btail\s+-\w*[fF]|--follow/.test(String(args?.command ?? ""));
 // The error, without numbers (times, pids, line counts) that change between identical failures.
 const errorOf = (r) => hash(r.slice(-300).replace(/\d+/g, "#"));
 
@@ -103,14 +118,17 @@ export function stuckDetector({ ask = false } = {}) {
   return {
     observe(tool, args, result) {
       result = String(result);
-      const s = { action: `${tool} ${JSON.stringify(args ?? {})}`, result: hash(result), error: failed(result) ? errorOf(result) : null };
-      stale = seen.has(s.result) ? stale + 1 : 0;
-      seen.add(s.result);
+      const s = { action: hash(`${tool} ${JSON.stringify(args ?? {})}`), result: hash(result), error: failed(result) ? errorOf(result) : null };
+      const poll = polls(tool, args);
+      // Nothing new: this action has given this result before (an edit saying "edited" is new work).
+      const pair = `${s.action} ${s.result}`;
+      if (!poll) stale = seen.has(pair) ? stale + 1 : 0;
+      seen.add(pair);
       steps.push(s);
       const last = steps.at(-1);
       let same = 0;
       while (same < steps.length && steps.at(-1 - same).action === last.action && steps.at(-1 - same).result === last.result) same++;
-      if (same >= 3) return fire("repeat", same, `repeat ${last.action}`);
+      if (same >= 3 && !poll) return fire("repeat", same, `repeat ${last.action}`);
       let errs = 0;
       while (last.error && errs < steps.length && steps.at(-1 - errs).action === last.action && steps.at(-1 - errs).error === last.error) errs++;
       if (errs >= 3) return fire("error", errs, `error ${last.action}`);
