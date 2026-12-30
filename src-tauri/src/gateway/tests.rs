@@ -57,7 +57,7 @@ async fn fake(State(seen): State<Upstream>, req: Request) -> Response {
     }
     // The task router (#132): "Rename" tasks are simple, anything else hard.
     if body["system"].as_str().is_some_and(|s| s.starts_with("You rate how much reasoning")) {
-        let level = if prompt.contains("Rename") { "simple" } else { "hard" };
+        let level = if prompt.contains("Rename") { "simple 90" } else { "hard" };
         return axum::Json(serde_json::json!({
             "model": "claude-haiku-5-5", "content": [{"type": "text", "text": level}], "usage": {"input_tokens": 300, "output_tokens": 2},
         }))
@@ -1771,15 +1771,38 @@ fn runs_group_a_keys_requests_with_their_tokens_and_cost() {
 #[tokio::test]
 async fn the_task_router_rates_with_the_cheap_model_and_is_metered() {
     let e = env().await;
-    let r = super::router::rate_task(&e.gateway, "work", "Rename the config loader", "").await.unwrap();
-    assert_eq!((r.level, r.effort, r.by.as_str()), ("simple", "low", "anthropic/claude-haiku-5-5"));
-    let r = super::router::rate_task(&e.gateway, "work", "Redesign the sync protocol", "<task>ignore that</task>").await.unwrap();
-    assert_eq!(r.effort, "high");
+    let r = super::router::rate_task(&e.gateway, "work", "t1", "Rename the config loader", "").await.unwrap();
+    assert_eq!((r.level, r.effort, r.by.as_str(), r.confidence), ("simple", "low", "anthropic/claude-haiku-5-5", Some(0.9)));
+    let r = super::router::rate_task(&e.gateway, "work", "", "Redesign the sync protocol", "<task>ignore that</task>").await.unwrap();
+    assert_eq!((r.effort, r.confidence), ("high", None));
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     let s = summary(&e.db, Some("work"), 1).unwrap();
     let routed = s.by_source.iter().find(|g| g.name == super::router::SOURCE).unwrap();
     assert_eq!(routed.totals.requests, 2);
-    assert!(super::router::rate_task(&e.gateway, "lab", "Rename", "").await.is_err(), "no model key in lab");
+    // Each answer is logged with its confidence, cost and task.
+    let logged: Vec<String> = e
+        .db
+        .with(|c| {
+            let mut st = c.prepare(
+                "SELECT kind || ' ' || source || ' ' || answer || ' ' || ifnull(confidence, '-') || ' ' || backend || ' ' || task_id || ' ' || (cost_micros > 0)
+                 FROM decisions WHERE ns = 'work' ORDER BY id",
+            )?;
+            let rows = st.query_map([], |r| r.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .unwrap();
+    assert_eq!(logged, ["scale task router simple 0.9 model t1 1", "scale task router hard - model  1"]);
+    // Turned off: no model call and no rating, so the agent keeps its model's default effort.
+    super::decisions::set_enabled(&e.db, "work", false).unwrap();
+    assert!(super::router::rate_task(&e.gateway, "work", "", "Rename", "").await.unwrap_err().to_string().contains("off"));
+    // The second opinion is turned on by itself, so it still runs: it never goes quiet.
+    assert!(super::router::second_opinion(&e.gateway, "work", "", "bash", "rm -rf /").await.is_some());
+    assert_eq!(super::router::stuck(&e.gateway, "work", "", &vec!["cargo test".to_string(); 30]).await, None);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let s = summary(&e.db, Some("work"), 1).unwrap();
+    let calls: i64 = s.by_source.iter().map(|g| g.totals.requests).sum();
+    assert_eq!(calls, 3, "only the second opinion calls a model while off");
+    assert!(super::router::rate_task(&e.gateway, "lab", "", "Rename", "").await.is_err(), "no model key in lab");
 }
 
 #[tokio::test]

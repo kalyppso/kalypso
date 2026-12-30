@@ -39,6 +39,7 @@ use pricing::Pricing;
 pub mod agents;
 pub mod cleanup;
 pub mod embeddings;
+pub mod decisions;
 pub mod git;
 pub mod kx;
 pub mod links;
@@ -975,7 +976,8 @@ struct Call {
 }
 
 impl Call {
-    fn finish(&self, status: u16, usage: Option<Usage>, model: Option<String>) {
+    /// Record the call; returns what it cost, if priced.
+    fn finish(&self, status: u16, usage: Option<Usage>, model: Option<String>) -> Option<i64> {
         let u = usage.unwrap_or_default();
         let model = model.unwrap_or_else(|| self.model.clone());
         let cost = if usage.is_some() { self.gw.pricing.table().cost_micros(&model, &u) } else { Some(0) };
@@ -997,6 +999,7 @@ impl Call {
             tracing::error!(error = %e, "could not record model usage");
         }
         let _ = self.gw.events.send(ev);
+        cost
     }
 }
 

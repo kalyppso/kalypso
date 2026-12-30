@@ -186,6 +186,11 @@ impl Supervisor {
         }
     }
 
+    /// A status line in an agent's transcript.
+    pub fn note(&self, a: &AgentRecord, run_id: &str, text: &str) {
+        self.event(a, run_id, "status", text);
+    }
+
     /// Start an agent in its sandbox, starting the sandbox first if it is stopped.
     pub async fn start(self: &Arc<Self>, ns: &str, id: &str) -> Result<AgentRecord> {
         if self.is_live(id) {

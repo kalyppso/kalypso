@@ -1701,6 +1701,8 @@ mod parity {
         ("policy_judge_set", "kalypso can't pick who judges it"),
         ("policy_second_opinion", "whether calls get a second opinion, in Settings"),
         ("policy_second_opinion_set", "kalypso can't turn off a check on itself"),
+        ("decisions_enabled", "whether the cheap model sees agents' work, in Settings"),
+        ("decisions_enabled_set", "what the cheap model may see is the user's call"),
         ("policy_pending", "kalypso can't see or answer approvals"),
         ("policy_decide", "kalypso can't answer its own approvals"),
         ("sandbox_providers", "container engines on the user's machine"),
