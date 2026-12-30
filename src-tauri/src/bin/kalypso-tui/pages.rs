@@ -548,7 +548,7 @@ impl Playbooks {
             }
             let phase = r.phase.clone();
             self.armed = Some(r.id.clone());
-            return Out::Toast(format!("s again to skip {phase}: its open tasks are left as they are"));
+            return Out::Toast(format!("s again to skip {phase}: its open tasks are cancelled"));
         }
         match k.code {
             KeyCode::Enter | KeyCode::Char('r') if !b.error.is_empty() => {
