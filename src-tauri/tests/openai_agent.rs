@@ -121,14 +121,15 @@ async fn an_agent_on_any_openai_compatible_model_works_within_policy() {
     assert!(has("tool", "bash  echo kalypso-any"), "{dump}");
     assert!(has("policy", "Blocked bash  git push --force origin main"), "the force-push was not blocked:\n{dump}");
     assert!(has("text", "force-push was blocked"), "{dump}");
-    assert!(has("result", "Done · 3 turns"), "{dump}");
+    // The fourth turn is the one evidence nudge after a tool-using stop (loop.mjs).
+    assert!(has("result", "Done · 4 turns"), "{dump}");
 
     // The allowed command ran in the sandbox.
     let (code, out) = sandbox::exec(&rt, &ns, &sb.id, &["cat", "/work/done.txt"], false).await.unwrap();
     assert_eq!((code, out.trim()), (0, "kalypso-any"));
     // The provider got the real key and the tools; the sandbox never held that key.
     let calls = seen.lock().unwrap().clone();
-    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert_eq!(calls.len(), 4, "{calls:?}");
     assert!(calls.iter().all(|(auth, tools)| auth == "Bearer sk-local-real-key" && *tools == 5), "{calls:?}");
     let (_, leak) = sandbox::exec(&rt, &ns, &sb.id, &["sh", "-c", "grep -rl sk-local-real-key /run /tmp /work 2>/dev/null; true"], false)
         .await
