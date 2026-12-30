@@ -535,6 +535,26 @@ output = 4.4
 cache_read = 0.275
 cache_write = 1.1
 
+[models."text-embedding-3-large"]
+input = 0.13
+output = 0
+cache_write = 0.13
+
+[models."text-embedding-3-small"]
+input = 0.02
+output = 0
+cache_write = 0.02
+
+[models."text-embedding-ada-002"]
+input = 0.1
+output = 0
+cache_write = 0.1
+
+[models."text-embedding-ada-002-v2"]
+input = 0.1
+output = 0
+cache_write = 0.1
+
 # ---------- gemini ----------
 
 [models."deep-research-max-preview-04-2026"]
@@ -668,6 +688,21 @@ input = 3
 output = 15
 cache_read = 0.15
 cache_write = 3
+
+[models."gemini-embedding-001"]
+input = 0.15
+output = 0
+cache_write = 0.15
+
+[models."gemini-embedding-2"]
+input = 0.2
+output = 0
+cache_write = 0.2
+
+[models."gemini-embedding-2-preview"]
+input = 0.2
+output = 0
+cache_write = 0.2
 
 [models."gemini-exp-1114"]
 input = 0
@@ -1127,6 +1162,18 @@ output = 0.9
 cache_read = 0.03
 cache_write = 0.3
 
+[models."codestral-embed"]
+input = 0.15
+output = 0
+cache_read = 0.015
+cache_write = 0.15
+
+[models."codestral-embed-2505"]
+input = 0.15
+output = 0
+cache_read = 0.015
+cache_write = 0.15
+
 [models."codestral-latest"]
 input = 0.3
 output = 0.9
@@ -1268,6 +1315,18 @@ input = 0.3
 output = 0.9
 cache_read = 0.03
 cache_write = 0.3
+
+[models."mistral-embed"]
+input = 0.1
+output = 0
+cache_read = 0.01
+cache_write = 0.1
+
+[models."mistral-embed-2312"]
+input = 0.1
+output = 0
+cache_read = 0.01
+cache_write = 0.1
 
 [models."mistral-large-2512"]
 input = 0.5
@@ -1515,6 +1574,11 @@ output = 1.49
 cache_write = 0.99
 
 # ---------- together_ai ----------
+
+[models."BAAI/bge-base-en-v1.5"]
+input = 0.008
+output = 0
+cache_write = 0.008
 
 [models."MiniMaxAI/MiniMax-M2.7"]
 input = 0.3
@@ -1898,6 +1962,16 @@ cache_write = 0.3
 input = 1.8
 output = 1.8
 cache_write = 1.8
+
+[models."together-ai-embedding-151m-to-350m"]
+input = 0.016
+output = 0
+cache_write = 0.016
+
+[models."together-ai-embedding-up-to-150m"]
+input = 0.008
+output = 0
+cache_write = 0.008
 
 [models."together-ai-up-to-4b"]
 input = 0.1
@@ -3212,6 +3286,21 @@ cache_write = 0.45
 input = 0.9
 output = 0.9
 cache_write = 0.9
+
+[models."accounts/fireworks/models/qwen3-embedding-0p6b"]
+input = 0
+output = 0
+cache_write = 0
+
+[models."accounts/fireworks/models/qwen3-embedding-4b"]
+input = 0
+output = 0
+cache_write = 0
+
+[models."accounts/fireworks/models/qwen3-embedding-8b"]
+input = 0.1
+output = 0
+cache_write = 0.1
 
 [models."accounts/fireworks/models/qwen3-next-80b-a3b-instruct"]
 input = 0.9

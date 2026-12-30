@@ -7,14 +7,35 @@ use std::time::Instant;
 
 use super::{unpriced, Call, Format, Gateway, Meter};
 use crate::error::{KalypsoError, Result};
-use crate::providers::{preset, secret_prefix};
+use crate::providers::{check_id, preset, secret_prefix};
 
 pub const SOURCE: &str = "memory";
-/// Texts per request: well under every provider's limit.
-const BATCH: usize = 128;
+/// Texts per request: Gemini takes at most 100.
+const BATCH: usize = 96;
+/// Characters per request (about 8k tokens): Mistral takes about 16k tokens.
+const BATCH_CHARS: usize = 32_000;
+
+/// `texts` in requests of at most [`BATCH`] texts and [`BATCH_CHARS`] characters (a longer text
+/// goes alone). A caller that stores each batch's vectors keeps them when a later batch fails.
+pub fn batches(texts: &[String]) -> Vec<&[String]> {
+    let mut out = Vec::new();
+    let (mut start, mut chars) = (0, 0);
+    for (i, t) in texts.iter().enumerate() {
+        if i > start && (i - start == BATCH || chars + t.len() > BATCH_CHARS) {
+            out.push(&texts[start..i]);
+            (start, chars) = (i, 0);
+        }
+        chars += t.len();
+    }
+    if start < texts.len() {
+        out.push(&texts[start..]);
+    }
+    out
+}
 
 /// Each text's unit vector from `provider`'s `model`, in order (None for an empty one).
 pub async fn embeddings(gw: &Arc<Gateway>, ns: &str, provider: &str, model: &str, texts: &[String]) -> Result<Vec<Option<Vec<f32>>>> {
+    check_id(provider)?;
     let prefix = secret_prefix(provider);
     let base = gw
         .vault
@@ -30,7 +51,7 @@ pub async fn embeddings(gw: &Arc<Gateway>, ns: &str, provider: &str, model: &str
     let http = reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(10)).timeout(std::time::Duration::from_secs(20));
     let http = http.build().map_err(net)?;
     let mut out = Vec::with_capacity(texts.len());
-    for chunk in texts.chunks(BATCH) {
+    for chunk in batches(texts) {
         let call = Call {
             gw: gw.clone(),
             key_id: String::new(),
@@ -79,4 +100,20 @@ fn vectors(v: &serde_json::Value, n: usize) -> Result<Vec<Option<Vec<f32>>>> {
         return Err(KalypsoError::Invalid("the embedding provider sent no vectors".into()));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batches_stay_under_count_and_size() {
+        let n = |b: Vec<&[String]>| b.iter().map(|c| c.len()).collect::<Vec<_>>();
+        assert!(batches(&[]).is_empty());
+        assert_eq!(n(batches(&vec!["a".to_string(); 200])), [96, 96, 8]);
+        let big = vec!["x".repeat(20_000); 3];
+        assert_eq!(n(batches(&big)), [1, 1, 1]);
+        let huge = vec!["x".repeat(40_000), "y".into()];
+        assert_eq!(n(batches(&huge)), [1, 1], "a text over the size goes alone");
+    }
 }

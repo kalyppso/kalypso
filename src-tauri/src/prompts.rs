@@ -222,6 +222,9 @@ pub fn set_chat_settings(db: &Db, ns: &str, s: ChatSettings) -> Result<ChatSetti
     if !e.is_empty() && !e.split_once('/').is_some_and(|(p, m)| !p.is_empty() && p != "anthropic" && !m.trim().is_empty()) {
         return Err(KalypsoError::Invalid(format!("pick an embedding model as provider/model, not {e}")));
     }
+    if let Some((p, _)) = e.split_once('/') {
+        crate::providers::check_id(p)?;
+    }
     if s.instructions.len() > MAX_PROMPT {
         return Err(KalypsoError::Invalid(format!("instructions are at most {MAX_PROMPT} characters")));
     }
@@ -439,7 +442,7 @@ mod tests {
         assert!(!compose(&db, &master).unwrap().contains("acme/platform"));
         assert!(!compose(&db, &worker).unwrap().contains("Memory:"));
         assert!(set_chat_settings(&db, "work", ChatSettings { style: "loud".into(), ..Default::default() }).is_err());
-        for bad in ["text-embedding-3-small", "anthropic/x", "openai/ "] {
+        for bad in ["text-embedding-3-small", "anthropic/x", "openai/ ", "OpenAI/x", "foo bar/x"] {
             assert!(set_chat_settings(&db, "work", ChatSettings { embeddings: bad.into(), ..Default::default() }).is_err(), "{bad}");
         }
         let s = ChatSettings { embeddings: " openai/text-embedding-3-small ".into(), ..Default::default() };

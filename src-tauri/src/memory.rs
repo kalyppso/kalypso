@@ -209,30 +209,40 @@ fn semantic(db: &Db, e: &crate::embed::Embedder, ns: &str, viewer: Viewer, text:
             .query_map((ns, &name), |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?)
     })?;
-    // The query rides along with the stale memories: one request to a provider.
-    let mut texts: Vec<String> = stale.iter().map(|(_, t)| t.clone()).collect();
-    texts.push(text.to_string());
-    let mut vectors = match e.embed(&texts) {
-        Ok(v) => v,
+    let Some(q) = (match e.embed(&[text.to_string()]) {
+        Ok(mut v) => v.pop().flatten(),
         Err(err) => {
             tracing::warn!(error = %err, model = %name, "memory embeddings failed; recalling by keywords");
             return Ok(vec![]);
         }
+    }) else {
+        return Ok(vec![]);
     };
-    let q = vectors.pop().flatten();
-    db.with(|c| {
-        for ((id, t), v) in stale.iter().zip(vectors) {
-            // No known word: an empty vector, which matches nothing and isn't retried.
-            let v = v.map(|v| crate::embed::to_blob(&v)).unwrap_or_default();
-            // Only if it wasn't edited meanwhile: an edit's vector is made by the next search.
-            c.execute(
-                "UPDATE memories SET embedding = ?1, embedding_model = ?2 WHERE id = ?3 AND COALESCE(abstract, '') || char(10) || text = ?4",
-                (v, &name, id, t),
-            )?;
-        }
-        Ok(())
-    })?;
-    let Some(q) = q else { return Ok(vec![]) };
+    let texts: Vec<String> = stale.iter().map(|(_, t)| t.clone()).collect();
+    let mut done = 0;
+    // Stored batch by batch, so a failure keeps (and doesn't bill again) the batches before it.
+    for batch in crate::gateway::embeddings::batches(&texts) {
+        let vectors = match e.embed(batch) {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::warn!(error = %err, model = %name, "memory embeddings failed; comparing the memories embedded so far");
+                break;
+            }
+        };
+        db.with(|c| {
+            for ((id, t), v) in stale[done..].iter().zip(vectors) {
+                // No known word: an empty vector, which matches nothing and isn't retried.
+                let v = v.map(|v| crate::embed::to_blob(&v)).unwrap_or_default();
+                // Only if it wasn't edited meanwhile: an edit's vector is made by the next search.
+                c.execute(
+                    "UPDATE memories SET embedding = ?1, embedding_model = ?2 WHERE id = ?3 AND COALESCE(abstract, '') || char(10) || text = ?4",
+                    (v, &name, id, t),
+                )?;
+            }
+            Ok(())
+        })?;
+        done += batch.len();
+    }
     let (sees, me) = viewer.sees();
     db.with(|c| {
         let sql = format!("SELECT {COLS}, m.embedding FROM memories m WHERE m.ns = ?1 AND ({sees}) AND m.embedding_model = ?2")

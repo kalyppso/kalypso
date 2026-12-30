@@ -1898,7 +1898,8 @@ async fn fake_embeddings(
 ) -> Response {
     let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
     seen.lock().unwrap().push((auth, b.clone()));
-    if b["model"] == "broken" {
+    let boom = b["input"].as_array().unwrap().iter().any(|t| t.as_str().unwrap().contains("boom"));
+    if b["model"] == "broken" || boom {
         return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(serde_json::json!({"error": {"message": "down"}}))).into_response();
     }
     let texts: Vec<String> = b["input"].as_array().unwrap().iter().map(|t| t.as_str().unwrap().to_lowercase()).collect();
@@ -1908,7 +1909,7 @@ async fn fake_embeddings(
         .enumerate()
         .map(|(i, t)| serde_json::json!({"index": i, "embedding": [count(t, &["ship", "release", "deploy"]), count(t, &["postgres", "database"]), 0.1]}))
         .collect();
-    axum::Json(serde_json::json!({"data": data, "model": b["model"], "usage": {"prompt_tokens": 7 * texts.len(), "total_tokens": 7 * texts.len()}}))
+    axum::Json(serde_json::json!({"data": data, "model": b["model"], "usage": {"prompt_tokens": 1000 * texts.len(), "total_tokens": 1000 * texts.len()}}))
         .into_response()
 }
 
@@ -1948,7 +1949,7 @@ async fn a_provider_can_embed_memories_through_the_gateway() {
     let metered: i64 = db
         .with(|c| {
             Ok(c.query_row(
-                "SELECT COUNT(*) FROM usage_events WHERE source = 'memory' AND provider = 'openai' AND input_tokens > 0",
+                "SELECT COUNT(*) FROM usage_events WHERE source = 'memory' AND provider = 'openai' AND input_tokens > 0 AND cost_micros > 0",
                 [],
                 |r| r.get(0),
             )?)
@@ -1960,6 +1961,24 @@ async fn a_provider_can_embed_memories_through_the_gateway() {
     pick("openai/text-embedding-3-large");
     assert_eq!(recall(&db, "work", Viewer::User, "postgres", 5).unwrap()[0].text, "Postgres is the database.");
     assert!(models().iter().all(|m| m.as_deref() == Some("openai/text-embedding-3-large")));
+
+    // A batch that fails keeps the ones before it, and only the rest is sent again.
+    db.with(|c| {
+        for i in 0..=100 {
+            let text = if i == 100 { "boom".to_string() } else { format!("filler {i}") };
+            c.execute(
+                "INSERT INTO memories (id, ns, text, source, scope) VALUES (?1, 'work', ?2, 'you', 'namespace')",
+                (format!("f{i}"), text),
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    pick("openai/flaky");
+    assert_eq!(recall(&db, "work", Viewer::User, "how do we ship", 5).unwrap()[0].text, "Releases go through the tag workflow.");
+    assert_eq!(models().iter().filter(|m| m.as_deref() == Some("openai/flaky")).count(), 96);
+    recall(&db, "work", Viewer::User, "how do we ship", 5).unwrap();
+    assert_eq!(seen.lock().unwrap().last().unwrap().1["input"].as_array().unwrap().len(), 7);
 
     // A provider that fails leaves recall to keywords.
     pick("openai/broken");
