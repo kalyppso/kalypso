@@ -48,9 +48,11 @@ use pages::{Ask, Op, Out};
 use theme::*;
 
 pub const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-const PAGES: [&str; 11] = ["Chat", "Crew", "Board", "Playbooks", "Inbox", "Sandboxes", "Spend", "Proofs", "Models", "Vault", "Servers"];
+const PAGES: [&str; 12] =
+    ["Chat", "Crew", "Board", "Playbooks", "Inbox", "Sandboxes", "Spend", "Proofs", "Models", "Vault", "Servers", "Policies"];
 /// After Vault, with no number key: H/L, a click or :servers.
 const SERVERS: usize = 10;
+const POLICIES: usize = 11;
 const PROOFS: usize = 7;
 /// The sidebar's width, its edge included, for a terminal `width` wide: narrower on medium
 /// terminals, and none on narrow ones (pages still open with their number keys).
@@ -68,7 +70,7 @@ fn sidebar(width: u16) -> u16 {
 }
 /// The first page's row in the sidebar.
 const NAV_TOP: u16 = 3;
-const ICONS: [&str; 11] = ["✻", "◉", "▦", "⟳", "◐", "⎔", "$", "✓", "◇", "⚿", "⌂"];
+const ICONS: [&str; 12] = ["✻", "◉", "▦", "⟳", "◐", "⎔", "$", "✓", "◇", "⚿", "⌂", "§"];
 const MODELS: usize = 8;
 const VAULT: usize = 9;
 const INBOX: usize = 4;
@@ -160,6 +162,9 @@ struct App {
     proofs: pages::Proofs,
     vault: pages::Vault,
     servers: pages::Servers,
+    policies: pages::Policies,
+    /// The `n` form on Policies, while it is open.
+    policy_form: Option<form::Form>,
     /// An agent's questions, as a form, while one waits for you.
     form: Option<form::Form>,
     models: pages::Models,
@@ -223,6 +228,8 @@ impl App {
             proofs: Default::default(),
             vault: Default::default(),
             servers: Default::default(),
+            policies: Default::default(),
+            policy_form: None,
             form: None,
             models: Default::default(),
             last_page: 0,
@@ -361,6 +368,7 @@ impl App {
             MODELS => self.models.load(&st, &ns),
             VAULT => self.vault.load(&st, &ns),
             SERVERS => self.servers.load(&st, &ns),
+            POLICIES => self.policies.load(&st, &ns),
             _ => Ok(()),
         };
         if let Err(e) = loaded {
@@ -405,6 +413,7 @@ impl App {
             PROOFS => self.proofs.draw(f, body),
             VAULT => self.vault.draw(f, body),
             SERVERS => self.servers.draw(f, body),
+            POLICIES => self.policies.draw(f, body, &self.approvals),
             _ => self.models.draw(f, body),
         }
         if self.shell.open {
@@ -432,7 +441,7 @@ impl App {
         }
         self.bottom_line(f, line);
 
-        if let Some(form) = self.form.as_ref().filter(|f| !f.hidden) {
+        if let Some(form) = self.policy_form.as_ref().or(self.form.as_ref().filter(|f| !f.hidden)) {
             let h = form.height(body.width).min(body.height);
             form.draw(f, Rect { y: body.bottom() - h, height: h, ..body });
         }
@@ -679,6 +688,7 @@ impl App {
                     ("d d", "remove"),
                 ]
             }
+            POLICIES => vec![("j/k", "pick"), ("enter", "open"), ("n", "new server policy"), ("d d", "delete"), ("y/x", "approve/reject")],
             _ => vec![],
         };
         k.extend([("H/L", "page"), (":", "command"), ("!", "shell"), ("ctrl-t", "terminal")]);
@@ -1121,6 +1131,22 @@ fn key(app: &mut App, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) -> bool {
             return false;
         }
         _ => {}
+    }
+
+    // The new-policy form takes the keys while it's up; esc drops it.
+    if app.overlay.is_none() && app.mode != Mode::Command {
+        if let Some(form) = app.policy_form.as_mut() {
+            let done = form.key(&k);
+            match done {
+                form::Done::Nothing if !form.hidden => {}
+                form::Done::Submit(a) => {
+                    app.policy_form = None;
+                    act(app, pages::Policies::submitted(&a), tx);
+                }
+                _ => app.policy_form = None,
+            }
+            return false;
+        }
     }
 
     // A question takes the keys while it's up.
@@ -1577,6 +1603,7 @@ fn normal_key(app: &mut App, k: KeyEvent, tx: &mpsc::UnboundedSender<Msg>) -> bo
                 MODELS => app.models.key(&k),
                 VAULT => app.vault.key(&k),
                 SERVERS => app.servers.key(&k),
+                POLICIES => app.policies.key(&k, &app.approvals),
                 _ => Out::None,
             };
             act(app, out, tx);
@@ -1806,6 +1833,7 @@ fn mouse(app: &mut App, m: MouseEvent, area: Rect, tx: &mpsc::UnboundedSender<Ms
                 MODELS => app.models.click(row),
                 VAULT => app.vault.click(row),
                 SERVERS => app.servers.click(row),
+                POLICIES => app.policies.click(row),
                 _ => {}
             }
             false
@@ -1856,6 +1884,7 @@ fn act(app: &mut App, out: Out, tx: &mpsc::UnboundedSender<Msg>) {
             }
             Err(e) => app.toast(e.to_string(), true),
         },
+        Out::NewPolicy => app.policy_form = Some(pages::Policies::form(&app.ns)),
         Out::RunFor(request) => {
             if app.books.names().is_empty() {
                 let _ = app.books.load(&app.state.clone(), &app.ns.clone());
@@ -2207,6 +2236,11 @@ fn spawn_op(app: &mut App, op: Op, tx: &mpsc::UnboundedSender<Msg>) {
                         "up" => format!("{} is up ({} ms)", s.name, s.latency_ms.unwrap_or(0)),
                         _ => format!("{}: {} {}", s.name, s.status.replace('_', " "), s.reason),
                     }
+                }
+                Op::PolicyCreate(p) => format!("{} added", ipc::policy_create(c(), ns, p)?.name),
+                Op::PolicyDelete { id, name } => {
+                    ipc::policy_delete(c(), ns, id)?;
+                    format!("{name} deleted")
                 }
                 Op::ServerTrust { id } => format!("{}: new host key trusted", ipc::server_trust_key(c(), ns, id).await?.name),
                 Op::ServerDelete { id, name } => {

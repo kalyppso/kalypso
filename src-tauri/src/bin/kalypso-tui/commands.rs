@@ -26,6 +26,7 @@ pub const COMMANDS: &[Cmd] = &[
     c("spend", "", "go to Spend"),
     c("proofs", "", "go to Proofs: what the agents showed works"),
     c("models", "", "go to Models: providers, keys and models"),
+    c("policies", "", "go to Policies: rules and calls waiting for approval"),
     c("model", "<provider/model>", "change the model of whoever chat talks to"),
     c("export", "", "save this conversation as Markdown"),
     c("new", "", "start a new conversation with kalypso"),
