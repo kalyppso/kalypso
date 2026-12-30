@@ -20,4 +20,9 @@ describe("forkPointFor", () => {
     expect(forkPointFor([p(2, "a".repeat(200), "2026-12-01 10:00:00")], { text: "a".repeat(300), ts: "2026-12-01 10:00:00" })).toBe(2);
     expect(forkPointFor(turns, { text: "something else", ts: "2026-12-01 10:00:00" })).toBeUndefined();
   });
+  it("ignores the same text far away in time, and a short message that only starts the same", () => {
+    const turns = [p(3, "continue", "2026-12-01 09:00:00"), p(4, "yes", "2026-12-01 10:00:00")];
+    expect(forkPointFor(turns, { text: "continue", ts: "2026-12-01 12:00:00" })).toBeUndefined();
+    expect(forkPointFor(turns, { text: "yes, go on", ts: "2026-12-01 10:00:01" })).toBeUndefined();
+  });
 });

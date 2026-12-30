@@ -1311,9 +1311,9 @@ pub async fn agent_fork_apply(s: Core<'_>, ns: String, id: String, paths: Vec<St
 #[tauri::command]
 pub async fn agent_fork_promote(s: Core<'_>, ns: String, id: String) -> Result<AgentRecord> {
     ensure_ns(&s, &ns)?;
-    if let Some(parent) = agent::fork::parent_of(&s.db, &ns, &id)? {
-        s.agents.stop(&ns, &parent, "replaced by its fork").await?;
-    }
+    // Checked before the stop, so a refused promote leaves the parent running.
+    let parent = agent::fork::promotable(&s.db, &ns, &id)?;
+    s.agents.stop(&ns, &parent.id, "replaced by its fork").await?;
     agent::fork::promote(&s.db, &ns, &id)
 }
 

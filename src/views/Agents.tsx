@@ -428,7 +428,7 @@ function LiveAgentDetail({ agent: a, onBack, onOpen }: { agent: Agent; onBack: (
                 <button className="btn sm" onClick={() => setReviewing(true)}>Review changes</button>
                 {runner && <button className="btn sm" onClick={() => setComparing(true)}>Compare</button>}
                 <button className="btn sm" disabled={busy} title={`${a.name} takes ${parent.name}'s place and name. ${parent.name} is stopped and kept, renamed.`}
-                  onClick={() => confirm(`Replace ${parent.name} with ${a.name}? ${parent.name} is stopped and kept as ${parent.name}-archived, and ${a.name} is renamed ${parent.name}.`) && act(`${a.name} replaced ${parent.name}`, () => api.agentForkPromote(state.ns, a.id))}>Promote</button>
+                  onClick={() => confirm(`Replace ${parent.name} with ${a.name}? ${parent.name} is stopped and kept under an -archived name, and ${a.name} is renamed ${parent.name}.`) && act(`${a.name} replaced ${parent.name}`, () => api.agentForkPromote(state.ns, a.id))}>Promote</button>
               </div>
               {reviewing && <ForkChanges agent={a} parent={parent} onClose={() => setReviewing(false)} />}
               {comparing && <ForkCompare agent={a} parent={parent} onClose={() => setComparing(false)} />}
@@ -848,10 +848,11 @@ type ForkFrom = { text: string; ts: string };
 
 const when = (ts: string) => Date.parse(`${ts.replace(" ", "T")}Z`);
 
-/** The conversation point for a message in the transcript: the stored message with its text, nearest in time. */
+/** The conversation point for a message in the transcript: the stored message with its text, nearest in time
+ * and within 2 minutes of it. Stored text is clipped to 200 characters, so only a clipped one matches by prefix. */
 export function forkPointFor(turns: ForkPoint[], from: ForkFrom): number | undefined {
-  const same = turns.filter((t) => t.text && from.text.startsWith(t.text));
   const at = when(from.ts);
+  const same = turns.filter((t) => t.text && (t.text.length < 200 ? from.text === t.text : from.text.startsWith(t.text)) && Math.abs(when(t.ts) - at) <= 120_000);
   return same.reduce<ForkPoint | undefined>((best, t) => (!best || Math.abs(when(t.ts) - at) < Math.abs(when(best.ts) - at) ? t : best), undefined)?.seq;
 }
 
@@ -864,6 +865,7 @@ function ForkAgent({ agent: a, from, onClose, onForked }: { agent: Agent; from?:
   const runner = a.runtime !== "command";
   const [name, setName] = useState(`${a.name}-fork`);
   const [turns, setTurns] = useState<ForkPoint[]>([]);
+  const [loading, setLoading] = useState(runner && !!from);
   const [at, setAt] = useState("");
   const [workspace, setWorkspace] = useState("copy");
   const [role, setRole] = useState(a.role ?? "");
@@ -885,11 +887,11 @@ function ForkAgent({ agent: a, from, onClose, onForked }: { agent: Agent; from?:
       const seq = forkPointFor(t, from);
       setAt(seq === undefined ? "" : String(seq));
       setMissed(seq === undefined);
-    }).catch(() => setTurns([]));
+    }).catch(() => { setTurns([]); setMissed(Boolean(from)); }).finally(() => setLoading(false));
   }, [state.ns, a.id]);
 
   const fork = async () => {
-    if (saving) return;
+    if (saving || loading) return;
     const n = name.trim();
     const ok = check({
       name: !n ? "Give the fork a name."
@@ -970,7 +972,7 @@ function ForkAgent({ agent: a, from, onClose, onForked }: { agent: Agent; from?:
       <Field label="Monthly cap ($)" error={errors.cap} hint="Optional. The fork's sandbox pauses when it has spent this much in a month. It also counts against the namespace's budget.">
         <input className="input mono" type="number" min={0} step="any" placeholder="No cap of its own" value={cap} onChange={(e) => { setCap(e.target.value); clear("cap"); }} />
       </Field>
-      <ModalActions onCancel={onClose} onConfirm={fork} confirm={saving ? "Forking…" : "Fork"} />
+      <ModalActions onCancel={onClose} onConfirm={fork} confirm={saving ? "Forking…" : loading ? "Loading…" : "Fork"} />
     </Modal>
   );
 }

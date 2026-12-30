@@ -55,6 +55,9 @@ pub struct ForkChange {
 /// Fork the agent. The fork is created stopped, in a sandbox of its own.
 pub async fn fork(db: &Db, rt: &Runtime, ns: &str, id: &str, f: NewFork) -> Result<AgentRecord> {
     let parent = get(db, ns, id)?;
+    if parent.master {
+        return Err(KalypsoError::Invalid(format!("{} is the master agent; it can't be forked", parent.name)));
+    }
     let workspace = f.workspace.as_deref().unwrap_or("copy");
     if !["copy", "fresh"].contains(&workspace) {
         return Err(KalypsoError::Invalid(
@@ -187,20 +190,24 @@ async fn prepare(
     get(db, ns, &child.id)
 }
 
-/// The agent a fork was made from, while it exists.
-pub fn parent_of(db: &Db, ns: &str, id: &str) -> Result<Option<String>> {
-    Ok(get(db, ns, id)?.forked_from)
+/// The agent a promote would replace, after checking the fork can replace it: run before
+/// stopping the parent, so a refused promote leaves it running.
+pub fn promotable(db: &Db, ns: &str, id: &str) -> Result<AgentRecord> {
+    let fork = get(db, ns, id)?;
+    let parent_id =
+        fork.forked_from.ok_or_else(|| KalypsoError::Invalid(format!("{} isn't a fork of an agent that still exists", fork.name)))?;
+    let parent = get(db, ns, &parent_id)?;
+    if parent.master {
+        return Err(KalypsoError::Invalid(format!("{} is the master agent; a fork can't replace it", parent.name)));
+    }
+    Ok(parent)
 }
 
 /// Promote: the fork takes its parent's place. The parent, already stopped, is kept under a new
 /// name (`<name>-archived`), set never to restart; the fork takes its name and stops being a fork.
 pub fn promote(db: &Db, ns: &str, id: &str) -> Result<AgentRecord> {
+    let parent = promotable(db, ns, id)?;
     let fork = get(db, ns, id)?;
-    let parent_id = fork
-        .forked_from
-        .clone()
-        .ok_or_else(|| KalypsoError::Invalid(format!("{} isn't a fork of an agent that still exists", fork.name)))?;
-    let parent = get(db, ns, &parent_id)?;
     if !["stopped", "failed"].contains(&parent.status.as_str()) {
         return Err(KalypsoError::Invalid(format!("stop {} before its fork replaces it", parent.name)));
     }
@@ -746,6 +753,34 @@ mod tests {
             ("main-archived", "never", "replaced by its fork try")
         );
         assert_eq!(promote(&db, "work", &child.id).unwrap_err().code(), "invalid", "no longer a fork");
+
+        // Promoted again from a parent of the same name: the archived name is taken, so the id tells it apart.
+        let parent2 = agent::create(&db, "work", command_agent("main2", "sb1")).unwrap();
+        agent::update(&db, "work", &got.id, AgentPatch { name: Some("main-x".into()), ..Default::default() }).unwrap();
+        agent::update(&db, "work", &parent2.id, AgentPatch { name: Some("main".into()), ..Default::default() }).unwrap();
+        let child2 = new_child(&db, &parent2, "try2".into()).unwrap();
+        db.with(|c| Ok(c.execute("INSERT INTO agent_forks (agent_id, parent_id) VALUES (?1, ?2)", (&child2.id, &parent2.id))?)).unwrap();
+        promote(&db, "work", &child2.id).unwrap();
+        let old2 = get(&db, "work", &parent2.id).unwrap().name;
+        assert!(old2.starts_with("main-archived-") && old2 != "main-archived", "{old2}");
+
+        // A 40-character name, twice: both archived names fit the limit.
+        for _ in 0..2 {
+            let long = "a".repeat(40);
+            let p = agent::create(&db, "work", command_agent(&long, "sb1")).unwrap();
+            let c = new_child(&db, &p, format!("f{}", &p.id[..6])).unwrap();
+            db.with(|x| Ok(x.execute("INSERT INTO agent_forks (agent_id, parent_id) VALUES (?1, ?2)", (&c.id, &p.id))?)).unwrap();
+            assert_eq!(promote(&db, "work", &c.id).unwrap().name, long);
+            assert!(get(&db, "work", &p.id).unwrap().name.len() <= 40);
+            // Free the long name for the next round.
+            agent::update(&db, "work", &c.id, AgentPatch { name: Some(format!("g{}", &c.id[..6])), ..Default::default() }).unwrap();
+        }
+
+        // The master agent is neither forked nor replaced.
+        db.with(|c| Ok(c.execute("UPDATE agents SET master = 1 WHERE id = ?1", [&parent2.id])?)).unwrap();
+        let child3 = new_child(&db, &parent2, "try3".into()).unwrap();
+        db.with(|c| Ok(c.execute("INSERT INTO agent_forks (agent_id, parent_id) VALUES (?1, ?2)", (&child3.id, &parent2.id))?)).unwrap();
+        assert_eq!(promotable(&db, "work", &child3.id).unwrap_err().code(), "invalid");
     }
 
     #[test]
