@@ -43,7 +43,7 @@ export function Secrets() {
         <PrimaryButton onClick={() => setCreating(true)} icon={<Plus size={14} />}>Add secret</PrimaryButton>
       </PageHead>
 
-      <div className="card flush">
+      <div className="card flush" data-tour="vault">
         <table className="table">
           <thead><tr><th>Key</th><th>Value</th><th>Scope</th><th>Used by</th><th>Updated</th><th /></tr></thead>
           <tbody>

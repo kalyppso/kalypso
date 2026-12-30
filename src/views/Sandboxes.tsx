@@ -41,7 +41,7 @@ export function Sandboxes() {
       </PageHead>
       <NoEngine />
 
-      <div className="card flush">
+      <div className="card flush" data-tour="sandboxes">
         <table className="table">
           <thead>
             <tr><th>Name</th><th>Runtime</th><th>Image</th><th>Resources</th><th>Network</th><th>Agents</th><th>Status</th><th /></tr>
