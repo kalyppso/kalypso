@@ -1251,7 +1251,7 @@ fn run_view(r: &crate::playbook::PlaybookRun, agents: &[AgentRecord]) -> Value {
         "id": r.id, "playbook": r.name, "source": r.source, "request": r.request, "status": r.status,
         "phase": r.phase, "note": r.note,
         "phases": r.phases.iter().map(|p| json!({
-            "id": p.id, "role": p.role, "gate": p.gate,
+            "id": p.id, "role": p.role, "gate": p.gate, "skipped": p.skipped,
             "tasks": p.tasks.iter().map(|t| json!({
                 "id": t.id, "title": t.title, "agent": name(&t.agent_id), "status": t.status, "note": t.status_note,
                 "attempts": t.attempts, "cost_usd": (t.cost_usd * 10_000.0).round() / 10_000.0,
@@ -1305,9 +1305,9 @@ async fn playbook_run(cx: &Kx, req: PlaybookRunReq) -> Out {
         cx.ask_detail(&what, &p.content, "a repository's playbook runs only after you approve that version").await?;
         crate::playbook::approve(db, cx.ns(), &p.source, &p.content).map_err(error)?
     };
-    let run = crate::playbook::start(db, &rt, cx.ns(), &p, &req.request, req.repo.as_deref().unwrap_or_default(), "kalypso")
-        .await
-        .map_err(error)?;
+    let repo = req.repo.as_deref().unwrap_or_default();
+    let files = crate::playbook::role_files(db, &cx.gw.vault, &hub, cx.ns(), &p, repo).await.map_err(error)?;
+    let run = crate::playbook::start(db, &rt, cx.ns(), &p, &files, &req.request, repo, "kalypso").await.map_err(error)?;
     crate::playbook::wake(db, &board, cx.ns()).await;
     cx.audit("playbook.run", &format!("{} ({})", p.name, p.source));
     let run = crate::playbook::get(db, cx.ns(), &run.id).map_err(error)?;
@@ -1658,6 +1658,9 @@ mod parity {
         ("playbook_delete", "the user's playbooks"),
         ("playbook_approve", "approving a repository's playbook is the user's call"),
         ("playbook_import_role", "the user's files; kalypso makes agents with kx agent create"),
+        ("playbook_import", "the user's files, imported by the user"),
+        ("playbook_skip", "skipping a phase is the user's call, from the run view"),
+        ("playbook_check", "reads the playbook the user is writing, for the editor"),
         ("gl_accounts", "the user's GitLab accounts"),
         ("gl_connect", "the user's GitLab credentials"),
         ("gl_account_rename", "the user's GitLab accounts"),

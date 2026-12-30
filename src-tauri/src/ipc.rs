@@ -1210,7 +1210,9 @@ pub async fn playbook_start(
 ) -> Result<crate::playbook::PlaybookRun> {
     ensure_ns(&s, &ns)?;
     let p = crate::playbook::resolve(&s.db, &s.vault, &s.github, &ns, &source, &name).await?;
-    let run = crate::playbook::start(&s.db, &s.rt, &ns, &p, &request, repo.as_deref().unwrap_or_default(), "user").await?;
+    let repo = repo.unwrap_or_default();
+    let files = crate::playbook::role_files(&s.db, &s.vault, &s.github, &ns, &p, &repo).await?;
+    let run = crate::playbook::start(&s.db, &s.rt, &ns, &p, &files, &request, &repo, "user").await?;
     crate::playbook::wake(&s.db, &s.board, &ns).await;
     s.board.changed(&ns);
     Ok(run)
@@ -1226,6 +1228,29 @@ pub fn playbook_runs(s: Core<'_>, ns: String) -> Result<Vec<crate::playbook::Pla
 pub async fn playbook_stop(s: Core<'_>, ns: String, id: String) -> Result<crate::playbook::PlaybookRun> {
     ensure_ns(&s, &ns)?;
     crate::playbook::stop(&s.db, &s.board, &ns, &id, "you").await
+}
+
+/// Skip the run's current phase; the user confirmed it in the run view.
+#[tauri::command]
+pub async fn playbook_skip(s: Core<'_>, ns: String, id: String) -> Result<crate::playbook::PlaybookRun> {
+    ensure_ns(&s, &ns)?;
+    crate::playbook::skip(&s.db, &s.board, &ns, &id, "you").await?;
+    crate::playbook::wake(&s.db, &s.board, &ns).await;
+    crate::playbook::get(&s.db, &ns, &id)
+}
+
+/// A playbook being written, read for the editor.
+#[tauri::command]
+pub fn playbook_check(s: Core<'_>, ns: String, content: String) -> Result<crate::playbook::PlaybookInfo> {
+    ensure_ns(&s, &ns)?;
+    crate::playbook::check_text(&s.db, &ns, &content)
+}
+
+/// A Claude Code skill, command or AGENTS.md, as a skill or an instruction. Says what it made.
+#[tauri::command]
+pub fn playbook_import(s: Core<'_>, ns: String, kind: String, name: String, content: String) -> Result<String> {
+    ensure_ns(&s, &ns)?;
+    crate::playbook::import_file(&s.db, &ns, &kind, &name, &content)
 }
 
 /// A Claude Code subagent file as a new agent, on the model the user picks.

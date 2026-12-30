@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Bot, Boxes, MessageSquarePlus, Cable, Code2, CornerDownLeft, KanbanSquare, Keyboard, KeyRound, Layers, PanelLeft, Palette, Play, Rows3, ShieldCheck, Sparkles, UserRound } from "lucide-react";
+import { BookOpen, Bot, Boxes, MessageSquarePlus, Cable, Code2, CornerDownLeft, KanbanSquare, Keyboard, KeyRound, Layers, PanelLeft, Palette, Play, Rows3, ShieldCheck, Sparkles, UserRound } from "lucide-react";
 import type { ViewId } from "../types";
 import { useStore } from "../store";
 import { themePatch, themes } from "../themes";
@@ -8,6 +8,7 @@ import { Settings as SettingsIcon } from "lucide-react";
 import { TOOLS } from "../views/Terminal";
 import { askNewChat } from "../views/Chat";
 import { openOnboarding } from "../views/Onboarding";
+import { openStartPlaybook } from "../views/Playbooks";
 import { replayWelcome } from "./VoiceWelcome";
 import { isLive } from "../backend";
 
@@ -59,6 +60,10 @@ export function CommandPalette() {
     make.unshift({
       id: "new-chat", group: "Create", label: "New chat", icon: <MessageSquarePlus size={16} />,
       run: () => { dispatch({ type: "view", view: "chat" }); askNewChat(); close(); },
+    });
+    if (isLive()) make.push({
+      id: "run-playbook", group: "Create", label: "Run a playbook", icon: <BookOpen size={16} />,
+      run: () => { close(); openStartPlaybook(); },
     });
     const p = state.prefs;
     const layout = [

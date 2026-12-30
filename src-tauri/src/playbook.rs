@@ -219,8 +219,9 @@ fn check(pb: &Playbook) -> Result<()> {
         if earlier(id) {
             return bad(format!("phase {id} is there twice"));
         }
-        if !pb.roles.contains_key(&p.role) {
-            return bad(format!("phase {id}: there is no role {}", p.role));
+        // A role not written here comes from `.kalypso/agents/<role>.md` or an agent of that name.
+        if !simple_name(&p.role) {
+            return bad(format!("phase {id}: role names use letters, digits, - and _ (up to 40)"));
         }
         if !(1..=10).contains(&p.attempts()) {
             return bad(format!("phase {id}: max_attempts is between 1 and 10"));
@@ -239,10 +240,8 @@ fn check(pb: &Playbook) -> Result<()> {
         if g.approval.as_deref().is_some_and(|a| a != "human") {
             return bad(format!("phase {id}: approval is human"));
         }
-        if let Some(r) = &g.review {
-            if !pb.roles.contains_key(r) {
-                return bad(format!("phase {id}: there is no role {r} to review"));
-            }
+        if g.review.as_deref().is_some_and(|r| !simple_name(r)) {
+            return bad(format!("phase {id}: role names use letters, digits, - and _ (up to 40)"));
         }
         if let Some(back) = &p.on_fail {
             if !(earlier(back) || back == id) {
@@ -405,7 +404,6 @@ pub async fn from_repo(
     ns: &str,
     repo: &str,
 ) -> Result<Vec<PlaybookInfo>> {
-    use base64::Engine as _;
     let repo = repo.trim().trim_end_matches(".git");
     if !valid_repo(repo) {
         return Err(KalypsoError::Invalid("name the repository as owner/name".into()));
@@ -433,15 +431,56 @@ pub async fn from_repo(
                 Some("file") if name.ends_with(".md") => format!("{dir}/{name}"),
                 _ => continue,
             };
-            let Ok(file) = hub.get_json::<serde_json::Value>(&tok, &path).await else { continue };
-            let b64: String = file["content"].as_str().unwrap_or_default().chars().filter(|c| !c.is_whitespace()).collect();
-            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else { continue };
-            let Ok(content) = String::from_utf8(bytes) else { continue };
+            let Some(content) = repo_file(hub, &tok, &path).await else { continue };
             out.push(info(db, ns, &format!("repo:{repo}"), &content)?);
         }
         return Ok(out);
     }
     Err(last.unwrap_or_else(|| KalypsoError::NotFound(format!("{repo}/.kalypso/playbooks"))))
+}
+
+/// A text file from GitHub's contents API, or None when it isn't there or isn't text.
+async fn repo_file(hub: &crate::github::GitHub, tok: &str, path: &str) -> Option<String> {
+    use base64::Engine as _;
+    let file = hub.get_json::<serde_json::Value>(tok, path).await.ok()?;
+    let b64: String = file["content"].as_str().unwrap_or_default().chars().filter(|c| !c.is_whitespace()).collect();
+    String::from_utf8(base64::engine::general_purpose::STANDARD.decode(b64).ok()?).ok()
+}
+
+/// The agent files (`.kalypso/agents/<agent>.md`, the shape of `.claude/agents`) for the agents a
+/// run would have to make, read from the playbook's repository, else the run's. Missing ones are left out.
+// shortcut: these files are not part of the approved playbook version; they only set a new agent's
+// persona and model. Hash them into the version if they ever carry more (tools, policies).
+pub async fn role_files(
+    db: &Db,
+    vault: &crate::vault::Vault,
+    hub: &crate::github::GitHub,
+    ns: &str,
+    p: &PlaybookInfo,
+    repo: &str,
+) -> Result<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    let repo = p.source.strip_prefix("repo:").unwrap_or(repo).trim().trim_end_matches(".git");
+    let Ok(pb) = parse(&p.content) else { return Ok(out) };
+    if !valid_repo(repo) {
+        return Ok(out);
+    }
+    let existing = agent::list(db, ns)?;
+    let wanted: std::collections::BTreeSet<String> = used_roles(&pb)
+        .filter_map(|role| role_agents(&pb, &role).into_iter().next())
+        .filter(|n| !existing.iter().any(|a| a.name.eq_ignore_ascii_case(n)))
+        .collect();
+    if wanted.is_empty() {
+        return Ok(out);
+    }
+    let Some(a) = crate::github::for_ns(db, ns)?.into_iter().find(|a| a.status == "ok") else { return Ok(out) };
+    let tok = crate::github::token(db, vault, hub, &a.id).await?;
+    for name in wanted {
+        if let Some(c) = repo_file(hub, &tok, &format!("/repos/{repo}/contents/.kalypso/agents/{name}.md")).await {
+            out.insert(name, c);
+        }
+    }
+    Ok(out)
 }
 
 /// The text of the playbook `name` from `source`. Repository playbooks are read again, so a run
@@ -514,6 +553,62 @@ pub async fn import_role(db: &Db, rt: &crate::sandbox::Runtime, ns: &str, conten
     Ok(a)
 }
 
+/// The rest of Claude Code's files: a skill (`.claude/skills/*/SKILL.md`) or a command
+/// (`.claude/commands/NAME.md`) becomes a skill every agent has; `AGENTS.md` becomes an
+/// instruction every agent is given. Returns what it made, for the user.
+pub fn import_file(db: &Db, ns: &str, kind: &str, name: &str, content: &str) -> Result<String> {
+    let name = name.trim();
+    let skill = |name: Option<String>, description: Option<String>, source: &str| {
+        crate::skills::save(
+            db,
+            ns,
+            crate::skills::SkillInput {
+                id: None,
+                name,
+                description,
+                content: content.into(),
+                source: Some(source.into()),
+                scope: Some("all".into()),
+                agents: None,
+                enabled: None,
+            },
+        )
+    };
+    match kind {
+        "skill" => Ok(format!("the skill {}", skill((!name.is_empty()).then(|| name.into()), None, ".claude/skills")?.name)),
+        "command" => {
+            // A command is named by its file: `review-pr.md` is /review-pr.
+            let name = name.trim_start_matches('/').trim_end_matches(".md").to_ascii_lowercase();
+            if name.is_empty() {
+                return Err(KalypsoError::Invalid("give the command's name, its file name without .md".into()));
+            }
+            let description = crate::skills::front_matter(content).1.unwrap_or_else(|| format!("Follow this when asked to run /{name}."));
+            Ok(format!("the skill {}", skill(Some(name.clone()), Some(description), ".claude/commands")?.name))
+        }
+        "agents-md" => {
+            let p = crate::prompts::save(
+                db,
+                ns,
+                crate::prompts::PromptInput {
+                    id: None,
+                    name: if name.is_empty() { "AGENTS.md".into() } else { name.into() },
+                    kind: "instruction".into(),
+                    description: "Imported from AGENTS.md".into(),
+                    content: content.into(),
+                    agents: agent::list(db, ns)?.into_iter().map(|a| a.id).collect(),
+                },
+            )?;
+            Ok(format!("the instruction {}", p.name))
+        }
+        _ => Err(KalypsoError::Invalid(format!("import an agent, skill, command or AGENTS.md, not {kind}"))),
+    }
+}
+
+/// Read a playbook being written, for the editor: its phases, or why it doesn't read.
+pub fn check_text(db: &Db, ns: &str, content: &str) -> Result<PlaybookInfo> {
+    info(db, ns, SOURCE_NAMESPACE, content)
+}
+
 // ---------- runs ----------
 
 #[derive(Debug, Clone, Serialize, TS)]
@@ -524,6 +619,8 @@ pub struct RunPhase {
     pub gate: String,
     /// The tasks of its latest pass, a review gate's check last.
     pub tasks: Vec<Task>,
+    /// The user skipped its latest pass.
+    pub skipped: bool,
 }
 
 #[derive(Debug, Clone, Serialize, TS)]
@@ -558,10 +655,13 @@ pub struct PlaybookRun {
     #[serde(skip)]
     #[ts(skip)]
     notes: String,
+    #[serde(skip)]
+    #[ts(skip)]
+    skipped: String,
 }
 
 const RUN_COLS: &str =
-    "id, ns, name, source, version, request, repo, plan_id, status, phase, loops, note, created_by, created_at, updated_at, content, round, notes";
+    "id, ns, name, source, version, request, repo, plan_id, status, phase, loops, note, created_by, created_at, updated_at, content, round, notes, skipped";
 
 fn run_row(r: &rusqlite::Row) -> rusqlite::Result<PlaybookRun> {
     Ok(PlaybookRun {
@@ -583,6 +683,7 @@ fn run_row(r: &rusqlite::Row) -> rusqlite::Result<PlaybookRun> {
         content: r.get(15)?,
         round: r.get(16)?,
         notes: r.get(17)?,
+        skipped: r.get(18)?,
         phases: vec![],
     })
 }
@@ -604,11 +705,13 @@ pub fn get(db: &Db, ns: &str, id: &str) -> Result<PlaybookRun> {
             .iter()
             .map(|p| {
                 let last = steps.iter().filter(|(k, _)| phase_of(k) == p.id).map(|(k, _)| round_of(k)).max();
+                let skip = run.skipped.split(',').filter(|k| phase_of(k) == p.id).map(round_of).max();
                 RunPhase {
                     id: p.id.clone(),
                     role: p.role.clone(),
                     gate: p.gate_text(),
                     tasks: steps.iter().filter(|(k, _)| phase_of(k) == p.id && Some(round_of(k)) == last).map(|(_, t)| t.clone()).collect(),
+                    skipped: skip.is_some() && skip >= last,
                 }
             })
             .collect();
@@ -651,18 +754,59 @@ fn role_agents(pb: &Playbook, role: &str) -> Vec<String> {
     (1..=r.parallel.unwrap_or(1)).map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") }).collect()
 }
 
-/// Make the agents the playbook needs that don't exist yet, each in its own sandbox, on the
-/// role's model (else kalypso's), linked to `repo` when there is one.
-async fn ensure_agents(db: &Db, rt: &crate::sandbox::Runtime, ns: &str, pb: &Playbook, repo: &str, by: &str) -> Result<()> {
-    let existing = agent::list(db, ns)?;
-    let mut missing: Vec<(String, String)> = Vec::new();
-    for role in pb.phases.iter().flat_map(|p| [Some(p.role.clone()), p.gate().review]).flatten() {
-        for name in role_agents(pb, &role) {
-            if !existing.iter().any(|a| a.name.eq_ignore_ascii_case(&name)) && !missing.iter().any(|(n, _)| n == &name) {
-                missing.push((name, role.clone()));
+/// Every role a phase or a review gate names, in order (repeats included).
+fn used_roles(pb: &Playbook) -> impl Iterator<Item = String> + '_ {
+    pb.phases.iter().flat_map(|p| [Some(p.role.clone()), p.gate().review]).flatten()
+}
+
+/// The agents the playbook needs that don't exist yet: (agent, role, the agent file for it). A role
+/// not written in the playbook needs its agent file or an agent of its name.
+fn missing_agents<'a>(
+    pb: &Playbook,
+    existing: &[AgentRecord],
+    files: &'a BTreeMap<String, String>,
+) -> Result<Vec<(String, String, Option<&'a str>)>> {
+    let mut missing: Vec<(String, String, Option<&str>)> = Vec::new();
+    for role in used_roles(pb) {
+        let names = role_agents(pb, &role);
+        let file = files.get(&names[0]).map(String::as_str);
+        for name in names {
+            if existing.iter().any(|a| a.name.eq_ignore_ascii_case(&name)) || missing.iter().any(|(n, _, _)| n == &name) {
+                continue;
             }
+            if file.is_none() && !pb.roles.contains_key(&role) {
+                return Err(KalypsoError::Invalid(format!(
+                    "there is no role {role}: write it in the playbook, add .kalypso/agents/{role}.md to the repository, or make an agent called {role}"
+                )));
+            }
+            missing.push((name, role.clone(), file));
         }
     }
+    Ok(missing)
+}
+
+/// `model:` from an agent file's front matter, unless it is a Claude Code alias (sonnet, opus,
+/// haiku, inherit), which leaves the choice to KALYPSO.
+fn file_model(content: &str) -> Option<String> {
+    let (front, _) = split_front(content).ok()?;
+    let m = front.lines().find_map(|l| l.trim().strip_prefix("model:"))?.trim().trim_matches(['"', '\'']);
+    (!m.is_empty() && !matches!(m, "sonnet" | "opus" | "haiku" | "inherit")).then(|| m.to_string())
+}
+
+/// Make the agents the playbook needs that don't exist yet, each in its own sandbox, on the
+/// role's model (else its agent file's, else kalypso's), linked to `repo` when there is one. An
+/// agent file's prompt becomes the agent's persona.
+async fn ensure_agents(
+    db: &Db,
+    rt: &crate::sandbox::Runtime,
+    ns: &str,
+    pb: &Playbook,
+    files: &BTreeMap<String, String>,
+    repo: &str,
+    by: &str,
+) -> Result<()> {
+    let existing = agent::list(db, ns)?;
+    let missing = missing_agents(pb, &existing, files)?;
     if missing.is_empty() {
         return Ok(());
     }
@@ -685,16 +829,18 @@ async fn ensure_agents(db: &Db, rt: &crate::sandbox::Runtime, ns: &str, pb: &Pla
                 .id,
         )
     };
-    for (name, role) in missing {
+    for (name, role, file) in missing {
         let r = pb.roles.get(&role).cloned().unwrap_or_default();
-        let model = r.model.or_else(|| master_model.clone()).unwrap_or_else(|| agent::master::MODEL.into());
+        let model =
+            r.model.or_else(|| file.and_then(file_model)).or_else(|| master_model.clone()).unwrap_or_else(|| agent::master::MODEL.into());
+        let description = r.description.or_else(|| file.and_then(|f| crate::skills::front_matter(f).1));
         let sandbox_id = agent::master::sandbox_named(db, rt, ns, &name).await?;
-        agent::create_by(
+        let a = agent::create_by(
             db,
             ns,
             NewAgent {
-                name,
-                role: Some(r.description.unwrap_or_else(|| format!("{role} for the {} playbook", pb.name))),
+                name: name.clone(),
+                role: Some(description.clone().unwrap_or_else(|| format!("{role} for the {} playbook", pb.name))),
                 runtime: agent::runtime_for_model(&model).into(),
                 model: Some(model),
                 sandbox_id: Some(sandbox_id),
@@ -708,17 +854,33 @@ async fn ensure_agents(db: &Db, rt: &crate::sandbox::Runtime, ns: &str, pb: &Pla
             },
             by,
         )?;
+        if let Some(body) = file.map(|f| split_front(f).map(|(_, b)| b).unwrap_or(f).trim()).filter(|b| !b.is_empty()) {
+            crate::prompts::save(
+                db,
+                ns,
+                crate::prompts::PromptInput {
+                    id: None,
+                    name: format!("{name} (.kalypso/agents)"),
+                    kind: "persona".into(),
+                    description: description.unwrap_or_default(),
+                    content: body.into(),
+                    agents: vec![a.id.clone()],
+                },
+            )?;
+        }
     }
     Ok(())
 }
 
-/// Start a run of `p` (from [`resolve`]) on `request`. `by` is "user" or "kalypso". The caller
-/// wakes the Board afterwards.
+/// Start a run of `p` (from [`resolve`]) on `request`, with its agent files (from [`role_files`]).
+/// `by` is "user" or "kalypso". The caller wakes the Board afterwards.
+#[allow(clippy::too_many_arguments)]
 pub async fn start(
     db: &Db,
     rt: &crate::sandbox::Runtime,
     ns: &str,
     p: &PlaybookInfo,
+    files: &BTreeMap<String, String>,
     request: &str,
     repo: &str,
     by: &str,
@@ -739,7 +901,7 @@ pub async fn start(
     if !repo.is_empty() && !valid_repo(repo) {
         return Err(KalypsoError::Invalid("name the repository as owner/name".into()));
     }
-    ensure_agents(db, rt, ns, &pb, repo, by).await?;
+    ensure_agents(db, rt, ns, &pb, files, repo, by).await?;
     let id = crate::vault::new_id("pbr");
     let plan_id = crate::vault::new_id("plan");
     let title = clip(&format!("{}: {request}", pb.name), 200);
@@ -767,6 +929,40 @@ pub async fn stop(db: &Db, board: &task::Board, ns: &str, id: &str, by: &str) ->
         board.stop_plan(ns, &run.plan_id, by).await?;
         db.audit(Some(ns), by, "playbook.stop", &run.name)?;
     }
+    get(db, ns, id)
+}
+
+/// Skip the run's current phase (the user confirmed it): its unfinished tasks are cancelled and the
+/// run goes on to the next phase, or ends. The skip is kept on the run and in the audit log.
+pub async fn skip(db: &Db, board: &task::Board, ns: &str, id: &str, by: &str) -> Result<PlaybookRun> {
+    let (run, open) = {
+        let _one = ADVANCING.lock().unwrap_or_else(|e| e.into_inner());
+        let run = load(db, ns, id)?;
+        if !matches!(run.status.as_str(), "running" | "waiting") {
+            return Err(KalypsoError::Invalid(format!("the run is {}; only a running run can skip a phase", run.status)));
+        }
+        let pb = parse(&run.content)?;
+        let idx = pb.phases.iter().position(|p| p.id == run.phase).ok_or_else(|| KalypsoError::NotFound(format!("phase {}", run.phase)))?;
+        let open: Vec<Task> =
+            steps(db, &run)?.into_iter().filter(|(k, _)| phase_of(k) == run.phase && round_of(k) == run.round).map(|(_, t)| t).collect();
+        let key = format!("{}#{}", run.phase, run.round);
+        db.with(|c| {
+            c.execute(
+                "UPDATE playbook_runs SET skipped = CASE WHEN skipped = '' THEN ?2 ELSE skipped || ',' || ?2 END WHERE id = ?1",
+                (&run.id, &key),
+            )?;
+            Ok(())
+        })?;
+        match pb.phases.get(idx + 1) {
+            Some(next) => go_to(db, &run, &next.id, 0, "")?,
+            None => {
+                set(db, &run, "done", &format!("{} skipped by {by}; every other phase passed", run.phase))?;
+            }
+        }
+        (run, open)
+    };
+    board.cancel_tasks(ns, &open, by).await?;
+    db.audit(Some(ns), by, "playbook.skip", &format!("{}: {}", run.name, run.phase))?;
     get(db, ns, id)
 }
 
@@ -1506,7 +1702,7 @@ mod tests {
     fn run(db: &Db, content: &str, source: &str) -> PlaybookRun {
         let p = info(db, "work", source, content).unwrap();
         let rt = crate::sandbox::Runtime::with(vec![]);
-        tauri::async_runtime::block_on(start(db, &rt, "work", &p, "Add rate limiting to the API", "", "user")).unwrap()
+        tauri::async_runtime::block_on(start(db, &rt, "work", &p, &BTreeMap::new(), "Add rate limiting to the API", "", "user")).unwrap()
     }
 
     /// The agent finishes a task the way the Board records it.
@@ -1546,7 +1742,8 @@ mod tests {
         let pb = |front: &str| parse(&format!("---\nname: x\nroles:\n  a: {{ agent: a }}\n{front}\n---\nrules"));
         assert!(pb("phases:\n  - id: p\n    role: a").is_ok());
         let err = |front: &str| pb(front).unwrap_err().to_string();
-        assert!(err("phases:\n  - id: p\n    role: b").contains("no role b"));
+        assert!(pb("phases:\n  - id: p\n    role: b").is_ok(), "b comes from .kalypso/agents/b.md");
+        assert!(err("phases:\n  - id: p\n    role: ../b").contains("role names"));
         assert!(err("phases:\n  - id: p\n    role: a\n    on_fail: q").contains("on_fail"));
         assert!(err("phases:\n  - id: p\n    role: a\n    gate: { run: x, decide: y }").contains("one gate"));
         assert!(err("phases:\n  - id: p\n    role: a\n    foreach: later.tasks").contains("foreach"));
@@ -1692,14 +1889,14 @@ mod tests {
         let p = info(&db, "work", source, content).unwrap();
         assert!(!p.approved);
         let rt = crate::sandbox::Runtime::with(vec![]);
-        let err = tauri::async_runtime::block_on(start(&db, &rt, "work", &p, "go", "", "user")).unwrap_err();
+        let err = tauri::async_runtime::block_on(start(&db, &rt, "work", &p, &BTreeMap::new(), "go", "", "user")).unwrap_err();
         assert!(err.to_string().contains("isn't approved"), "{err}");
         approve(&db, "work", source, content).unwrap();
         assert!(info(&db, "work", source, content).unwrap().approved);
         let changed = content.replace("id: a", "id: b");
         assert!(!info(&db, "work", source, &changed).unwrap().approved, "a new version needs a new yes");
         let p = info(&db, "work", source, content).unwrap();
-        assert!(tauri::async_runtime::block_on(start(&db, &rt, "work", &p, "go", "", "user")).is_ok());
+        assert!(tauri::async_runtime::block_on(start(&db, &rt, "work", &p, &BTreeMap::new(), "go", "", "user")).is_ok());
     }
 
     #[test]
@@ -1727,8 +1924,75 @@ mod tests {
         let p = info(&db, "work", SOURCE_NAMESPACE, pb).unwrap();
         // No engine to make the agent in.
         let rt = crate::sandbox::Runtime::with(vec![]);
-        assert!(tauri::async_runtime::block_on(start(&db, &rt, "work", &p, "go", "", "user")).is_err());
+        assert!(tauri::async_runtime::block_on(start(&db, &rt, "work", &p, &BTreeMap::new(), "go", "", "user")).is_err());
         assert!(runs(&db, "work").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_role_not_in_the_playbook_comes_from_its_agent_file() {
+        let db = db();
+        let pb =
+            parse("---\nname: t\nroles:\n  coder: {}\nphases:\n  - id: a\n    role: planner\n  - id: b\n    role: coder\n---\n").unwrap();
+        let none = BTreeMap::new();
+        let err = missing_agents(&pb, &[], &none).unwrap_err().to_string();
+        assert!(err.contains(".kalypso/agents/planner.md"), "{err}");
+        let files = BTreeMap::from([("planner".to_string(), "---\nname: planner\nmodel: openai/gpt-5\n---\nYou plan.".to_string())]);
+        let m = missing_agents(&pb, &[], &files).unwrap();
+        assert_eq!(
+            m.iter().map(|(n, r, f)| (n.as_str(), r.as_str(), f.is_some())).collect::<Vec<_>>(),
+            [("planner", "planner", true), ("coder", "coder", false)]
+        );
+        assert_eq!(file_model(m[0].2.unwrap()).as_deref(), Some("openai/gpt-5"));
+        assert_eq!(file_model("---\nname: x\nmodel: sonnet\n---\nhi"), None, "a Claude Code alias leaves the model to KALYPSO");
+        // An agent called planner does as well as a file.
+        let existing = [agent(&db, "planner")];
+        assert_eq!(missing_agents(&pb, &existing, &none).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn skipping_a_phase_moves_on_and_is_kept() {
+        let db = std::sync::Arc::new(db());
+        crew(&db);
+        let pb = "---\nname: t\nroles:\n  coder: {}\nphases:\n  - id: a\n    role: coder\n  - id: b\n    role: coder\n---\n";
+        let r = run(&db, pb, SOURCE_NAMESPACE);
+        let (_, t) = current(&db, &r);
+        let sup = crate::agent::supervisor::Supervisor::new(
+            db.clone(),
+            std::sync::Arc::new(crate::vault::Vault::ephemeral()),
+            crate::sandbox::Runtime::none(),
+        );
+        let board = task::Board::new(db.clone(), sup);
+        let r = tauri::async_runtime::block_on(skip(&db, &board, "work", &r.id, "you")).unwrap();
+        assert_eq!(r.phase, "b");
+        assert_eq!(task::get(&db, "work", &t[0].id).unwrap().status, "failed", "its task is cancelled");
+        let (r, t) = current(&db, &r);
+        assert_eq!((r.phase.as_str(), t.len()), ("b", 1));
+        assert!(r.phases[0].skipped && !r.phases[1].skipped);
+        // The last phase: the run ends.
+        let r = tauri::async_runtime::block_on(skip(&db, &board, "work", &r.id, "you")).unwrap();
+        assert_eq!(r.status, "done");
+        assert!(tauri::async_runtime::block_on(skip(&db, &board, "work", &r.id, "you")).is_err(), "a finished run has nothing to skip");
+        let logged: i64 =
+            db.with(|c| Ok(c.query_row("SELECT COUNT(*) FROM audit_log WHERE action = 'playbook.skip'", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(logged, 2);
+    }
+
+    #[test]
+    fn imports_claude_code_skills_commands_and_agents_md() {
+        let db = db();
+        let coder = agent(&db, "coder");
+        let made =
+            import_file(&db, "work", "skill", "", "---\nname: release-notes\ndescription: Writing release notes\n---\nSteps").unwrap();
+        assert_eq!(made, "the skill release-notes");
+        assert_eq!(import_file(&db, "work", "command", "/Review-PR.md", "Review the PR $ARGUMENTS").unwrap(), "the skill review-pr");
+        let s = crate::skills::list(&db, "work").unwrap();
+        assert!(s.iter().all(|s| s.scope == "all"));
+        assert!(s.iter().any(|s| s.description == "Follow this when asked to run /review-pr."));
+        assert_eq!(import_file(&db, "work", "agents-md", "", "Small commits.").unwrap(), "the instruction AGENTS.md");
+        let p = crate::prompts::list(&db, "work").unwrap();
+        assert_eq!((p[0].kind.as_str(), p[0].agents.clone()), ("instruction", vec![coder.id]));
+        assert!(import_file(&db, "work", "command", "", "x").is_err());
+        assert!(import_file(&db, "work", "rule", "", "x").is_err());
     }
 
     #[test]

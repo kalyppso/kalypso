@@ -41,6 +41,7 @@ import { SettingsView } from "./views/Settings";
 import { UpdateNotice } from "./components/UpdateNotice";
 import { Setup } from "./views/Setup";
 import { Onboarding } from "./views/Onboarding";
+import { StartPlaybook } from "./views/Playbooks";
 
 const views: Record<ViewId, () => JSX.Element> = {
   chat: Chat,
@@ -276,6 +277,7 @@ export function App() {
       <UpdateNotice />
       <Setup />
       <Onboarding />
+      <StartPlaybook />
     </>
     </AstryxLook>
   );

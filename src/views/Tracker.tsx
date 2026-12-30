@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Check, CircleAlert, Download, GitPullRequest, Plus, RotateCcw, Ticket as TicketIcon, Trash2, X } from "lucide-react";
+import { BookOpen, Check, CircleAlert, Download, GitPullRequest, Plus, RotateCcw, Ticket as TicketIcon, Trash2, X } from "lucide-react";
 import { FailureCard, explainFailure } from "../components/Failure";
 import { uid, useNamespaced, useStore, useToast, useCompose } from "../store";
 import { Field, Modal, ModalActions, PageHead, PrimaryButton, initials, usd, useErrors } from "../components/ui";
@@ -10,6 +10,7 @@ import type { Task as TaskRecord } from "../bindings/Task";
 import "../styles/pages.css";
 import type { Task, TaskStatus, TicketRef } from "../types";
 import { kindDef } from "./Integrations";
+import { openStartPlaybook } from "./Playbooks";
 
 const COLUMNS: { id: TaskStatus; label: string; dot: string }[] = [
   { id: "queued", label: "Queued", dot: "var(--text-3)" },
@@ -530,6 +531,11 @@ function TaskPanel({ board, task, onClose }: { board: Board; task: Task; onClose
           <div className="side-panel-foot">
             <span className="faint small">Changes save automatically</span>
             <span className="spacer" />
+            {board.live && (
+              <button className="btn ghost sm" onClick={() => openStartPlaybook(task.description ? `${task.title}\n\n${task.description}` : task.title)}>
+                <BookOpen size={12} /> Run a playbook
+              </button>
+            )}
             <button className="btn ghost sm danger" onClick={() => { board.remove(task.id); onClose(); }}>
               <Trash2 size={12} /> Delete
             </button>
