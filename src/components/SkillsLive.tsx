@@ -4,9 +4,8 @@ import { api, errorMessage } from "../backend";
 import type { Skill } from "../bindings/Skill";
 import { useNamespaced, useStore, useToast } from "../store";
 import { EmptyState, Field, Modal, ModalActions, Skeleton, Toggle } from "./ui";
-import { parseSource } from "../github";
-import { AddFromGitHub } from "../views/Registry";
-import { OfficialSkills, ReviewUpdate, findUpdate, installSkills, type Update } from "./SkillCatalog";
+import type { SkillUpdate } from "../bindings/SkillUpdate";
+import { InstallSkill, OfficialSkills, ReviewUpdates, checkable } from "./SkillCatalog";
 
 /**
  * Skills in the desktop app (#24): a SKILL.md (what to do, and when) that agents pick up when
@@ -20,12 +19,16 @@ export function SkillsLive() {
   const [skills, setSkills] = useState<Skill[] | null>(null);
   const [editing, setEditing] = useState<Skill | "new" | null>(null);
   const [tab, setTab] = useState<"mine" | "official">("mine");
-  const [github, setGithub] = useState(false);
-  const [update, setUpdate] = useState<Update | null>(null);
+  const [installing, setInstalling] = useState(false);
+  const [updates, setUpdates] = useState<SkillUpdate[] | null>(null);
   const [checking, setChecking] = useState("");
-  const look = (s: Skill) => {
-    setChecking(s.id);
-    findUpdate(s).then((u) => (u ? setUpdate(u) : toast(`${s.name} is up to date`))).catch((e) => toast(errorMessage(e), "err")).finally(() => setChecking(""));
+  // One skill, or every one installed from a folder or repository ("all").
+  const look = (s?: Skill) => {
+    setChecking(s?.id ?? "all");
+    api.skillUpdates(state.ns, s?.id)
+      .then((u) => (u.length ? setUpdates(u) : toast(s ? `${s.name} is up to date` : "Every skill is up to date")))
+      .catch((e) => toast(errorMessage(e), "err"))
+      .finally(() => setChecking(""));
   };
   const load = () => api.skillList(state.ns).then(setSkills).catch((e) => { setSkills([]); toast(errorMessage(e), "err"); });
   useEffect(() => { load(); }, [state.ns]);
@@ -46,11 +49,12 @@ export function SkillsLive() {
           <button className={tab === "mine" ? "active" : ""} onClick={() => setTab("mine")}>Yours</button>
           <button className={tab === "official" ? "active" : ""} onClick={() => setTab("official")}>Official</button>
         </div>
-        <button className="btn" onClick={() => setGithub(true)}><Plus size={14} /> From GitHub</button>
+        {skills.some((s) => checkable(s.source)) && <button className="btn" disabled={!!checking} onClick={() => look()}><RefreshCw size={14} className={checking === "all" ? "spin" : undefined} /> Check all for updates</button>}
+        <button className="btn" onClick={() => setInstalling(true)}><Plus size={14} /> Install</button>
         <button className="btn primary" onClick={() => setEditing("new")}><Plus size={14} /> Add skill</button>
       </div>
       {tab === "official" ? (
-        <OfficialSkills installed={skills} onChanged={load} onUpdate={setUpdate} />
+        <OfficialSkills installed={skills} onChanged={load} onCheck={look} />
       ) : skills.length === 0 ? (
         <EmptyState icon={Sparkles} title="No skills yet" action={<button className="btn primary sm" onClick={() => setEditing("new")}><Plus size={13} /> Add one</button>}>
           Paste or upload a SKILL.md: what to do, and when to use it.
@@ -69,7 +73,7 @@ export function SkillsLive() {
               <div className="row small" style={{ gap: 6 }}>
                 <span className="faint clip">{who(s)}</span>
                 <span className="spacer" />
-                {parseSource(s.source) && <button className="btn ghost sm icon" title={`Check ${s.name} for an update`} disabled={!!checking} onClick={() => look(s)}><RefreshCw size={12} className={checking === s.id ? "spin" : undefined} /></button>}
+                {checkable(s.source) && <button className="btn ghost sm icon" title={`Check ${s.name} for an update`} disabled={!!checking} onClick={() => look(s)}><RefreshCw size={12} className={checking === s.id ? "spin" : undefined} /></button>}
                 <button className="btn ghost sm icon" title={`Edit ${s.name}`} onClick={() => setEditing(s)}><Pencil size={12} /></button>
                 <button className="btn ghost sm icon danger" title={`Remove ${s.name}`} onClick={() => remove(s)}><Trash2 size={12} /></button>
               </div>
@@ -77,11 +81,8 @@ export function SkillsLive() {
           ))}
         </div>
       )}
-      {github && (
-        <AddFromGitHub existing={skills.map((s) => s.name)} onClose={() => setGithub(false)}
-          install={(found, chosen) => installSkills(state.ns, found, chosen).then(() => toast(`Added ${chosen.length === 1 ? chosen[0].name : `${chosen.length} skills`}. Give them to agents with Edit, or from an agent's page.`)).finally(load)} />
-      )}
-      {update && <ReviewUpdate update={update} onClose={() => setUpdate(null)} onSaved={load} />}
+      {installing && <InstallSkill existing={skills.map((s) => s.name)} onClose={() => setInstalling(false)} onInstalled={load} />}
+      {updates && <ReviewUpdates updates={updates} onClose={() => setUpdates(null)} onSaved={load} />}
       {editing && <SkillForm skill={editing === "new" ? null : editing} onClose={() => setEditing(null)} onSaved={load} />}
     </>
   );

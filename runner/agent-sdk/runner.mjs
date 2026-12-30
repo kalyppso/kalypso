@@ -16,7 +16,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { openSession, projectInstructions, transcript, unreachable } from "./session.mjs";
 import { watchMcp } from "./mcp.mjs";
-import { detail } from "./claude-common.mjs";
+import { detail, installSkills } from "./claude-common.mjs";
 
 const SOCK = process.env.KALYPSO_GATEWAY_SOCK || "/run/kalypso/gateway/gateway.sock";
 const KEY_FILE = process.env.KALYPSO_GATEWAY_KEY_FILE || "/run/kalypso/secrets/KALYPSO_GATEWAY_KEY";
@@ -274,21 +274,7 @@ function mcpServers() {
 
 // Skills KALYPSO gives this agent (Toolkit, #24), written where the SDK finds skills (the
 // agent's own config folder, never your project) and enabled by name: exactly these, no others.
-function installSkills() {
-  let list = [];
-  try { list = JSON.parse(process.env.KALYPSO_SKILLS || "[]"); } catch { return []; }
-  const dir = path.join(STATE, "claude", "skills");
-  try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* first run */ }
-  const names = [];
-  for (const k of list) {
-    if (!/^[a-z0-9][a-z0-9-]*$/.test(k.name)) continue;
-    fs.mkdirSync(path.join(dir, k.name), { recursive: true });
-    fs.writeFileSync(path.join(dir, k.name, "SKILL.md"), k.content);
-    names.push(k.name);
-  }
-  return names;
-}
-const skillNames = installSkills();
+const skillNames = installSkills(process.env.KALYPSO_SKILLS, path.join(STATE, "claude", "skills"));
 
 const options = {
   model: process.env.KALYPSO_MODEL || undefined,

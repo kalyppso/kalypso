@@ -4,9 +4,9 @@ import { siGithub } from "simple-icons";
 import { uid, useStore, useToast } from "../store";
 import { CodeReveal, EmptyState, Field, Modal, ModalActions, PageHead, PreviewNote, PrimaryButton, Status, Toggle, useErrors } from "../components/ui";
 import { BrandIcon } from "./Auth";
-import { lookupSkills, parseRepo, skillSlug, type FoundSkill, type SkillLookup } from "../github";
+import { lookupSkills, parseRepo, type SkillLookup } from "../github";
 import "../styles/integrations.css";
-import { errorMessage, isLive } from "../backend";
+import { isLive } from "../backend";
 import { McpServers } from "../components/McpServers";
 import { SkillsLive } from "../components/SkillsLive";
 
@@ -106,9 +106,9 @@ export function Registry() {
   );
 }
 
-/** Find the skills in a public GitHub repository and add the ones you pick, pinned to a commit.
- *  `install` saves them in the core; without it they go to the browser preview's own list. */
-export function AddFromGitHub({ existing, install, onClose }: { existing: string[]; install?: (found: SkillLookup, chosen: FoundSkill[]) => Promise<void>; onClose: () => void }) {
+/** Find the skills in a public GitHub repository and add the ones you pick, pinned to a commit,
+ *  to the browser preview's own list. The desktop app installs through the core (InstallSkill). */
+function AddFromGitHub({ existing, onClose }: { existing: string[]; onClose: () => void }) {
   const { dispatch } = useStore();
   const toast = useToast();
   const [repo, setRepo] = useState("");
@@ -135,24 +135,12 @@ export function AddFromGitHub({ existing, install, onClose }: { existing: string
       .finally(() => setBusy(false));
   };
 
-  const add = async () => {
+  const add = () => {
     if (busy) return;
     if (!found) return look();
     const chosen = found.skills.filter((s) => picked.includes(s.path));
-    const clash = chosen.find((s) => existing.includes(install ? skillSlug(s.name) : s.name));
+    const clash = chosen.find((s) => existing.includes(s.name));
     if (!check({ pick: chosen.length ? (clash ? `A skill called ${clash.name} is already installed.` : undefined) : "Pick at least one skill." })) return;
-    if (install) {
-      setBusy(true);
-      try {
-        await install(found, chosen);
-        onClose();
-      } catch (e) {
-        check({ pick: errorMessage(e) });
-      } finally {
-        setBusy(false);
-      }
-      return;
-    }
     const short = found.sha.slice(0, 7);
     for (const s of chosen) {
       const where = `${found.owner}/${found.repo}${s.path ? `/${s.path}` : ""}`;
@@ -211,11 +199,10 @@ export function AddFromGitHub({ existing, install, onClose }: { existing: string
                 <div style={{ minWidth: 0, flex: 1 }}>
                   <div className="row" style={{ gap: 8 }}>
                     <strong style={{ fontWeight: 500 }}>{s.name}</strong>
-                    {existing.includes(install ? skillSlug(s.name) : s.name) && <span className="badge">installed</span>}
+                    {existing.includes(s.name) && <span className="badge">installed</span>}
                     <span className="faint small mono clip">{s.path || "/"}</span>
                   </div>
                   {s.description && <div className="dim small clamp-2" style={{ marginTop: 2 }} title={s.description}>{s.description}</div>}
-                  {install && s.others > 0 && <div className="faint small">Agents get its SKILL.md only, not the {s.others} other file{s.others === 1 ? "" : "s"} in its folder.</div>}
                   <details className="small" onClick={(e) => e.stopPropagation()}><summary className="faint">Read SKILL.md</summary><pre className="skill-md">{s.content}</pre></details>
                 </div>
               </label>

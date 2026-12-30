@@ -10,6 +10,8 @@ describe("skills from GitHub", () => {
     expect(source).toBe(`kalyppso/skills/skills/release-notes@${sha}`);
     expect(parseSource(source)).toEqual({ owner: "kalyppso", repo: "skills", path: "skills/release-notes", sha });
     expect(parseSource(sourceOf(found, { ...skill, path: "" }))?.path).toBe("");
+    expect(parseSource(`https://github.com/kalyppso/skills#skills/release-notes@${sha}`)).toEqual({ owner: "kalyppso", repo: "skills", path: "skills/release-notes", sha });
+    expect(parseSource(`https://gitlab.com/t/s.git#x@${sha}`)).toBeNull();
     for (const other of ["", "SKILL.md", "kalyppso/skills", "kalyppso/skills@main"]) expect(parseSource(other)).toBeNull();
   });
 
