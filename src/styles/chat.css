@@ -213,6 +213,12 @@
 .cv-foot .cv-actions:first-child { margin-left: -9px; }
 @media (hover: none) { .cv-foot .cv-actions { opacity: 1; } }
 .cv-pending { opacity: 0.7; }
+/* Your message with its quiet actions under it, shown on hover. */
+.cv-user-row { align-self: flex-end; display: flex; flex-direction: column; align-items: flex-end; gap: 2px; max-width: min(80%, 580px); }
+.cv-user-row .cv-user { max-width: 100%; }
+.cv-user-row .cv-actions { opacity: 0; transition: opacity 0.2s var(--ease); }
+.cv-user-row:hover .cv-actions, .cv-user-row .cv-actions:focus-within { opacity: 1; }
+@media (hover: none) { .cv-user-row .cv-actions { opacity: 1; } }
 .cv-retry { margin-left: auto; flex: none; }
 .cv-note.error { align-items: center; }
 

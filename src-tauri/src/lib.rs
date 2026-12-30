@@ -209,6 +209,8 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
         ipc::agent_fork_changes,
         ipc::agent_fork_diff,
         ipc::agent_fork_apply,
+        ipc::agent_fork_promote,
+        ipc::agent_fork_transcripts,
         ipc::mcp_list,
         ipc::mcp_health,
         ipc::mcp_assign,

@@ -1307,6 +1307,23 @@ pub async fn agent_fork_apply(s: Core<'_>, ns: String, id: String, paths: Vec<St
     agent::fork::apply(&s.db, &s.rt, &ns, &id, &paths).await
 }
 
+/// Promote a fork: its parent is stopped and archived, and the fork takes its name.
+#[tauri::command]
+pub async fn agent_fork_promote(s: Core<'_>, ns: String, id: String) -> Result<AgentRecord> {
+    ensure_ns(&s, &ns)?;
+    // Checked before the stop, so a refused promote leaves the parent running.
+    let parent = agent::fork::promotable(&s.db, &ns, &id)?;
+    s.agents.stop(&ns, &parent.id, "replaced by its fork").await?;
+    agent::fork::promote(&s.db, &ns, &id)
+}
+
+/// A fork's and its parent's conversations after the fork point, to compare them.
+#[tauri::command]
+pub fn agent_fork_transcripts(s: Core<'_>, ns: String, id: String) -> Result<agent::fork::ForkTranscripts> {
+    ensure_ns(&s, &ns)?;
+    agent::fork::transcripts(&s.db, &ns, &id)
+}
+
 // ---------- kalypso's changes (#146) ----------
 
 /// What kalypso changed with `kx` since `since` (UTC; "" for all), oldest first.

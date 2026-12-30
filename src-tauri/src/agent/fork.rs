@@ -34,6 +34,11 @@ pub struct NewFork {
     #[serde(default)]
     #[ts(optional)]
     pub settings: Option<AgentPatch>,
+    /// A monthly spending cap of its own, in micro-dollars: a budget rule that pauses its sandbox.
+    /// It spends against the namespace's budget either way.
+    #[serde(default)]
+    #[ts(optional, type = "number")]
+    pub budget: Option<i64>,
 }
 
 /// A file the fork changed in its `/work` since it was made.
@@ -50,6 +55,9 @@ pub struct ForkChange {
 /// Fork the agent. The fork is created stopped, in a sandbox of its own.
 pub async fn fork(db: &Db, rt: &Runtime, ns: &str, id: &str, f: NewFork) -> Result<AgentRecord> {
     let parent = get(db, ns, id)?;
+    if parent.master {
+        return Err(KalypsoError::Invalid(format!("{} is the master agent; it can't be forked", parent.name)));
+    }
     let workspace = f.workspace.as_deref().unwrap_or("copy");
     if !["copy", "fresh"].contains(&workspace) {
         return Err(KalypsoError::Invalid(
@@ -61,10 +69,14 @@ pub async fn fork(db: &Db, rt: &Runtime, ns: &str, id: &str, f: NewFork) -> Resu
     if workspace == "copy" && psb.status == "paused" {
         return Err(KalypsoError::Invalid(format!("{} is paused; resume it before copying its /work", psb.name)));
     }
+    if f.budget.is_some_and(|cap| cap <= 0) {
+        return Err(KalypsoError::Invalid("a cap must be more than $0".into()));
+    }
     // The record first: it checks the name before any sandbox is made.
-    let child = new_child(db, &parent, f.name)?;
+    let child = new_child(db, &parent, f.name.clone())?;
     let mut made = None;
-    match prepare(db, rt, &parent, &psb, &child, f.at, f.settings, workspace == "copy", &mut made).await {
+    let copy = workspace == "copy";
+    match prepare(db, rt, &parent, &psb, &child, f, copy, &mut made).await {
         Ok(a) => {
             db.audit(Some(ns), "user", "agent.fork", &format!("{} from {}", a.name, parent.name))?;
             Ok(a)
@@ -110,16 +122,15 @@ async fn prepare(
     parent: &AgentRecord,
     psb: &sandbox::SandboxRecord,
     child: &AgentRecord,
-    at: Option<i64>,
-    settings: Option<AgentPatch>,
+    f: NewFork,
     copy: bool,
     made: &mut Option<String>,
 ) -> Result<AgentRecord> {
     let ns = parent.ns.as_str();
-    let seq = if parent.runtime == "command" { 0 } else { session::fork(db, ns, &parent.id, &child.id, at)? };
+    let seq = if parent.runtime == "command" { 0 } else { session::fork(db, ns, &parent.id, &child.id, f.at)? };
     // The conversation it carries already had the first task.
     set_task_sent(db, &child.id, seq > 0 && parent.task_sent)?;
-    if let Some(mut p) = settings {
+    if let Some(mut p) = f.settings {
         // Its sandbox is the one made here; secret grants it asks for itself.
         (p.sandbox_id, p.secrets) = (None, None);
         update(db, ns, &child.id, p)?;
@@ -168,7 +179,100 @@ async fn prepare(
         )?;
         Ok(())
     })?;
+    if let Some(cap) = f.budget {
+        let target = format!("sandbox:{}", sb.id);
+        crate::budget::create_rule(
+            db,
+            ns,
+            crate::budget::NewBudgetRule { target, period: "month".into(), cap, action: "pause".into(), downgrade_to: None },
+        )?;
+    }
     get(db, ns, &child.id)
+}
+
+/// The agent a promote would replace, after checking the fork can replace it: run before
+/// stopping the parent, so a refused promote leaves it running.
+pub fn promotable(db: &Db, ns: &str, id: &str) -> Result<AgentRecord> {
+    let fork = get(db, ns, id)?;
+    let parent_id =
+        fork.forked_from.ok_or_else(|| KalypsoError::Invalid(format!("{} isn't a fork of an agent that still exists", fork.name)))?;
+    let parent = get(db, ns, &parent_id)?;
+    if parent.master {
+        return Err(KalypsoError::Invalid(format!("{} is the master agent; a fork can't replace it", parent.name)));
+    }
+    Ok(parent)
+}
+
+/// Promote: the fork takes its parent's place. The parent, already stopped, is kept under a new
+/// name (`<name>-archived`), set never to restart; the fork takes its name and stops being a fork.
+pub fn promote(db: &Db, ns: &str, id: &str) -> Result<AgentRecord> {
+    let parent = promotable(db, ns, id)?;
+    let fork = get(db, ns, id)?;
+    if !["stopped", "failed"].contains(&parent.status.as_str()) {
+        return Err(KalypsoError::Invalid(format!("stop {} before its fork replaces it", parent.name)));
+    }
+    let archived = format!("{}-archived", parent.name.chars().take(31).collect::<String>());
+    let patch = |name: String| AgentPatch { name: Some(name), restart: Some("never".into()), ..Default::default() };
+    match update(db, ns, &parent.id, patch(archived.clone())) {
+        // Promoted before under this name: tell this one apart by its id.
+        Err(KalypsoError::Conflict(_)) => {
+            let name = format!("{}-{}", archived.chars().take(33).collect::<String>(), &parent.id[parent.id.len().saturating_sub(6)..]);
+            update(db, ns, &parent.id, patch(name))
+        }
+        r => r,
+    }?;
+    super::set_status(db, &parent.id, "stopped", &format!("replaced by its fork {}", fork.name))?;
+    update(db, ns, id, AgentPatch { name: Some(parent.name.clone()), ..Default::default() })?;
+    db.with(|c| Ok(c.execute("DELETE FROM agent_forks WHERE agent_id = ?1", [id])?))?;
+    db.audit(Some(ns), "user", "agent.fork.promote", &format!("{} replaces {}", fork.name, parent.name))?;
+    get(db, ns, id)
+}
+
+/// One message in a fork's or its parent's conversation, for comparing them.
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[ts(export)]
+pub struct ForkLine {
+    /// "user" or "assistant".
+    pub role: String,
+    /// The message, clipped.
+    pub text: String,
+}
+
+/// Both conversations after the fork point, for side by side.
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export)]
+pub struct ForkTranscripts {
+    pub parent: Vec<ForkLine>,
+    pub fork: Vec<ForkLine>,
+}
+
+/// What the parent and the fork said after the fork was made: the session the fork copied from
+/// (the parent's, even if it has started another since) and the fork's first session.
+pub fn transcripts(db: &Db, ns: &str, id: &str) -> Result<ForkTranscripts> {
+    let fork = get(db, ns, id)?;
+    db.with(|c| {
+        use rusqlite::OptionalExtension;
+        let seq: i64 = c
+            .query_row("SELECT seq FROM agent_forks WHERE agent_id = ?1", [id], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| KalypsoError::Invalid(format!("{} isn't a fork", fork.name)))?;
+        let mine: Option<(String, Option<String>)> = c
+            .query_row("SELECT id, parent_id FROM agent_sessions WHERE agent_id = ?1 ORDER BY created_at, rowid LIMIT 1", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        let lines = |session: Option<&String>| -> Result<Vec<ForkLine>> {
+            let Some(session) = session else { return Ok(Vec::new()) };
+            let mut st = c.prepare(
+                "SELECT role, substr(text, 1, 4000) FROM agent_messages
+                 WHERE session_id = ?1 AND seq > ?2 AND role IN ('user', 'assistant') AND text != '' ORDER BY seq LIMIT 400",
+            )?;
+            let rows = st.query_map((session, seq), |r| Ok(ForkLine { role: r.get(0)?, text: r.get(1)? }))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        };
+        let (mine, theirs) = mine.map(|(m, p)| (Some(m), p)).unwrap_or_default();
+        Ok(ForkTranscripts { parent: lines(theirs.as_ref())?, fork: lines(mine.as_ref())? })
+    })
 }
 
 /// The fork's sandbox, its parent's, and `/work` as the fork got it.
@@ -449,6 +553,284 @@ mod tests {
         assert_eq!(session::view(&db, "work", &child.id).unwrap().messages.len(), 1);
     }
 
+    /// An engine that keeps each sandbox's `/work` in memory as path → sha256: enough for
+    /// `fork`, `changes` and `apply` without containers.
+    #[derive(Default)]
+    struct WorkFake {
+        work: std::sync::Mutex<std::collections::HashMap<String, BTreeMap<String, String>>>,
+    }
+
+    impl WorkFake {
+        fn files(&self, sb: &str) -> BTreeMap<String, String> {
+            self.work.lock().unwrap().get(sb).cloned().unwrap_or_default()
+        }
+        fn edit(&self, sb: &str, f: impl FnOnce(&mut BTreeMap<String, String>)) {
+            f(self.work.lock().unwrap().entry(sb.into()).or_default())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl sandbox::SandboxProvider for WorkFake {
+        fn info(&self) -> sandbox::ProviderInfo {
+            sandbox::ProviderInfo {
+                kind: "fake".into(),
+                label: "Fake".into(),
+                isolation: "microvm".into(),
+                network_modes: vec!["isolated".into()],
+                resource_limits: false,
+                remote: false,
+            }
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        async fn prepare_namespace(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn teardown_namespace(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn create(&self, _: &str, id: &str, _: &NewSandbox) -> Result<String> {
+            Ok(format!("fake-{id}"))
+        }
+        async fn start(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn resume(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn pause(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn stop(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn remove(&self, _: &str, id: &str) -> Result<()> {
+            self.work.lock().unwrap().remove(id);
+            Ok(())
+        }
+        async fn status(&self, _: &str, _: &str) -> Result<&'static str> {
+            Ok("running")
+        }
+        // `work_files` lists with sh; `apply` removes with rm.
+        async fn exec(&self, _: &str, id: &str, cmd: &[&str], _: bool) -> Result<(i64, String)> {
+            match cmd {
+                ["sh", ..] => Ok((0, self.files(id).iter().map(|(p, h)| format!("{h}  ./{p}\n")).collect())),
+                ["rm", "-f", "--", files @ ..] => {
+                    self.edit(id, |w| files.iter().for_each(|f| drop(w.remove(f.trim_start_matches("/work/")))));
+                    Ok((0, String::new()))
+                }
+                _ => Ok((1, "not in the fake".into())),
+            }
+        }
+        async fn exec_with_stdin(&self, _: &str, _: &str, _: &[&str], _: &[u8]) -> Result<i64> {
+            Ok(0)
+        }
+        async fn open_stream(&self, _: &str, _: &str, _: &[&str]) -> Result<sandbox::ExecStream> {
+            Err(KalypsoError::Runtime("no streams in the fake".into()))
+        }
+        async fn address(&self, _: &str, _: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
+        async fn alive(&self) -> bool {
+            true
+        }
+        fn watch(&self) -> Result<futures_util::stream::BoxStream<'static, sandbox::SandboxStatusEvent>> {
+            Ok(futures_util::stream::StreamExt::boxed(futures_util::stream::empty()))
+        }
+        async fn copy_work(&self, _: &str, from: &str, to: &str, paths: &[String]) -> Result<()> {
+            let src = self.files(from);
+            self.edit(to, |w| {
+                for (p, h) in
+                    src.iter().filter(|(p, _)| if paths.is_empty() { !p.starts_with(".kalypso/agents/") } else { paths.contains(p) })
+                {
+                    w.insert(p.clone(), h.clone());
+                }
+            });
+            Ok(())
+        }
+    }
+
+    fn command_agent(name: &str, sandbox_id: &str) -> NewAgent {
+        NewAgent {
+            name: name.into(),
+            role: Some("builder".into()),
+            runtime: "command".into(),
+            model: None,
+            sandbox_id: Some(sandbox_id.into()),
+            command: Some("cat".into()),
+            max_turns: None,
+            restart: None,
+            max_restarts: None,
+            repo: None,
+            repo_account: None,
+            effort: None,
+        }
+    }
+
+    /// The fork's /work is a copy: what it changes stays out of the parent's files until applied.
+    #[tokio::test]
+    async fn a_forks_work_changes_leave_the_parents_files_alone() {
+        let fake = std::sync::Arc::new(WorkFake::default());
+        let rt = Runtime::with(vec![fake.clone()]);
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| Ok(c.execute("INSERT INTO namespaces (id, name) VALUES ('lab', 'lab')", [])?)).unwrap();
+        let spec = NewSandbox {
+            name: "parent".into(),
+            image: "img".into(),
+            cpu: 1.0,
+            mem_mb: 256,
+            network: "isolated".into(),
+            provider: None,
+            profile: Default::default(),
+        };
+        let psb = sandbox::create(&db, &rt, "lab", spec).await.unwrap().id;
+        sandbox::start(&db, &rt, "lab", &psb).await.unwrap();
+        let h = |c: char| c.to_string().repeat(64);
+        fake.edit(&psb, |w| {
+            w.insert("src/a.txt".into(), h('1'));
+            w.insert("b.txt".into(), h('2'));
+            w.insert(".kalypso/agents/x/session".into(), h('3'));
+        });
+        let parent = agent::create(&db, "lab", command_agent("main", &psb)).unwrap();
+        let f = NewFork { name: "try".into(), at: None, workspace: None, settings: None, budget: Some(2_000_000) };
+        let child = fork(&db, &rt, "lab", &parent.id, f).await.unwrap();
+        let csb = child.sandbox_id.clone().unwrap();
+        assert_ne!(csb, psb);
+        let before = fake.files(&psb);
+        assert_eq!(fake.files(&csb).keys().collect::<Vec<_>>(), ["b.txt", "src/a.txt"], "other agents' state stays behind");
+
+        // Its own cap, on its own sandbox.
+        let rules = crate::budget::list_rules(&db, "lab").unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!((rules[0].target.clone(), rules[0].cap, rules[0].action.as_str()), (format!("sandbox:{csb}"), 2_000_000, "pause"));
+
+        // The fork edits, adds and deletes: the parent's files don't move.
+        fake.edit(&csb, |w| {
+            w.insert("src/a.txt".into(), h('9'));
+            w.insert("c.txt".into(), h('4'));
+            w.remove("b.txt");
+        });
+        assert_eq!(fake.files(&psb), before);
+        let list = changes(&db, &rt, "lab", &child.id).await.unwrap();
+        let short: Vec<(&str, &str)> = list.iter().map(|c| (c.path.as_str(), c.status.as_str())).collect();
+        assert_eq!(short, [("b.txt", "deleted"), ("c.txt", "added"), ("src/a.txt", "modified")]);
+
+        // Only what is applied reaches the parent.
+        assert_eq!(apply(&db, &rt, "lab", &child.id, &["src/a.txt".into()]).await.unwrap(), 1);
+        let after = fake.files(&psb);
+        assert_eq!((after.get("src/a.txt"), after.get("b.txt"), after.get("c.txt")), (Some(&h('9')), Some(&h('2')), None));
+
+        // A cap of nothing is refused before anything is made.
+        let f = NewFork { name: "free".into(), at: None, workspace: None, settings: None, budget: Some(0) };
+        assert_eq!(fork(&db, &rt, "lab", &parent.id, f).await.unwrap_err().code(), "invalid");
+        assert!(agent::list(&db, "lab").unwrap().iter().all(|a| a.name != "free"));
+    }
+
+    #[test]
+    fn a_promoted_fork_takes_its_parents_place() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            c.execute("INSERT INTO namespaces (id, name) VALUES ('work', 'work')", [])?;
+            c.execute("INSERT INTO sandboxes (id, ns, name, runtime, image, cpu, mem_mb, network, status) VALUES ('sb1', 'work', 'box', 'docker', 'img', 1, 512, 'namespace', 'running')", [])?;
+            Ok(())
+        })
+        .unwrap();
+        let parent = agent::create(&db, "work", command_agent("main", "sb1")).unwrap();
+        let child = new_child(&db, &parent, "try".into()).unwrap();
+        db.with(|c| Ok(c.execute("INSERT INTO agent_forks (agent_id, parent_id) VALUES (?1, ?2)", (&child.id, &parent.id))?)).unwrap();
+
+        // A running parent is stopped first.
+        agent::set_status(&db, &parent.id, "running", "").unwrap();
+        assert_eq!(promote(&db, "work", &child.id).unwrap_err().code(), "invalid");
+        agent::set_status(&db, &parent.id, "stopped", "stopped by you").unwrap();
+
+        let got = promote(&db, "work", &child.id).unwrap();
+        assert_eq!((got.name.as_str(), got.forked_from.as_deref()), ("main", None));
+        let old = get(&db, "work", &parent.id).unwrap();
+        assert_eq!(
+            (old.name.as_str(), old.restart.as_str(), old.status_reason.as_str()),
+            ("main-archived", "never", "replaced by its fork try")
+        );
+        assert_eq!(promote(&db, "work", &child.id).unwrap_err().code(), "invalid", "no longer a fork");
+
+        // Promoted again from a parent of the same name: the archived name is taken, so the id tells it apart.
+        let parent2 = agent::create(&db, "work", command_agent("main2", "sb1")).unwrap();
+        agent::update(&db, "work", &got.id, AgentPatch { name: Some("main-x".into()), ..Default::default() }).unwrap();
+        agent::update(&db, "work", &parent2.id, AgentPatch { name: Some("main".into()), ..Default::default() }).unwrap();
+        let child2 = new_child(&db, &parent2, "try2".into()).unwrap();
+        db.with(|c| Ok(c.execute("INSERT INTO agent_forks (agent_id, parent_id) VALUES (?1, ?2)", (&child2.id, &parent2.id))?)).unwrap();
+        promote(&db, "work", &child2.id).unwrap();
+        let old2 = get(&db, "work", &parent2.id).unwrap().name;
+        assert!(old2.starts_with("main-archived-") && old2 != "main-archived", "{old2}");
+
+        // A 40-character name, twice: both archived names fit the limit.
+        for _ in 0..2 {
+            let long = "a".repeat(40);
+            let p = agent::create(&db, "work", command_agent(&long, "sb1")).unwrap();
+            let c = new_child(&db, &p, format!("f{}", &p.id[..6])).unwrap();
+            db.with(|x| Ok(x.execute("INSERT INTO agent_forks (agent_id, parent_id) VALUES (?1, ?2)", (&c.id, &p.id))?)).unwrap();
+            assert_eq!(promote(&db, "work", &c.id).unwrap().name, long);
+            assert!(get(&db, "work", &p.id).unwrap().name.len() <= 40);
+            // Free the long name for the next round.
+            agent::update(&db, "work", &c.id, AgentPatch { name: Some(format!("g{}", &c.id[..6])), ..Default::default() }).unwrap();
+        }
+
+        // The master agent is neither forked nor replaced.
+        db.with(|c| Ok(c.execute("UPDATE agents SET master = 1 WHERE id = ?1", [&parent2.id])?)).unwrap();
+        let child3 = new_child(&db, &parent2, "try3".into()).unwrap();
+        db.with(|c| Ok(c.execute("INSERT INTO agent_forks (agent_id, parent_id) VALUES (?1, ?2)", (&child3.id, &parent2.id))?)).unwrap();
+        assert_eq!(promotable(&db, "work", &child3.id).unwrap_err().code(), "invalid");
+    }
+
+    #[test]
+    fn transcripts_compare_from_the_fork_point() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            c.execute("INSERT INTO namespaces (id, name) VALUES ('work', 'work')", [])?;
+            c.execute("INSERT INTO sandboxes (id, ns, name, runtime, image, cpu, mem_mb, network, status) VALUES ('sb1', 'work', 'box', 'docker', 'img', 1, 512, 'namespace', 'running')", [])?;
+            Ok(())
+        })
+        .unwrap();
+        let parent = agent::create(
+            &db,
+            "work",
+            NewAgent { runtime: "claude-sdk".into(), model: Some("claude-haiku-5-5".into()), ..command_agent("main", "sb1") },
+        )
+        .unwrap();
+        let say = |agent: &str, seq: i64, role: &str, text: &str| {
+            let s = session::current(&db, "work", agent).unwrap();
+            let m = session::Message {
+                seq,
+                role: role.into(),
+                text: text.into(),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                is_error: false,
+                covers: None,
+                model: String::new(),
+                input_tokens: 0,
+                output_tokens: 0,
+            };
+            session::append(&db, "work", agent, &Append { session: s, messages: vec![m], ..Default::default() }).unwrap();
+        };
+        say(&parent.id, 1, "user", "build it");
+        say(&parent.id, 2, "assistant", "built");
+        say(&parent.id, 3, "user", "now test it");
+        let child = new_child(&db, &parent, "try".into()).unwrap();
+        let seq = session::fork(&db, "work", &parent.id, &child.id, Some(1)).unwrap();
+        db.with(|c| Ok(c.execute("INSERT INTO agent_forks (agent_id, parent_id, seq) VALUES (?1, ?2, ?3)", (&child.id, &parent.id, seq))?))
+            .unwrap();
+        say(&child.id, 3, "user", "use rust instead");
+        say(&parent.id, 4, "assistant", "tested");
+
+        let t = transcripts(&db, "work", &child.id).unwrap();
+        let texts = |l: &[ForkLine]| l.iter().map(|m| format!("{}: {}", m.role, m.text)).collect::<Vec<_>>();
+        assert_eq!(texts(&t.parent), ["user: now test it", "assistant: tested"]);
+        assert_eq!(texts(&t.fork), ["user: use rust instead"]);
+    }
+
     /// End to end, on a real engine: the fork works on its own copy of /work, and only the
     /// changes picked are brought back to the parent.
     #[tokio::test]
@@ -491,7 +873,7 @@ mod tests {
             effort: None,
         };
         let parent = crate::agent::create(&db, &ns, new).unwrap();
-        let f = NewFork { name: "try".into(), at: None, workspace: None, settings: None };
+        let f = NewFork { name: "try".into(), at: None, workspace: None, settings: None, budget: None };
         let child = fork(&db, &rt, &ns, &parent.id, f).await.unwrap();
         let csb = child.sandbox_id.clone().unwrap();
         assert_ne!(csb, psb.id);
