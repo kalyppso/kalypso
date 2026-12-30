@@ -587,7 +587,9 @@ pub async fn ask_model(
             }
         }
     };
-    let timeout = if preset(provider).is_some_and(|p| p.local) { LOCAL_JUDGE_TIMEOUT } else { JUDGE_TIMEOUT };
+    // A task planner is waited on like a local judge: a slow strong model still beats no plan.
+    let slow = preset(provider).is_some_and(|p| p.local) || who == crate::gateway::router::PLANNER_SOURCE;
+    let timeout = if slow { LOCAL_JUDGE_TIMEOUT } else { JUDGE_TIMEOUT };
     let resp = req.timeout(timeout).send().await.map_err(|e| fail("unreachable", &e))?;
     *status = resp.status().as_u16();
     let refused = resp.error_for_status_ref().err();
