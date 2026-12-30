@@ -259,6 +259,7 @@ Users write a policy in plain language ("Never force-push to main"). It is store
 - `host`: allowed or denied hosts, with `*.example.com` for subdomains.
 - `secrets`: any of the namespace's secret values appearing in the call.
 - `cost`: a per-call limit.
+- `server`: commands on the namespace's servers (§4.22), by name (globs like `db-*`) or tag; both empty for every server.
 - `text`: plain language only, checked by the judge: a small, fast model given the action and the rule. Each namespace can pick its model in Settings, a local one included; by default it is Claude Haiku or GPT-4.1 mini, whichever has a key. Its calls are metered as `policy judge` and count toward budgets, and a verdict is remembered for identical calls within a run. It **fails closed**: if it times out, has no key or the budget is reached, the rule counts as tripped.
 
 Checks run in Rust, block before approve before warn.
@@ -274,6 +275,7 @@ Every decision except a silent allow goes to `policy_events`, which feeds the en
 - stay inside `/work` and `/tmp`
 - no force-push to main or master
 - ask before contacting a host outside a short list of common ones
+- ask before running anything on a server tagged `prod`
 
 Deleting a default is respected. Spend and runaway runs are handled by budgets (§4.14).
 
@@ -459,13 +461,14 @@ The gateway (§4.5) checks the applicable caps before forwarding each request; w
 ---
 
 ### 4.22 Servers (#71)
-- **What a server is** (`src-tauri/src/servers.rs`, tables `servers` and `server_checks`, migration 0036): a VM, cloud instance or homelab box in one namespace, with a host, port, user, tags, notes and an optional jump host (another server of the same namespace). Agents in other namespaces can't see it. The Servers page adds, edits, checks and removes them, and imports them from `~/.ssh/config` or a CSV (`name,host,port,user,tags`).
+- **What a server is** (`src-tauri/src/servers.rs`, tables `servers` and `server_checks`, migration 0036): a VM, cloud instance or homelab box in one namespace, with a host, port, user, tags, notes and an optional jump host (another server of the same namespace). Agents in other namespaces can't see it. The Servers page adds, edits, checks and removes them, and imports them from `~/.ssh/config`, a CSV (`name,host,port,user,tags`) or an Ansible inventory, INI or YAML (`ansible_host`, `ansible_port`, `ansible_user` and `ansible_ssh_private_key_file` from the host or its groups; groups, parents included, become tags; `web[01:03]` ranges are expanded).
 - **SSH** (`src-tauri/src/ssh.rs`) runs in the core with russh: no `ssh` binary, and the login is never written to disk.
   - The login (a private key without a passphrase, or a password) is a vault secret with the `gateway` scope, `SERVER_<ID>_KEY` or `SERVER_<ID>_PASSWORD`, so it never reaches a sandbox. It is read for each connection and dropped after it. Importing from `~/.ssh/config` reads the `IdentityFile` it names, from `~/.ssh` only.
   - **Host keys are pinned.** The first key a server shows is recorded (`SHA256:…`). A different key later is refused before logging in, so the login is never sent to a machine pretending to be the server. The server shows **Host key changed**, the change is audited (`server.host_key_changed`) and sent to the Inbox (kind `server`), and nothing connects until someone trusts the new key. Changing a server's host, port or jump host forgets its key, since it's another machine.
   - A jump host is reached first, and the server through a `direct-tcpip` channel on it; every hop's key is checked the same way (at most 4 hops, no loops).
 - **Health:** a check every 5 minutes (`events::spawn_servers`) and on demand connects, logs in and runs a POSIX probe for the OS, architecture and the container engines installed (Docker, Podman). Status (`up`, `down`, `unknown`, `host_key_changed`), latency and the reason it is down are written, with the last 50 checks kept. A change of state is sent as `servers://changed`.
-- **Next:** remote sandboxes and a remote shell for agents (#72), with rules that target servers and tags, then setting servers up for KALYPSO (#133).
+- **Rules:** a `server` policy targets servers by name or tag, for example "ask before running anything on `prod`", which every namespace gets by default (§4.12).
+- **Next:** remote sandboxes and a remote shell for agents (#72), then setting servers up for KALYPSO (#133).
 
 ### 4.23 Inbox (#104, #206)
 - **What it is** (`src-tauri/src/inbox/`, tables `notifications` and `notify_channels`, migrations 0035 and 0037): everything that needs the user, per namespace: approvals, budget alerts, agents that fail or finish, sandbox engine and server problems. The newest 1000 are kept. Secret values are taken out before a notification is stored or sent. A muted agent's notifications arrive already read, except approvals.

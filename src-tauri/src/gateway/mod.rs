@@ -1333,7 +1333,12 @@ pub(crate) async fn decide(
         return Err(deny(&h.policy, format!("Blocked by policy \"{}\": {}. {}", h.policy.name, h.reason, h.policy.rule)));
     }
     for h in hits.iter().filter(|h| h.policy.enforcement == "approve") {
-        if policy::granted(&gw.db, &key_id, &h.policy.id).unwrap_or(false) {
+        // A yes for the run to a server rule covers that one server, not every server it targets.
+        let grant_id = match (&h.policy.spec, &call.tool) {
+            (policy::Spec::Server { .. }, Some(tool)) => format!("{}:{tool}", h.policy.id),
+            _ => h.policy.id.clone(),
+        };
+        if policy::granted(&gw.db, &key_id, &grant_id).unwrap_or(false) {
             continue;
         }
         if detail.len() > policy::MAX_DETAIL {
@@ -1362,7 +1367,7 @@ pub(crate) async fn decide(
             Answer::Approved { remember } => {
                 log(&h.policy, "approved");
                 if remember {
-                    let _ = policy::grant(&gw.db, &key_id, &h.policy.id);
+                    let _ = policy::grant(&gw.db, &key_id, &grant_id);
                 }
             }
             Answer::Denied => {
@@ -1378,8 +1383,7 @@ pub(crate) async fn decide(
     // Nothing decided it: secret requests still need a yes.
     if let Some(d) = default_ask {
         // Unless a policy already asked, or one about this kind of call decided it: a warning
-        // rule for secrets ("tests may use STRIPE_* without asking") is a yes for secrets, but a
-        // warning about some command is no yes for a prod server.
+        // rule for secrets ("tests may use STRIPE_* without asking") is a yes for secrets.
         let decided = hits.iter().any(|h| h.policy.enforcement == "approve" || h.policy.category == d.category);
         if !decided && !policy::granted(&gw.db, &key_id, &d.policy_id).unwrap_or(false) {
             let synthetic = policy::Policy {

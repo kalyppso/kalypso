@@ -188,6 +188,7 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
         ipc::server_delete,
         ipc::server_import_ssh_config,
         ipc::server_import_csv,
+        ipc::server_import_ansible,
         ipc::server_read_key,
         ipc::connection_create,
         ipc::connection_test,

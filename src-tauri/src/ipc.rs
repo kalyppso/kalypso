@@ -1571,6 +1571,12 @@ pub fn server_import_csv(text: String) -> Result<Vec<crate::servers::Found>> {
     crate::servers::parse_csv(&text)
 }
 
+/// Servers in an Ansible inventory (INI or YAML) the person picked.
+#[tauri::command]
+pub fn server_import_ansible(text: String) -> Result<Vec<crate::servers::Found>> {
+    crate::servers::parse_ansible(&text)
+}
+
 /// A private key named by `~/.ssh/config`, read only from `~/.ssh` so the import can't be
 /// pointed at other files.
 #[tauri::command]

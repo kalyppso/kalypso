@@ -300,6 +300,7 @@ export const api = {
   serverDelete: (ns: string, id: string) => invoke<void>("server_delete", { ns, id }),
   serverImportSshConfig: () => invoke<FoundServer[]>("server_import_ssh_config"),
   serverImportCsv: (text: string) => invoke<FoundServer[]>("server_import_csv", { text }),
+  serverImportAnsible: (text: string) => invoke<FoundServer[]>("server_import_ansible", { text }),
   serverReadKey: (path: string) => invoke<string>("server_read_key", { path }),
   sandboxProviders: (ns: string) => invoke<ProviderInfo[]>("sandbox_providers", { ns }),
   sandboxList: (ns: string) => invoke<SandboxRecord[]>("sandbox_list", { ns }),
