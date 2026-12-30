@@ -99,6 +99,10 @@ pub enum Msg {
     Mouse(MouseEvent),
     /// A provider's models, or why they couldn't be listed.
     Models(String, Result<Vec<String>, String>),
+    /// What `:skill-add` found at its source.
+    Skills(Result<Box<kalypso_lib::skills::SkillLookup>, String>),
+    /// Installed skills with a newer version.
+    SkillUpdates(Result<Vec<kalypso_lib::skills::SkillUpdate>, String>),
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -181,6 +185,12 @@ struct App {
     fork_of: Option<String>,
     /// What a playbook started from the Board is asked to do.
     prefill: Option<String>,
+    /// Servers found in a file, not picked yet.
+    found: Vec<kalypso_lib::servers::Found>,
+    /// Skills found by `:skill-add`, not installed yet.
+    lookup: Option<kalypso_lib::skills::SkillLookup>,
+    /// What `:skill-updates` found.
+    updates: Vec<kalypso_lib::skills::SkillUpdate>,
     /// A picker to open once the model lists being fetched are in.
     pick_after: Option<&'static str>,
     /// `g` pressed once: a second `g` goes to the top.
@@ -229,6 +239,9 @@ impl App {
             model_for: None,
             fork_of: None,
             prefill: None,
+            found: Vec::new(),
+            lookup: None,
+            updates: Vec::new(),
             pick_after: None,
             pending_g: false,
             csel: 0,
@@ -491,6 +504,10 @@ impl App {
                     Ask::SecretValue { name } => format!("{name}: paste its value (encrypted, never shown again)"),
                     Ask::Budget => "Monthly budget in dollars (0 for no limit)".to_string(),
                     Ask::ForkCap { .. } => "The fork's own monthly cap in dollars (enter for none)".to_string(),
+                    Ask::ImportFile => "Path of an Ansible inventory, a CSV or an ssh config".to_string(),
+                    Ask::ImportKey { hosts } => format!("Key file in ~/.ssh for {} host(s) that name none", hosts.len()),
+                    Ask::SkillSource => "Skills from: a folder, a git URL or owner/repo".to_string(),
+                    Ask::SkillRef { .. } => "Branch, tag or commit (enter for the default branch)".to_string(),
                 };
                 // A key shows as dots.
                 let text = if matches!(ask, Ask::ProviderKey { .. } | Ask::SecretValue { .. }) {
@@ -652,7 +669,14 @@ impl App {
             MODELS => self.models.hints(),
             VAULT => vec![("j/k", "pick"), ("n", "add"), ("d d", "delete")],
             SERVERS => {
-                vec![("j/k", "pick"), ("enter", "check"), ("n", "add from ~/.ssh/config"), ("T", "trust new key"), ("d d", "remove")]
+                vec![
+                    ("j/k", "pick"),
+                    ("enter", "check"),
+                    ("n", "add from ~/.ssh/config"),
+                    ("i", "import a file"),
+                    ("T", "trust new key"),
+                    ("d d", "remove"),
+                ]
             }
             _ => vec![],
         };
@@ -944,6 +968,64 @@ async fn run(
                     return Ok(());
                 }
             }
+            Msg::Skills(got) => {
+                app.busy_ops = app.busy_ops.saturating_sub(1);
+                match got {
+                    Err(e) => app.toast(e, true),
+                    Ok(l) => {
+                        let sh = &mut app.shell;
+                        sh.open = true;
+                        sh.push(format!("── {} {}", l.source, l.sha.get(..8).unwrap_or(&l.sha)), false);
+                        let readme: Vec<&str> = l.readme.lines().collect();
+                        for line in readme.iter().take(30) {
+                            sh.push(line.to_string(), false);
+                        }
+                        if readme.len() > 30 {
+                            sh.push(format!("… {} more lines of README", readme.len() - 30), false);
+                        }
+                        for k in &l.skills {
+                            sh.push(format!("• {}  {}  ({} files)", k.name, short(&k.description, 80), k.files.len() + 1), false);
+                        }
+                        for why in &l.skipped {
+                            sh.push(format!("✗ {why}"), true);
+                        }
+                        let none = l.skills.is_empty();
+                        app.lookup = Some(*l);
+                        if none {
+                            app.toast("No skill to install there.".into(), true);
+                        } else {
+                            pick(app, "skill-pick");
+                        }
+                    }
+                }
+            }
+            Msg::SkillUpdates(got) => {
+                app.busy_ops = app.busy_ops.saturating_sub(1);
+                match got {
+                    Err(e) => app.toast(e, true),
+                    Ok(list) => {
+                        let sh = &mut app.shell;
+                        sh.open = true;
+                        sh.push(
+                            format!("── {} skill(s) with a newer version", list.iter().filter(|u| u.problem.is_empty()).count()),
+                            false,
+                        );
+                        for u in &list {
+                            if !u.problem.is_empty() {
+                                sh.push(format!("✗ {}: {}", u.name, u.problem), true);
+                                continue;
+                            }
+                            let (gone, new) = changed_lines(&u.content, &u.next);
+                            let files = if u.files.is_empty() { String::new() } else { format!(", files: {}", u.files.join(" ")) };
+                            sh.push(format!("• {}  SKILL.md +{new} −{gone} lines{files}", u.name), false);
+                        }
+                        if list.iter().any(|u| u.problem.is_empty()) {
+                            sh.push(":skill-update picks one or all".into(), false);
+                        }
+                        app.updates = list;
+                    }
+                }
+            }
             Msg::Models(id, got) => {
                 app.busy_ops = app.busy_ops.saturating_sub(1);
                 match got {
@@ -1212,13 +1294,64 @@ fn overlay_key(app: &mut App, overlay: Overlay, k: KeyEvent, tx: &mpsc::Unbounde
                 };
                 spawn_op(app, Op::Fork { agent, at, budget }, tx);
             }
+            // The ref is optional: empty is the default branch.
+            KeyCode::Enter if matches!(ask, Ask::SkillRef { .. }) => {
+                let Ask::SkillRef { source } = ask else { unreachable!() };
+                app.busy_ops += 1;
+                app.toast(format!("Looking in {source}…"), false);
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let got = ipc::skill_lookup(source, text.trim().to_string()).await.map(Box::new).map_err(|e| e.to_string());
+                    let _ = tx.send(Msg::Skills(got));
+                });
+            }
             KeyCode::Enter if !text.trim().is_empty() => {
                 let op = match ask {
                     Ask::NewTask { agent } => {
                         app.overlay = Some(Overlay::Prompt(Ask::TaskCheck { agent, title: text }, String::new()));
                         return;
                     }
-                    Ask::TaskCheck { .. } | Ask::ForkCap { .. } => unreachable!("handled above"),
+                    Ask::TaskCheck { .. } | Ask::ForkCap { .. } | Ask::SkillRef { .. } => unreachable!("handled above"),
+                    Ask::SkillSource => {
+                        app.overlay = Some(Overlay::Prompt(Ask::SkillRef { source: text.trim().to_string() }, String::new()));
+                        return;
+                    }
+                    Ask::ImportKey { hosts } => Op::ServerAdd { hosts, key: Some(text.trim().to_string()) },
+                    Ask::ImportFile => {
+                        let path = text.trim();
+                        let path = match path.strip_prefix("~/") {
+                            Some(rest) => std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(rest),
+                            None => PathBuf::from(path),
+                        };
+                        let found = std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| {
+                            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                            if name.ends_with(".csv") {
+                                kalypso_lib::servers::parse_csv(&t).map_err(|e| e.to_string())
+                            } else if name == "config" {
+                                Ok(kalypso_lib::servers::parse_ssh_config(&t))
+                            } else {
+                                kalypso_lib::servers::parse_ansible(&t).map_err(|e| e.to_string())
+                            }
+                        });
+                        match found {
+                            Ok(f) if f.is_empty() => app.toast(format!("{} names no hosts", path.display()), true),
+                            Ok(f) => {
+                                let have: Vec<String> = ipc::server_list(Core(&app.state), app.ns.clone())
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .map(|s| s.name)
+                                    .collect();
+                                app.found = f.into_iter().filter(|h| !have.contains(&h.name)).collect();
+                                if app.found.is_empty() {
+                                    app.toast("Every host in it is already added.".into(), false);
+                                } else {
+                                    pick(app, "import");
+                                }
+                            }
+                            Err(e) => app.toast(e, true),
+                        }
+                        return;
+                    }
                     Ask::SendBack { id } => Op::TaskReview { id, approve: false, note: text },
                     Ask::RunPlaybook { source, name } => Op::PlaybookStart { source, name, request: text },
                     Ask::ProviderKey { id, .. } => Op::ProviderKey { id, key: text.trim().to_string() },
@@ -1453,6 +1586,26 @@ fn pick(app: &mut App, cmd: &str) {
             let names = std::iter::once("kalypso".to_string()).chain(agents.into_iter().filter(|a| !a.master).map(|a| a.name)).collect();
             ("talk", names, app.chat.with.clone().unwrap_or_else(|| "kalypso".into()))
         }
+        "import" => {
+            let mut items = vec![format!("{ALL} {} hosts", app.found.len())];
+            items.extend(app.found.iter().map(|h| {
+                let user = if h.user.is_empty() { "?" } else { h.user.as_str() };
+                let tags = if h.tags.is_empty() { String::new() } else { format!("  [{}]", h.tags.join(" ")) };
+                format!("{}  {user}@{}:{}{tags}", h.name, h.host, h.port)
+            }));
+            ("import", items, String::new())
+        }
+        "skill-pick" => {
+            let skills = app.lookup.as_ref().map(|l| l.skills.as_slice()).unwrap_or_default();
+            let mut items = vec![format!("{ALL} {} skills", skills.len())];
+            items.extend(skills.iter().map(|k| format!("{}  {}", k.name, short(&k.description, 50))));
+            ("skill-pick", items, String::new())
+        }
+        "skill-update" => {
+            let ok: Vec<String> = app.updates.iter().filter(|u| u.problem.is_empty()).map(|u| u.name.clone()).collect();
+            let items = std::iter::once(format!("{ALL} {} skills", ok.len())).chain(ok).collect();
+            ("skill-update", items, String::new())
+        }
         "embeddings" => {
             let mut items: Vec<String> = app
                 .models
@@ -1473,6 +1626,15 @@ fn pick(app: &mut App, cmd: &str) {
     };
     let sel = items.iter().position(|i| *i == now).unwrap_or(0);
     app.overlay = Some(Overlay::Pick(Pick { cmd, items, filter: String::new(), sel, was: th().name }));
+}
+
+/// The picker row that takes every item.
+const ALL: &str = "* all";
+
+/// Lines only in `old` and only in `new`: a short diff summary.
+fn changed_lines(old: &str, new: &str) -> (usize, usize) {
+    let (a, b): (std::collections::HashSet<&str>, std::collections::HashSet<&str>) = (old.lines().collect(), new.lines().collect());
+    (a.difference(&b).count(), b.difference(&a).count())
 }
 
 /// The memory recall model that runs on this computer, in the picker.
@@ -1740,6 +1902,62 @@ fn command(app: &mut App, line: &str, tx: &mpsc::UnboundedSender<Msg>) -> bool {
                 Err(e) => app.toast(e.to_string(), true),
             }
         }
+        "skill-add" => app.overlay = Some(Overlay::Prompt(Ask::SkillSource, String::new())),
+        "skill-updates" => {
+            app.busy_ops += 1;
+            app.toast("Checking every skill's source…".into(), false);
+            let (st, ns, tx) = (app.state.clone(), app.ns.clone(), tx.clone());
+            tokio::spawn(async move {
+                let got = ipc::skill_updates(Core(&st), ns, None).await.map_err(|e| e.to_string());
+                let _ = tx.send(Msg::SkillUpdates(got));
+            });
+        }
+        "skill-update" if rest.is_empty() && app.updates.iter().all(|u| !u.problem.is_empty()) => {
+            app.toast("Nothing to update: :skill-updates checks first.".into(), false)
+        }
+        "skill-update" if rest.is_empty() => pick(app, "skill-update"),
+        "skill-update" => {
+            let name = rest.split("  ").next().unwrap_or(rest);
+            let list: Vec<(String, String)> = app
+                .updates
+                .iter()
+                .filter(|u| u.problem.is_empty() && (rest.starts_with(ALL) || u.name == name))
+                .map(|u| (u.id.clone(), u.sha.clone()))
+                .collect();
+            if list.is_empty() {
+                app.toast(format!("No update waiting for {name}"), true);
+            } else {
+                app.updates.retain(|u| !list.iter().any(|(id, _)| *id == u.id));
+                spawn_op(app, Op::SkillUpdate { list }, tx);
+            }
+        }
+        "skill-pick" if !rest.is_empty() => {
+            let Some(l) = app.lookup.as_mut() else { return false };
+            let name = rest.split("  ").next().unwrap_or(rest);
+            let all = rest.starts_with(ALL);
+            let paths: Vec<String> = l.skills.iter().filter(|k| all || k.name == name).map(|k| k.path.clone()).collect();
+            l.skills.retain(|k| !paths.contains(&k.path));
+            let (source, sha, more) = (l.source.clone(), l.sha.clone(), !l.skills.is_empty());
+            spawn_op(app, Op::SkillInstall { source, sha, paths }, tx);
+            // Pick another, or esc.
+            if more {
+                pick(app, "skill-pick");
+            }
+        }
+        "import" if !rest.is_empty() => {
+            let name = rest.split("  ").next().unwrap_or(rest);
+            let all = rest.starts_with(ALL);
+            let (hosts, left): (Vec<_>, Vec<_>) = std::mem::take(&mut app.found).into_iter().partition(|h| all || h.name == name);
+            app.found = left;
+            if hosts.iter().any(|h| h.identity_file.is_none()) {
+                app.overlay = Some(Overlay::Prompt(Ask::ImportKey { hosts }, "~/.ssh/".into()));
+                return false;
+            }
+            spawn_op(app, Op::ServerAdd { hosts, key: None }, tx);
+            if !app.found.is_empty() {
+                pick(app, "import");
+            }
+        }
         "decisions" => match kalypso_lib::gateway::decisions::recent(&app.state.db, &app.ns, 30) {
             Ok(list) => {
                 let on = ipc::decisions_enabled(Core(&app.state), app.ns.clone()).unwrap_or(true);
@@ -2005,6 +2223,53 @@ fn spawn_op(app: &mut App, op: Op, tx: &mpsc::UnboundedSender<Msg>) {
                     format!("{}: started", r.name)
                 }
                 Op::PlaybookStop { id } => format!("{}: stopped", ipc::playbook_stop(c(), ns, id).await?.name),
+                Op::ServerAdd { mut hosts, key } => {
+                    let mut ids: std::collections::HashMap<String, String> =
+                        ipc::server_list(c(), ns.clone())?.into_iter().map(|s| (s.name, s.id)).collect();
+                    // Jump hosts first, so the servers behind them can point at them.
+                    hosts.sort_by_key(|h| h.via.is_some());
+                    let (mut added, mut failed) = (0, Vec::new());
+                    for h in hosts {
+                        let saved = async {
+                            let file = h.identity_file.clone().or_else(|| key.clone()).unwrap_or_default();
+                            let input = kalypso_lib::servers::ServerInput {
+                                name: h.name.clone(),
+                                host: h.host.clone(),
+                                port: Some(h.port),
+                                user: h.user.clone(),
+                                auth: "key".into(),
+                                secret: Some(ipc::server_read_key(file)?),
+                                via: h.via.as_ref().and_then(|v| ids.get(v).cloned()),
+                                tags: h.tags.clone(),
+                                ..Default::default()
+                            };
+                            ipc::server_save(c(), ns.clone(), input).await
+                        }
+                        .await;
+                        match saved {
+                            Ok(s) => {
+                                ids.insert(s.name, s.id);
+                                added += 1;
+                            }
+                            Err(e) => failed.push(format!("{}: {e}", h.name)),
+                        }
+                    }
+                    match failed.len() {
+                        0 => format!("Added {added}; enter checks one"),
+                        _ => format!("Added {added}; not added: {}", failed.join("; ")),
+                    }
+                }
+                Op::SkillInstall { source, sha, paths } => {
+                    let names: Vec<String> = ipc::skill_install(c(), ns, source, sha, paths).await?.into_iter().map(|k| k.name).collect();
+                    format!("Installed {}", names.join(", "))
+                }
+                Op::SkillUpdate { list } => {
+                    let mut names = Vec::new();
+                    for (id, sha) in list {
+                        names.push(ipc::skill_update(c(), ns.clone(), id, sha).await?.name);
+                    }
+                    format!("Updated {}", names.join(", "))
+                }
                 Op::PlaybookSkip { id } => {
                     let r = ipc::playbook_skip(c(), ns, id).await?;
                     format!("{}: skipped to {} ({})", r.name, r.phase, r.status)
@@ -2323,6 +2588,15 @@ mod tests {
         assert_eq!(mix(Color::Rgb(0, 0, 0), Color::Rgb(200, 100, 50), 0.5), Color::Rgb(100, 50, 25));
         assert!(!set_theme("nope"));
         set_theme("kalypso");
+    }
+}
+
+#[cfg(test)]
+mod diff_tests {
+    #[test]
+    fn counts_lines_on_each_side() {
+        assert_eq!(super::changed_lines("a\nb\nc", "a\nc\nd\ne"), (1, 2));
+        assert_eq!(super::changed_lines("same", "same"), (0, 0));
     }
 }
 

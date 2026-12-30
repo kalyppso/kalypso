@@ -123,6 +123,20 @@ pub enum Op {
     },
     /// Add the hosts in ~/.ssh/config that name a key file.
     ServerImport,
+    /// Add hosts found in a file, each with its key file or else `key` (a path in ~/.ssh).
+    ServerAdd {
+        hosts: Vec<kalypso_lib::servers::Found>,
+        key: Option<String>,
+    },
+    SkillInstall {
+        source: String,
+        sha: String,
+        paths: Vec<String>,
+    },
+    /// (id, commit) of each skill to update.
+    SkillUpdate {
+        list: Vec<(String, String)>,
+    },
     SandboxRebuild {
         id: String,
     },
@@ -157,6 +171,17 @@ pub enum Ask {
         name: String,
     },
     Budget,
+    /// A file of servers to import: an Ansible inventory, a CSV or an ssh config.
+    ImportFile,
+    /// A key file for the picked hosts that name none.
+    ImportKey {
+        hosts: Vec<kalypso_lib::servers::Found>,
+    },
+    /// Where skills come from: a folder, a git URL or owner/repo; then a branch, tag or commit.
+    SkillSource,
+    SkillRef {
+        source: String,
+    },
     /// A fork's own monthly cap in dollars (optional).
     ForkCap {
         agent: String,
@@ -1081,6 +1106,7 @@ impl Servers {
         let s = self.list.get(self.sel);
         match (k.code, s) {
             (KeyCode::Char('n'), _) => Out::Op(Op::ServerImport),
+            (KeyCode::Char('i'), _) => Out::Ask(Ask::ImportFile),
             (KeyCode::Char('r' | 'c') | KeyCode::Enter, Some(s)) => Out::Op(Op::ServerCheck { id: s.id.clone() }),
             (KeyCode::Char('T'), Some(s)) if s.status == "host_key_changed" => Out::Op(Op::ServerTrust { id: s.id.clone() }),
             (KeyCode::Char('d' | 'X'), Some(s)) if self.armed.as_deref() == Some(s.id.as_str()) => {
@@ -1101,7 +1127,7 @@ impl Servers {
                 f,
                 area,
                 "No servers yet",
-                "Press n to add the hosts in your ~/.ssh/config. Agents reach them through KALYPSO, never with the key.",
+                "Press n to add the hosts in your ~/.ssh/config, or i to import an Ansible inventory or CSV. Agents reach them through KALYPSO, never with the key.",
             );
         }
         let t = th();
@@ -1126,6 +1152,7 @@ impl Servers {
                 Cell::from(dim(system)),
                 Cell::from(dim(s.engines.join(" "))),
                 Cell::from(dim(s.latency_ms.map(|m| format!("{m} ms")).unwrap_or_default())),
+                Cell::from(Span::styled(s.tags.join(" "), Style::new().fg(t.accent))),
             ])
         });
         let table = Table::new(
@@ -1138,9 +1165,14 @@ impl Servers {
                 Constraint::Length(22),
                 Constraint::Length(14),
                 Constraint::Length(7),
+                Constraint::Min(10),
             ],
         )
-        .header(Row::new(vec!["", "name", "status", "address", "system", "engines", "ping"]).style(Style::new().fg(t.dim)).bottom_margin(1))
+        .header(
+            Row::new(vec!["", "name", "status", "address", "system", "engines", "ping", "tags"])
+                .style(Style::new().fg(t.dim))
+                .bottom_margin(1),
+        )
         .column_spacing(2)
         .block(panel(&format!("Servers · {}", self.list.len()), true));
         f.render_widget(table, area);
