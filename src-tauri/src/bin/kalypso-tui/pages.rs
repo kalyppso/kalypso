@@ -4,6 +4,8 @@
 use kalypso_lib::agent::AgentRecord;
 use kalypso_lib::inbox::Notification;
 use kalypso_lib::ipc::{self, AppState, Core};
+use kalypso_lib::policy::{NewPolicy, Policy, Spec};
+use kalypso_lib::questions::{Answer, Asked, Choice, Question};
 use kalypso_lib::sandbox::SandboxRecord;
 use kalypso_lib::task::Task;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -49,6 +51,8 @@ pub enum Out {
     Compare(String),
     /// Pick a playbook to run for this request (a Board task).
     RunFor(String),
+    /// Open the new-policy form.
+    NewPolicy,
 }
 
 pub enum Op {
@@ -118,6 +122,11 @@ pub enum Op {
         id: String,
     },
     ServerDelete {
+        id: String,
+        name: String,
+    },
+    PolicyCreate(NewPolicy),
+    PolicyDelete {
         id: String,
         name: String,
     },
@@ -1185,6 +1194,177 @@ impl Servers {
                 let line = Rect { x: area.x + 3, y, width: area.width.saturating_sub(6), height: 1 };
                 f.render_widget(Paragraph::new(dim(format!("{}: {}", s.name, s.reason))), line);
             }
+        }
+    }
+}
+
+/// Policies: calls waiting for approval on top, then every policy that applies here.
+#[derive(Default)]
+pub struct Policies {
+    list: Vec<Policy>,
+    sel: usize,
+    /// Showing the picked policy's rule and spec.
+    open: bool,
+    /// The policy `d` was pressed on once; a second `d` deletes it.
+    armed: Option<String>,
+}
+
+/// A spec's kind and what it checks, in words, as the desktop app says it.
+fn spec_line(s: &Spec) -> (&'static str, String) {
+    let list = |v: &[String]| v.join(", ");
+    match s {
+        Spec::Command { patterns } => ("command", format!("Commands matching {} pattern(s)", patterns.len())),
+        Spec::Path { allow, deny } => ("path", format!("allow {} · deny {}", list(allow), list(deny))),
+        Spec::Host { allow, deny } => ("host", format!("allow {} host(s) · deny {}", allow.len(), list(deny))),
+        Spec::Secrets => ("secrets", "Any secret value of this namespace".into()),
+        Spec::Cost { max } => ("cost", format!("Calls over ${:.2}", *max as f64 / 1e6)),
+        Spec::Text => ("text", "Plain language: checked by the judge".into()),
+        Spec::SecretRequest { names } if names.is_empty() => ("secret_request", "Any on-request secret".into()),
+        Spec::SecretRequest { names } => ("secret_request", format!("Requests for {}", list(names))),
+        Spec::Server { names, tags } => {
+            let on: Vec<String> = names.iter().cloned().chain(tags.iter().map(|t| format!("servers tagged {t}"))).collect();
+            ("server", if on.is_empty() { "Commands on any server".into() } else { format!("Commands on {}", on.join(" or ")) })
+        }
+    }
+}
+
+impl Policies {
+    pub fn load(&mut self, st: &AppState, ns: &str) -> Res<()> {
+        self.list = ipc::policy_list(Core(st), ns.into())?;
+        Ok(())
+    }
+
+    pub fn click(&mut self, row: usize) {
+        self.sel = row.saturating_sub(3);
+    }
+
+    pub fn key(&mut self, k: &KeyEvent, approvals: &[Value]) -> Out {
+        let len = approvals.len() + self.list.len();
+        if up_down(k, &mut self.sel, len) {
+            self.armed = None;
+            return Out::None;
+        }
+        let a = approvals.get(self.sel);
+        let p = self.sel.checked_sub(approvals.len()).and_then(|i| self.list.get(i));
+        match (k.code, a, p) {
+            (KeyCode::Char('y'), Some(a), _) => Out::Decide { id: s(a, "id").into(), approve: true, remember: false },
+            (KeyCode::Char('x'), Some(a), _) => Out::Decide { id: s(a, "id").into(), approve: false, remember: false },
+            (KeyCode::Char('n'), ..) => Out::NewPolicy,
+            (KeyCode::Enter, _, Some(_)) => {
+                self.open = !self.open;
+                Out::None
+            }
+            (KeyCode::Esc | KeyCode::Char('h'), ..) => {
+                self.open = false;
+                Out::None
+            }
+            (KeyCode::Char('d'), _, Some(p)) if self.armed.as_deref() == Some(p.id.as_str()) => {
+                self.armed = None;
+                Out::Op(Op::PolicyDelete { id: p.id.clone(), name: p.name.clone() })
+            }
+            (KeyCode::Char('d'), _, Some(p)) => {
+                self.armed = Some(p.id.clone());
+                Out::Toast(format!("d again to delete {}", p.name))
+            }
+            _ => Out::None,
+        }
+    }
+
+    /// The `n` form: a server policy, by names and tags.
+    pub fn form(ns: &str) -> crate::form::Form {
+        let q = |header: &str, question: &str, options: &[(&str, &str)]| Question {
+            header: header.into(),
+            question: question.into(),
+            options: options.iter().map(|(l, d)| Choice { label: l.to_string(), description: d.to_string() }).collect(),
+            multi: false,
+        };
+        crate::form::Form::new(Asked {
+            id: "policy-new".into(),
+            ns: ns.into(),
+            from: "New server policy".into(),
+            questions: vec![
+                q("Name", "What is the policy called?", &[]),
+                q("Servers", "Server names, comma separated (globs like db-*). Empty with no tags: every server.", &[]),
+                q("Tags", "Server tags, comma separated (prod, staging).", &[]),
+                q(
+                    "Action",
+                    "What happens when an agent runs a command there?",
+                    &[("approve", "ask you first"), ("block", "never run it"), ("warn", "run it and log a warning")],
+                ),
+            ],
+            asked_at: String::new(),
+        })
+    }
+
+    /// The form's answers as a new policy.
+    pub fn submitted(answers: &[Answer]) -> Out {
+        let text = |i: usize| answers.get(i).map(|a| a.other.trim().to_string()).unwrap_or_default();
+        let split = |i: usize| text(i).split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect::<Vec<_>>();
+        let enforcement = answers.get(3).and_then(|a| a.picked.first().cloned()).unwrap_or_else(|| text(3));
+        let spec = Spec::Server { names: split(1), tags: split(2) };
+        let rule = spec_line(&spec).1;
+        Out::Op(Op::PolicyCreate(NewPolicy {
+            name: text(0),
+            rule,
+            category: "deploy".into(),
+            enforcement,
+            applies_to: None,
+            spec,
+            everywhere: None,
+        }))
+    }
+
+    pub fn draw(&self, f: &mut ratatui::Frame, area: Rect, approvals: &[Value]) {
+        if approvals.is_empty() && self.list.is_empty() {
+            return empty(f, area, "No policies", "Press n to add a server policy.");
+        }
+        let t = th();
+        let sel = self.sel.min((approvals.len() + self.list.len()).saturating_sub(1));
+        let p = sel.checked_sub(approvals.len()).and_then(|i| self.list.get(i));
+        let [table_area, detail] =
+            Layout::vertical([Constraint::Min(5), Constraint::Length(if self.open && p.is_some() { 10 } else { 0 })])
+                .spacing(1)
+                .areas(area);
+        let bar = |picked: bool| Cell::from(if picked { "▌" } else { " " }).style(Style::new().fg(t.accent));
+        let name = |n: String, picked: bool| Cell::from(n).style(if picked { Style::new().fg(t.accent).bold() } else { Style::new() });
+        let waiting = approvals.iter().enumerate().map(|(i, a)| {
+            Row::new(vec![
+                bar(i == sel),
+                name(s(a, "policy").to_string(), i == sel),
+                Cell::from(Span::styled("● waiting", Style::new().fg(t.yellow))),
+                Cell::from(Span::styled("y / x", Style::new().fg(t.yellow))),
+                Cell::from(format!("{}: {}", s(a, "source"), s(a, "action"))),
+            ])
+        });
+        let policies = self.list.iter().enumerate().map(|(j, p)| {
+            let picked = approvals.len() + j == sel;
+            let (kind, what) = spec_line(&p.spec);
+            let row = Row::new(vec![
+                bar(picked),
+                name(p.name.clone(), picked),
+                Cell::from(dim(kind)),
+                Cell::from(p.enforcement.clone()),
+                Cell::from(dim(what)),
+            ]);
+            if p.enabled {
+                row
+            } else {
+                row.style(Style::new().fg(t.faint))
+            }
+        });
+        let table = Table::new(
+            waiting.chain(policies),
+            [Constraint::Length(1), Constraint::Min(20), Constraint::Length(14), Constraint::Length(8), Constraint::Min(20)],
+        )
+        .header(Row::new(vec!["", "name", "kind", "action", "check"]).style(Style::new().fg(t.dim)).bottom_margin(1))
+        .column_spacing(2)
+        .block(panel(&format!("Policies · {} · {} waiting", self.list.len(), approvals.len()), true));
+        f.render_widget(table, table_area);
+        if let Some(p) = p.filter(|_| self.open) {
+            let mut lines = vec![Line::from(Span::from(p.rule.clone())), Line::default()];
+            let spec = serde_json::to_string_pretty(&p.spec).unwrap_or_default();
+            lines.extend(spec.lines().map(|l| Line::from(dim(l.to_string()))));
+            f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(panel(&p.name, false)), detail);
         }
     }
 }
