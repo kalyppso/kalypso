@@ -386,11 +386,11 @@ pub fn usage_summary(s: Core<'_>, ns: Option<String>, days: Option<u32>) -> Resu
     gateway::summary(&s.db, ns.as_deref(), days.unwrap_or(30))
 }
 
-/// The namespace's recent runs with what each cost (#131).
+/// The namespace's recent runs with what each cost (#131), or with `by_cost` the most expensive.
 #[tauri::command]
-pub fn usage_runs(s: Core<'_>, ns: String, days: Option<u32>) -> Result<Vec<gateway::UsageRun>> {
+pub fn usage_runs(s: Core<'_>, ns: String, days: Option<u32>, by_cost: Option<bool>) -> Result<Vec<gateway::UsageRun>> {
     ensure_ns(&s, &ns)?;
-    gateway::runs(&s.db, &ns, days.unwrap_or(30), 100)
+    gateway::runs(&s.db, &ns, days.unwrap_or(30), 100, by_cost.unwrap_or(false))
 }
 
 /// One run's model requests, each with its tokens and cost.

@@ -345,7 +345,7 @@ The gateway (§4.5) checks the applicable caps before forwarding each request; w
   1. **Count:** the prompt size comes from each response's `usage`, with a four-characters-a-token estimate as fallback. Context windows come from a small table by model name (`KALYPSO_CONTEXT_WINDOW` overrides it); local servers default to 8K, since they often truncate silently.
   2. **Clear:** past the clear threshold, all but the last six tool results become a stub naming the tool and its size. Clearing rewrites the cached prefix, so it only happens when it frees at least 10% (and 5K tokens).
   3. **Summarize:** past the compact threshold, the model writes a structured summary (goal, decisions, done, state, next). The runner carries on from it plus the last two turns, starting at a user turn so no tool call loses its result. The summary is stored as a checkpoint in the session (§4.17b), so a restart resumes from it.
-- **Thresholds:** whichever comes first of a cost limit (clear from 100K tokens, summarize from 150K) and a share of the window (60%, 80%). They can be overridden with `KALYPSO_CLEAR_AT` / `KALYPSO_COMPACT_AT`.
+- **Thresholds:** whichever comes first of a cost limit (clear from 100K tokens, summarize from 150K) and a share of the window (60%, 80%). For reasoning models (the Responses API, or any agent with an effort set) the output limit is kept free first: 64K on the Responses API, 25K otherwise, at most a quarter of the window (#131 §4). They can be overridden with `KALYPSO_CLEAR_AT` / `KALYPSO_COMPACT_AT`.
 - **Visibility:** both steps show in the transcript as status lines with how much was cleared or summarized. KALYPSO's copy of the session keeps the full history.
 - **Claude agents** are never rewritten by KALYPSO: their SDK and the API manage the history, because editing earlier messages breaks the cache and the model's preserved reasoning. The runner only reports how full the context is (cached tokens included) and the window the SDK reports, so the agent page's meter works for every agent.
 
@@ -355,8 +355,12 @@ The gateway (§4.5) checks the applicable caps before forwarding each request; w
   - progress redraws: a bare `\r` keeps the line's last frame, and `\r\n` endings are untouched;
   - six or more identical non-blank lines in a row become one, with a count;
   - base64 runs of 1,000+ characters become a placeholder;
-  - outputs over 40,000 characters keep the first and last 15,000.
-- **Cleanup guarantees:** every rule is deterministic, so cached prefixes survive. Results of file-reading tools are never changed. Each rule can be turned off per namespace (setting `cleanup.<ns>`, Spend page), and the characters saved per rule and day go to `cleanup_savings` (migration 0028).
+  - binary-looking output, lockfiles (yarn, npm, pnpm, Cargo, Poetry) and minified code lines become a placeholder with their size;
+  - a result that is all JSON loses the whitespace between its tokens (strings, numbers and key order untouched);
+  - a whole HTML page becomes its text, without scripts, styles, comments or tags;
+  - outputs over 40,000 characters keep the first and last 15,000;
+  - a result of 200+ characters identical to an earlier one in the same request becomes `[unchanged since turn N]` (this one covers file reads too: the first copy is still in the conversation).
+- **Cleanup guarantees:** every rule is deterministic, so cached prefixes survive. Results of file-reading tools are never changed, except by the `unchanged` rule. Each rule can be turned off per namespace (setting `cleanup.<ns>`, Spend page), and the characters saved per rule and day go to `cleanup_savings` (migration 0028).
 - **Loop guard** (`gateway/loops.rs`): the tool-call check counts identical calls per gateway key. On the sixth in a row, with nothing in between, the call is refused and the agents behind that key are paused with a `stuck:` reason. Deliberate waits (`kx agent wait`, `plan-wait`, `task-wait`, `sleep`) don't count.
 - **Cache keep-alive** (`gateway/warm.rs`): a Claude prompt cache expires 5 minutes after its last read, so a run that waits longer (an approval, a long command, another agent) would pay to write its whole conversation again. When a Messages response stops on `tool_use` and the request was cached, the gateway remembers it. While no next request comes, it replays it every 4.5 minutes with `max_tokens: 0`, not streamed, with the same thinking and effort, which bills only a cache read and renews the entry.
   - **Stops** when the run sends its next request, after the namespace's cap (setting `warm.<ns>`, 60 minutes by default, 5 to 240), when the key is revoked or a budget pauses it, or when a keep-alive fails. A conversation that ended its turn is left to lapse: nobody may come back to it.
@@ -368,7 +372,9 @@ The gateway (§4.5) checks the applicable caps before forwarding each request; w
   - Claude models are refused on the OpenAI-compatible runtime, which has no prompt caching.
   - A budget downgrade only applies when a new conversation starts.
   - Effort is set per agent.
-- **Left:** on-demand tool definitions, batch APIs for background work, and the per-request token breakdown and cost per run.
+- **Low effort first:** an agent on `auto` effort whose task fails its check retries at the next effort up (low, then medium, then high). The agent restarts at the new effort, since the effort is fixed for a run, and carries on in the same conversation; the task's rating says so.
+- **Spend page:** the most expensive runs of the last 30 days with why (requests, largest context, failed requests retried, loop guard pauses, from `usage_events` and the transcript), and the cost per completed Board task (what every task that ended cost, failed ones included, over the tasks done).
+- **Left:** on-demand tool definitions and batch APIs for background work.
 
 ### 4.18 Board (agent tracker)
 - **Tasks** are the unit of work given to one agent (`src-tauri/src/task.rs`, table `tasks`). A task moves `queued → running → review → done`, or ends `failed`. The master agent isn't given tasks; it works from Ask.

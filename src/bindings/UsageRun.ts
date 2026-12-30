@@ -9,4 +9,12 @@ export type UsageRun = { key_id: string, source: string, started: string, ended:
 /**
  * The models it used, most used first.
  */
-models: Array<string>, totals: UsageTotals, parts: InputParts, };
+models: Array<string>, totals: UsageTotals, parts: InputParts, 
+/**
+ * Its largest request's input in tokens: how big the context grew.
+ */
+context_max: number, 
+/**
+ * Times the loop guard paused an agent behind its key while it ran.
+ */
+loop_stops: number, };

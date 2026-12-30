@@ -20,8 +20,8 @@ import { spawn, spawnSync } from "node:child_process";
 import { fromOpenAI, openSession, projectInstructions, toOpenAI, unreachable } from "./session.mjs";
 import { detail, mcpServers } from "./claude-common.mjs";
 import { connectMcp, watchMcp } from "./mcp.mjs";
-import { assembleResponse, fromResponse, toResponses, usesResponses } from "./responses.mjs";
-import { SUMMARY_PROMPT, afterSummary, clearToolResults, estimate, kTokens, resultLimit, tailStart, thresholds, windowFor } from "./context.mjs";
+import { MAX_OUTPUT, assembleResponse, fromResponse, toResponses, usesResponses } from "./responses.mjs";
+import { REASONING_OUTPUT, SUMMARY_PROMPT, afterSummary, clearToolResults, estimate, kTokens, outputReserve, resultLimit, tailStart, thresholds, windowFor } from "./context.mjs";
 import { metaTools, split } from "./tool-search.mjs";
 
 const SOCK = process.env.KALYPSO_GATEWAY_SOCK || "/run/kalypso/gateway/gateway.sock";
@@ -380,7 +380,9 @@ let synced = messages.length;
 // Context management (#127): the window, the two thresholds, and the last prompt's real size.
 const WINDOW = await windowFor(PROVIDER, MODEL, { ask: () => ask(`/${PROVIDER}/models`) });
 maxOut = resultLimit(WINDOW, MAX_OUT);
-const LIMITS = thresholds(WINDOW);
+// A reasoning model's output shares the window: keep its limit free (#131 §4).
+const RESERVE = usesResponses(PROVIDER, MODEL) ? outputReserve(WINDOW, MAX_OUTPUT) : EFFORT ? outputReserve(WINDOW, REASONING_OUTPUT) : 0;
+const LIMITS = thresholds(WINDOW, process.env, RESERVE);
 let promptTokens = 0;
 
 /** GET from the gateway, or null: only for things it can do without. */

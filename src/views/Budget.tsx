@@ -9,6 +9,7 @@ import type { UsageRun } from "../bindings/UsageRun";
 import type { UsageRequest } from "../bindings/UsageRequest";
 import type { UsageTotals } from "../bindings/UsageTotals";
 import type { InputParts } from "../bindings/InputParts";
+import type { Task as TaskRecord } from "../bindings/Task";
 import { Card } from "@astryxdesign/core/Card";
 import { HStack, VStack, StackItem } from "@astryxdesign/core/Layout";
 import { Heading, Text } from "@astryxdesign/core/Text";
@@ -298,6 +299,7 @@ export function Budget() {
 
       {isLive() && (
         <VStack gap={4}>
+          <CostlyRuns ns={state.ns} />
           <RecentRuns ns={state.ns} />
           <ToolCleanup ns={state.ns} />
           <CacheKeepAlive ns={state.ns} />
@@ -435,7 +437,11 @@ const CLEANUP_RULES: { id: string; label: string; what: string }[] = [
   { id: "redraw", label: "Progress redraws", what: "Spinners and progress bars keep only their last line" },
   { id: "repeats", label: "Repeated lines", what: "Six or more identical lines in a row become one, with a count" },
   { id: "blobs", label: "Encoded blobs", what: "Long base64 data becomes a placeholder with its size" },
+  { id: "bundles", label: "Binaries, lockfiles and minified code", what: "Become a placeholder with their size" },
+  { id: "json", label: "JSON", what: "JSON results lose the spaces and line breaks between values" },
+  { id: "html", label: "Web pages", what: "A fetched HTML page becomes its text, without scripts, styles or tags" },
   { id: "cap", label: "Very long output", what: "Over 40,000 characters keeps the start and the end" },
+  { id: "unchanged", label: "Repeated results", what: "A result the same as an earlier one, like a file read again, points back to it" },
 ];
 
 /**
@@ -548,6 +554,66 @@ function TokenCells({ t, parts }: { t: UsageTotals; parts: InputParts }) {
       </td>
       <td className="mono">{tokens(t.output_tokens)}{t.reasoning_tokens > 0 && <div className="faint small">{share(t.reasoning_tokens, t.output_tokens)}% thinking</div>}</td>
     </>
+  );
+}
+
+/**
+ * Cost per completed task over the last `days` days: what every task that ended cost (failed
+ * ones included, since that money was spent getting work done) over the tasks done.
+ */
+export function costPerTask(tasks: TaskRecord[], days: number, now = Date.now()) {
+  const since = now - days * 86_400_000;
+  const ended = tasks.filter((t) => (t.status === "done" || t.status === "failed") && t.finished_at && Date.parse(t.finished_at.replace(" ", "T") + "Z") >= since);
+  const done = ended.filter((t) => t.status === "done").length;
+  const spent = ended.reduce((n, t) => n + t.cost_usd, 0);
+  return { done, failed: ended.length - done, perTask: done ? spent / done : null };
+}
+
+/** Why a run cost what it did: how big its context grew, retried requests, loop guard stops. */
+export function whyCostly(r: UsageRun): string[] {
+  const t = r.totals;
+  return [
+    `${t.requests} requests`,
+    `context up to ${tokens(r.context_max)} tokens`,
+    t.errors > 0 && `${t.errors} failed ${t.errors === 1 ? "request" : "requests"} retried`,
+    r.loop_stops > 0 && `paused ${r.loop_stops === 1 ? "once" : `${r.loop_stops} times`} by the loop guard`,
+  ].filter((x): x is string => !!x);
+}
+
+/** The most expensive runs of the last 30 days and why, with the cost per completed task (#131). */
+function CostlyRuns({ ns }: { ns: string }) {
+  const [runs, setRuns] = useState<UsageRun[]>([]);
+  const [tasks, setTasks] = useState<TaskRecord[]>([]);
+  useEffect(() => {
+    api.usageRuns(ns, 30, true).then((r) => setRuns(r.slice(0, 5))).catch(() => setRuns([]));
+    api.taskList(ns).then(setTasks).catch(() => setTasks([]));
+  }, [ns]);
+  if (!runs.length) return null;
+  const { done, failed, perTask } = costPerTask(tasks, 30);
+  return (
+    <div className="card flush" style={{ marginTop: 16 }}>
+      <div className="card-head" style={{ padding: "16px 16px 0" }}>
+        <span className="card-title">Most expensive runs</span>
+        <span className="spacer" />
+        <span className="faint small">
+          {perTask === null ? "No Board task completed in the last 30 days"
+            : `${usd(perTask)} per completed task over the last 30 days (${done} done${failed ? `, ${failed} failed and counted in` : ""})`}
+        </span>
+      </div>
+      <table className="table">
+        <thead><tr><th>Run</th><th>Last request</th><th>Why</th><th>Cost</th></tr></thead>
+        <tbody>
+          {runs.map((r) => (
+            <tr key={`${r.key_id}/${r.source}`}>
+              <td><div style={{ fontWeight: 500 }}>{r.source}</div><div className="faint small">{r.models.join(", ")}</div></td>
+              <td className="faint">{when(r.ended)}</td>
+              <td className="small">{whyCostly(r).join(" · ")}</td>
+              <td className="mono">{usd(dollars(r.totals.cost_micros))}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
   );
 }
 
