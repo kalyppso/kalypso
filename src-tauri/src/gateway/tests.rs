@@ -1731,9 +1731,10 @@ fn runs_group_a_keys_requests_with_their_tokens_and_cost() {
         Ok(())
     })
     .unwrap();
-    let runs = runs(&db, "work", 30, 100).unwrap();
+    let runs = runs(&db, "work", 30, 100, false).unwrap();
     assert_eq!(runs.iter().map(|r| r.source.as_str()).collect::<Vec<_>>(), ["builder", "scout"], "latest first, this namespace only");
     let scout = &runs[1];
+    assert_eq!((scout.context_max, scout.loop_stops), (4120, 0), "the largest request's input");
     assert_eq!(scout.models, ["claude-sonnet-5-5", "claude-haiku-5-5"]);
     let t = &scout.totals;
     assert_eq!((t.requests, t.errors, t.cache_read, t.cache_write, t.reasoning_tokens, t.cost_micros), (3, 1, 4000, 4100, 40, 23000));
@@ -1746,6 +1747,25 @@ fn runs_group_a_keys_requests_with_their_tokens_and_cost() {
     let p = &scout.parts;
     assert_eq!((p.system, p.tools, p.history, p.tool_results), (616, 1848, 3696, 2060));
     assert!(run_requests(&db, "lab", "k1", "scout").unwrap().is_empty());
+
+    // The most expensive first, with the times the loop guard paused the agent behind the key.
+    db.with(|c| {
+        c.execute_batch(
+            "INSERT INTO sandboxes (id, ns, name, runtime, image, cpu, mem_mb, network) VALUES ('sb-1','work','box','fake','alpine',1,512,'isolated');
+             INSERT INTO gateway_keys (id, ns, sandbox_id, label, hash) VALUES ('k1','work','sb-1','scout', x'01');
+             INSERT INTO agents (id, ns, name, runtime, sandbox_id) VALUES ('a1','work','scout','claude-sdk','sb-1');
+             INSERT INTO agent_runs (id, agent_id, ns, attempt) VALUES ('r1','a1','work',1);
+             INSERT INTO agent_events (run_id, ts, kind, text) VALUES
+               ('r1', datetime('now','-2 minutes'), 'status', 'paused: stuck: the same call 6 times in a row (ls)'),
+               ('r1', datetime('now','-2 minutes'), 'status', 'paused: budget: over'),
+               ('r1', datetime('now','-1 days'), 'status', 'paused: stuck: an older run');",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let costly = super::runs(&db, "work", 30, 100, true).unwrap();
+    assert_eq!(costly.iter().map(|r| r.source.as_str()).collect::<Vec<_>>(), ["scout", "builder"]);
+    assert_eq!(costly[0].loop_stops, 1);
 }
 
 #[tokio::test]

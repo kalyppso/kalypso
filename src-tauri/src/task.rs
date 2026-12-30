@@ -737,6 +737,19 @@ fn next_step(db: &Db, a: &AgentRecord, live: bool) -> Result<Step> {
     Ok(Step::Nothing)
 }
 
+/// The effort an "auto" agent retries at after a failed check: one step up from the one picked
+/// for the task. None for a fixed effort, at the top, or when the model's default was used.
+fn raised(a: &AgentRecord) -> Option<&'static str> {
+    if a.effort != agent::AUTO_EFFORT {
+        return None;
+    }
+    match a.effort_now.as_str() {
+        "low" => Some("medium"),
+        "medium" => Some("high"),
+        _ => None,
+    }
+}
+
 /// How a finished attempt lands: kalypso's tasks skip review (kalypso merges the results), and
 /// a failure with attempts left goes back in the queue with the reason.
 fn settle(t: &Task, status: &'static str, note: String) -> (&'static str, String) {
@@ -934,6 +947,23 @@ impl Board {
         }
     }
 
+    /// Low effort first (#131 §4): an "auto" agent whose task failed its check retries at the
+    /// next effort up. The effort is fixed for a run, so the agent stops here and the Board
+    /// starts it again at the new one; it carries on in the same conversation.
+    async fn raise_effort(&self, t: &Task) {
+        let Ok(a) = agent::get(&self.db, &t.ns, &t.agent_id) else { return };
+        let Some(next) = raised(&a) else { return };
+        let rating = clip(&format!("{}; {next} effort after a failed check", t.rating), MAX_NOTE);
+        let r = self.db.with(|c| Ok(c.execute("UPDATE tasks SET rating = ?2 WHERE id = ?1", (&t.id, &rating))?));
+        if let Err(e) = r.and_then(|_| agent::set_effort_now(&self.db, &a.id, next)) {
+            tracing::error!(error = %e, task = %t.id, "could not raise the effort for the retry");
+            return;
+        }
+        if let Err(e) = self.sup.stop(&t.ns, &a.id, &format!("retrying at {next} effort")).await {
+            tracing::warn!(error = %e, agent = %a.name, "could not restart the agent at the new effort");
+        }
+    }
+
     /// Run a task's check without holding the Board, then record how it went and move on.
     /// Boxed as `Send` by hand: it pumps the Board, which spawns checks, and the compiler
     /// can't prove that cycle `Send` on its own.
@@ -953,7 +983,13 @@ impl Board {
         };
         let landed = {
             let _one_at_a_time = self.lock.lock().await;
-            check_done(&self.db, &t, run, &said)
+            let landed = check_done(&self.db, &t, run, &said);
+            // Still holding the Board, as `tier` does: no pump may hand the retry to the run
+            // that is being stopped.
+            if let Ok(Some("queued")) = landed {
+                self.raise_effort(&t).await;
+            }
+            landed
         };
         match landed {
             Ok(Some(_)) => self.finished.store(true, std::sync::atomic::Ordering::Relaxed),
@@ -1639,6 +1675,47 @@ mod tests {
         assert_eq!(agent::get(&db, "work", &a.id).unwrap().effort_in_use(), "low");
         let fixed = agent::update(&db, "work", &a.id, agent::AgentPatch { effort: Some("high".into()), ..Default::default() }).unwrap();
         assert_eq!(fixed.effort_in_use(), "high");
+    }
+
+    #[tokio::test]
+    async fn an_auto_agent_retries_a_failed_check_one_effort_up() {
+        let db = Arc::new(db());
+        let new = NewAgent {
+            name: "coder".into(),
+            role: None,
+            runtime: "openai-compat".into(),
+            model: Some("ollama/llama3.1".into()),
+            sandbox_id: Some("sb-1".into()),
+            command: None,
+            max_turns: None,
+            restart: None,
+            max_restarts: None,
+            repo: None,
+            repo_account: None,
+            effort: Some("auto".into()),
+        };
+        let a = agent::create(&db, "work", new).unwrap();
+        let sup = Supervisor::new(db.clone(), Arc::new(crate::vault::Vault::ephemeral()), crate::sandbox::Runtime::none());
+        let board = Board::new(db.clone(), sup);
+        let t = checked_task(&db, &a.id, "npm test", None);
+        db.with(|c| Ok(c.execute("UPDATE tasks SET rating = 'simple, low effort (x)' WHERE id = ?1", [&t.id])?)).unwrap();
+        let t = get(&db, "work", &t.id).unwrap();
+        let effort = |db: &Db| agent::get(db, "work", &a.id).unwrap().effort_now;
+
+        agent::set_effort_now(&db, &a.id, "low").unwrap();
+        board.raise_effort(&t).await;
+        assert_eq!(effort(&db), "medium");
+        assert_eq!(get(&db, "work", &t.id).unwrap().rating, "simple, low effort (x); medium effort after a failed check");
+        board.raise_effort(&t).await;
+        assert_eq!(effort(&db), "high");
+        board.raise_effort(&t).await;
+        assert_eq!(effort(&db), "high", "high is the top for a retry");
+        // The model's default, or a fixed effort, stays as it is.
+        agent::set_effort_now(&db, &a.id, "").unwrap();
+        board.raise_effort(&t).await;
+        assert_eq!(effort(&db), "");
+        let fixed = agent::update(&db, "work", &a.id, agent::AgentPatch { effort: Some("low".into()), ..Default::default() }).unwrap();
+        assert_eq!(raised(&fixed), None);
     }
 
     #[tokio::test]

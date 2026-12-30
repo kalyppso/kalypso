@@ -1,7 +1,7 @@
 // node --test runner/agent-sdk/context.test.mjs
 import assert from "node:assert/strict";
 import test from "node:test";
-import { afterSummary, clearToolResults, estimate, resultLimit, tailStart, thresholds, windowFor } from "./context.mjs";
+import { afterSummary, clearToolResults, estimate, outputReserve, resultLimit, tailStart, thresholds, windowFor } from "./context.mjs";
 
 test("windows by model, with local servers asked, and small without an answer", async () => {
   const env = {};
@@ -59,6 +59,14 @@ test("big windows hit the cost limit, small ones the share of the window", () =>
   assert.deepEqual(thresholds(1_000_000, {}), { clearAt: 100_000, compactAt: 150_000, keep: 6 });
   assert.deepEqual(thresholds(8_192, {}), { clearAt: 4_915, compactAt: 6_553, keep: 2 });
   assert.deepEqual(thresholds(128_000, { KALYPSO_CLEAR_AT: "50000", KALYPSO_COMPACT_AT: "40000" }), { clearAt: 50_000, compactAt: 50_000, keep: 6 });
+});
+
+test("a reasoning model's output limit is kept free of the prompt", () => {
+  assert.equal(outputReserve(400_000, 64_000), 64_000);
+  assert.equal(outputReserve(131_072, 64_000), 32_768, "at most a quarter of the window");
+  // 200K window, 50K reserved: summarize at 80% of the 150K left, not of the whole window.
+  assert.deepEqual(thresholds(200_000, {}, outputReserve(200_000, 64_000)), { clearAt: 90_000, compactAt: 120_000, keep: 6 });
+  assert.deepEqual(thresholds(200_000, {}), { clearAt: 100_000, compactAt: 150_000, keep: 6 });
 });
 
 const call = (id, name) => ({ role: "assistant", content: "", tool_calls: [{ id, type: "function", function: { name, arguments: "{}" } }] });

@@ -398,6 +398,12 @@ pub struct UsageRun {
     pub models: Vec<String>,
     pub totals: UsageTotals,
     pub parts: InputParts,
+    /// Its largest request's input in tokens: how big the context grew.
+    #[ts(type = "number")]
+    pub context_max: i64,
+    /// Times the loop guard paused an agent behind its key while it ran.
+    #[ts(type = "number")]
+    pub loop_stops: i64,
 }
 
 /// One model request, for a run's breakdown.
@@ -413,13 +419,15 @@ pub struct UsageRequest {
     pub latency_ms: i64,
 }
 
-/// The namespace's runs in the last `days` days, the latest first.
-pub fn runs(db: &Db, ns: &str, days: u32, limit: u32) -> Result<Vec<UsageRun>> {
+/// The namespace's runs in the last `days` days, the latest first, or the most expensive first.
+pub fn runs(db: &Db, ns: &str, days: u32, limit: u32, by_cost: bool) -> Result<Vec<UsageRun>> {
     let since = format!("-{} days", days.clamp(1, 366) - 1);
+    let order = if by_cost { "sum(cost_micros) DESC," } else { "" };
     db.with(|c| {
         let mut st = c.prepare(&format!(
-            "SELECT key_id, source, min(ts), max(ts), group_concat(model, char(31)), {TOTALS}, {PARTS} FROM usage_events
-             WHERE ns = ?1 AND ts >= date('now', ?2) GROUP BY key_id, source ORDER BY max(ts) DESC, max(id) DESC LIMIT ?3"
+            "SELECT key_id, source, min(ts), max(ts), group_concat(model, char(31)), {TOTALS}, {PARTS},
+               coalesce(max(input_tokens + cache_read + cache_write), 0) FROM usage_events
+             WHERE ns = ?1 AND ts >= date('now', ?2) GROUP BY key_id, source ORDER BY {order} max(ts) DESC, max(id) DESC LIMIT ?3"
         ))?;
         let rows = st.query_map((ns, &since, limit.min(500)), |r| {
             let all: String = r.get(4)?;
@@ -440,9 +448,22 @@ pub fn runs(db: &Db, ns: &str, days: u32, limit: u32) -> Result<Vec<UsageRun>> {
                 models: counts.into_iter().map(|(m, _)| m).collect(),
                 totals: totals(r, 5)?,
                 parts: input_parts(r, 13)?,
+                context_max: r.get(17)?,
+                loop_stops: 0,
             })
         })?;
-        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        let mut runs = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        // The guard pauses on a tool call, just after the run's last request: a minute of slack.
+        let mut stops = c.prepare(
+            "SELECT count(*) FROM agent_events e JOIN agent_runs ar ON ar.id = e.run_id JOIN agents a ON a.id = ar.agent_id
+               JOIN gateway_keys k ON k.sandbox_id = a.sandbox_id
+             WHERE k.id = ?1 AND e.kind = 'status' AND e.text LIKE 'paused: stuck:%'
+               AND e.ts >= ?2 AND e.ts <= datetime(?3, '+1 minute')",
+        )?;
+        for run in &mut runs {
+            run.loop_stops = stops.query_row((&run.key_id, &run.started, &run.ended), |r| r.get(0))?;
+        }
+        Ok(runs)
     })
 }
 

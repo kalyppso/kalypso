@@ -53,10 +53,24 @@ export async function windowFor(provider, model, { env = process.env, ask = asyn
 /** The most characters of one tool result to send: at most about an eighth of the window. */
 export const resultLimit = (window, most) => Math.min(most, Math.floor(window / 2));
 
-/** When to clear and when to summarize, in prompt tokens. KALYPSO_CLEAR_AT / KALYPSO_COMPACT_AT override. */
-export function thresholds(window, env = process.env) {
-  const clearAt = Number(env.KALYPSO_CLEAR_AT) || Math.min(CLEAR_TOKENS, Math.floor(window * 0.6));
-  const compactAt = Number(env.KALYPSO_COMPACT_AT) || Math.min(COMPACT_TOKENS, Math.floor(window * 0.8));
+/** What OpenAI suggests leaving a reasoning model for its thinking and answer. */
+export const REASONING_OUTPUT = 25_000;
+
+/**
+ * Tokens kept free for a reasoning model's output (#131 §4): its thinking and answer share the
+ * window with the prompt, and one that runs out of room thinks, gets cut off and is paid for
+ * anyway. `maxOutput` is the limit asked for; at most a quarter of the window.
+ */
+export const outputReserve = (window, maxOutput) => Math.min(maxOutput, Math.floor(window / 4));
+
+/**
+ * When to clear and when to summarize, in prompt tokens, with `reserve` tokens of the window kept
+ * for the model's output. KALYPSO_CLEAR_AT / KALYPSO_COMPACT_AT override.
+ */
+export function thresholds(window, env = process.env, reserve = 0) {
+  const room = window - reserve;
+  const clearAt = Number(env.KALYPSO_CLEAR_AT) || Math.min(CLEAR_TOKENS, Math.floor(room * 0.6));
+  const compactAt = Number(env.KALYPSO_COMPACT_AT) || Math.min(COMPACT_TOKENS, Math.floor(room * 0.8));
   // In a small window, six results alone would fill it.
   return { clearAt, compactAt: Math.max(compactAt, clearAt), keep: window < 32_000 ? 2 : KEEP_RESULTS };
 }
