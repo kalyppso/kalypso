@@ -51,6 +51,7 @@ master: boolean,
 effort: string, 
 /**
  * With effort "auto", the effort picked for the current task; empty for the model's default.
+ * With a fixed effort, a higher one for a task's retry; empty for its own.
  */
 effort_now: string, 
 /**
