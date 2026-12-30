@@ -1181,6 +1181,32 @@ pub fn skill_assign(s: Core<'_>, ns: String, id: String, agent_id: String, on: b
     crate::skills::assign(&s.db, &ns, &id, &agent_id, on)
 }
 
+/// The skills in a folder or git repository, with its README, to show before installing.
+#[tauri::command]
+pub async fn skill_lookup(source: String, git_ref: String) -> Result<crate::skills::SkillLookup> {
+    crate::skills::lookup(&source, &git_ref).await
+}
+
+/// Install skills from a folder or git repository, at the commit `skill_lookup` showed.
+#[tauri::command]
+pub async fn skill_install(s: Core<'_>, ns: String, source: String, sha: String, paths: Vec<String>) -> Result<Vec<crate::skills::Skill>> {
+    ensure_ns(&s, &ns)?;
+    crate::skills::install(&s.db, &ns, &source, &sha, &paths).await
+}
+
+/// Installed skills (all, or one) whose source has a newer version.
+#[tauri::command]
+pub async fn skill_updates(s: Core<'_>, ns: String, id: Option<String>) -> Result<Vec<crate::skills::SkillUpdate>> {
+    ensure_ns(&s, &ns)?;
+    crate::skills::updates(&s.db, &ns, id.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn skill_update(s: Core<'_>, ns: String, id: String, sha: String) -> Result<crate::skills::Skill> {
+    ensure_ns(&s, &ns)?;
+    crate::skills::update(&s.db, &ns, &id, &sha).await
+}
+
 // Playbooks (#135).
 
 #[tauri::command]
@@ -1543,6 +1569,12 @@ pub fn server_import_ssh_config() -> Result<Vec<crate::servers::Found>> {
 #[tauri::command]
 pub fn server_import_csv(text: String) -> Result<Vec<crate::servers::Found>> {
     crate::servers::parse_csv(&text)
+}
+
+/// Servers in an Ansible inventory (INI or YAML) the person picked.
+#[tauri::command]
+pub fn server_import_ansible(text: String) -> Result<Vec<crate::servers::Found>> {
+    crate::servers::parse_ansible(&text)
 }
 
 /// A private key named by `~/.ssh/config`, read only from `~/.ssh` so the import can't be

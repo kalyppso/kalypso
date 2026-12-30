@@ -54,6 +54,8 @@ import type { McpHealth } from "./bindings/McpHealth";
 import type { McpServer } from "./bindings/McpServer";
 import type { Skill } from "./bindings/Skill";
 import type { SkillInput } from "./bindings/SkillInput";
+import type { SkillLookup } from "./bindings/SkillLookup";
+import type { SkillUpdate } from "./bindings/SkillUpdate";
 import type { McpInput } from "./bindings/McpInput";
 import type { ModelProvider } from "./bindings/ModelProvider";
 import type { ProviderInput } from "./bindings/ProviderInput";
@@ -214,6 +216,10 @@ export const api = {
   skillSave: (ns: string, skill: SkillInput) => invoke<Skill>("skill_save", { ns, skill }),
   skillDelete: (ns: string, id: string) => invoke<void>("skill_delete", { ns, id }),
   skillAssign: (ns: string, id: string, agentId: string, on: boolean) => invoke<Skill>("skill_assign", { ns, id, agentId, on }),
+  skillLookup: (source: string, gitRef: string) => invoke<SkillLookup>("skill_lookup", { source, gitRef }),
+  skillInstall: (ns: string, source: string, sha: string, paths: string[]) => invoke<Skill[]>("skill_install", { ns, source, sha, paths }),
+  skillUpdates: (ns: string, id?: string) => invoke<SkillUpdate[]>("skill_updates", { ns, id }),
+  skillUpdate: (ns: string, id: string, sha: string) => invoke<Skill>("skill_update", { ns, id, sha }),
   promptAssign: (ns: string, id: string, agentId: string, on: boolean) => invoke<void>("prompt_assign", { ns, id, agentId, on }),
   playbookList: (ns: string) => invoke<PlaybookInfo[]>("playbook_list", { ns }),
   playbookSave: (ns: string, content: string) => invoke<PlaybookInfo>("playbook_save", { ns, content }),
@@ -294,6 +300,7 @@ export const api = {
   serverDelete: (ns: string, id: string) => invoke<void>("server_delete", { ns, id }),
   serverImportSshConfig: () => invoke<FoundServer[]>("server_import_ssh_config"),
   serverImportCsv: (text: string) => invoke<FoundServer[]>("server_import_csv", { text }),
+  serverImportAnsible: (text: string) => invoke<FoundServer[]>("server_import_ansible", { text }),
   serverReadKey: (path: string) => invoke<string>("server_read_key", { path }),
   sandboxProviders: (ns: string) => invoke<ProviderInfo[]>("sandbox_providers", { ns }),
   sandboxList: (ns: string) => invoke<SandboxRecord[]>("sandbox_list", { ns }),

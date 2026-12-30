@@ -201,7 +201,11 @@ A local HTTP proxy (`src-tauri/src/gateway/`) that every model request goes thro
 - **Later:** tunnels to other machines (WireGuard or SSH) and a relay for peers behind NAT. The `kind` and `protocol` recorded on a link are for those.
 
 ### 4.7 Skills and MCP registry
-- **Skills** (`src-tauri/src/skills.rs`, tables `skills` and `agent_skills`) are a `SKILL.md` per skill, kept per namespace, added in Toolkit by pasting or uploading it (name and description come from its front matter). Each goes to every agent, chosen agents, or kalypso only. At each start the supervisor passes the agent's skills as `KALYPSO_SKILLS`: the Claude runner writes them to the agent's own config folder (`$CLAUDE_CONFIG_DIR/skills/<name>/SKILL.md`, loaded through the `user` setting source) and enables exactly those with the SDK's `skills` option; the OpenAI-compatible runner writes them to its state folder and lists them in its instructions to open when a task matches. Skill files are readable by the agent, so they never hold secrets. Scanning before install is #152.
+- **Skills** (`src-tauri/src/skills.rs`, tables `skills` and `agent_skills`) are a `SKILL.md` per skill, plus the other files in its folder, kept per namespace. Each goes to every agent, chosen agents, or kalypso only.
+  - **Adding one.** In Toolkit, paste or upload a `SKILL.md` (name and description come from its front matter), or install from a folder on this computer or any git URL (`owner/repo` means GitHub). The core reads a repository with `git fetch --depth 1` into a temporary folder, at the default branch or a chosen branch, tag or commit. Every folder holding a `SKILL.md` is a skill, and every file in that folder goes with it (but `.git`, links, and the folders of skills inside it). The README of the repository and of each skill is shown before anything is installed.
+  - **Pinned.** An install from a repository records `url#folder@commit` as its source and reads exactly that commit; one from a folder records the folder. **Check all for updates** reads each source again (a repository at its default branch) and lists the skills whose `SKILL.md` or files changed, with a diff, to update one by one or all at once. Updating keeps the name, who has it and whether it's on.
+  - **Delivery.** At each start the supervisor passes the agent's skills as `KALYPSO_SKILLS` (`[{name, description, content, files: [{path, text | base64}]}]`). It is one environment variable, so an agent is handed up to 120 KB of skills, and a skill larger than that with its files can't be installed. The Claude runners write each skill to the agent's own config folder (`$CLAUDE_CONFIG_DIR/skills/<name>/`, its files beside `SKILL.md`, loaded through the `user` setting source) and enable exactly those with the SDK's `skills` option; the OpenAI-compatible runner writes them to its state folder (`skills/<name>/`) and lists them in its instructions to open when a task matches. A file path that leaves the skill's folder is skipped, and `SKILL.md` loses its load-time `!` commands and `allowed-tools`, so every tool a skill uses goes through Rules.
+  - Skill files are readable by the agent, so they never hold secrets. Scanning before install is #152.
 - **An agent's page** shows everything it gets in one place (secrets, prompts, MCP servers, skills), each removable, with + Add and "New…" to make one for that agent. Secrets reach a running agent at once; the rest apply from its next start, with a Restart button.
 - **MCP servers** (`src-tauri/src/mcp.rs`, tables `mcp_servers` and `mcp_agents`) are kept per namespace, managed in Toolkit, and come in two kinds:
   - `stdio` servers run *inside* the agent's sandbox, started by its runner, so their filesystem and network access are the sandbox's.
@@ -209,7 +213,8 @@ A local HTTP proxy (`src-tauri/src/gateway/`) that every model request goes thro
 - Each server goes to every agent, chosen agents, or kalypso only, and can be switched off. At each start the supervisor builds the agent's config (`mcp::config_for`) and passes it as `KALYPSO_MCP`; the Claude runner hands it to the SDK as `mcpServers`.
 - Environment variables and headers can name a secret (`{"secret": "NAME"}`) instead of a value. The runner reads it from the secrets delivered to that sandbox when it starts, so values never sit in the server's config or the agent's prompt; a server whose secret isn't delivered is skipped with a note in the transcript.
 - Every tool call a server serves is checked against the namespace's rules (`kind: "mcp"`), like any other tool call.
-- Not yet: MCP for agents on the OpenAI-compatible runtime, and a health checker calling `tools/list`.
+- Agents on the OpenAI-compatible runtime get the same servers: its runner connects to them with the MCP SDK and offers their tools to the model (with `find_tools`/`use_tool` when there are many).
+- **Health.** Each runner reports its servers when it starts and every 60 s after (`runner/agent-sdk/mcp.mjs`, `watchMcp`): the OpenAI-compatible runner calls `tools/list` on each, the Claude runner asks the SDK for its servers' status. Toolkit shows the latest report per agent (`mcp_health`).
 
 ### 4.8 Integrated browser
 - Each tab is a Tauri 2 **child webview** placed in the content area (`Window::add_child`, behind the `unstable` feature). Unlike the prototype's iframe, it can't be blocked by `X-Frame-Options`.
@@ -254,6 +259,7 @@ Users write a policy in plain language ("Never force-push to main"). It is store
 - `host`: allowed or denied hosts, with `*.example.com` for subdomains.
 - `secrets`: any of the namespace's secret values appearing in the call.
 - `cost`: a per-call limit.
+- `server`: commands on the namespace's servers (§4.22), by name (globs like `db-*`) or tag; both empty for every server.
 - `text`: plain language only, checked by the judge: a small, fast model given the action and the rule. Each namespace can pick its model in Settings, a local one included; by default it is Claude Haiku or GPT-4.1 mini, whichever has a key. Its calls are metered as `policy judge` and count toward budgets, and a verdict is remembered for identical calls within a run. It **fails closed**: if it times out, has no key or the budget is reached, the rule counts as tripped.
 
 Checks run in Rust, block before approve before warn.
@@ -269,6 +275,7 @@ Every decision except a silent allow goes to `policy_events`, which feeds the en
 - stay inside `/work` and `/tmp`
 - no force-push to main or master
 - ask before contacting a host outside a short list of common ones
+- ask before running anything on a server tagged `prod`
 
 Deleting a default is respected. Spend and runaway runs are handled by budgets (§4.14).
 
@@ -454,13 +461,14 @@ The gateway (§4.5) checks the applicable caps before forwarding each request; w
 ---
 
 ### 4.22 Servers (#71)
-- **What a server is** (`src-tauri/src/servers.rs`, tables `servers` and `server_checks`, migration 0036): a VM, cloud instance or homelab box in one namespace, with a host, port, user, tags, notes and an optional jump host (another server of the same namespace). Agents in other namespaces can't see it. The Servers page adds, edits, checks and removes them, and imports them from `~/.ssh/config` or a CSV (`name,host,port,user,tags`).
+- **What a server is** (`src-tauri/src/servers.rs`, tables `servers` and `server_checks`, migration 0036): a VM, cloud instance or homelab box in one namespace, with a host, port, user, tags, notes and an optional jump host (another server of the same namespace). Agents in other namespaces can't see it. The Servers page adds, edits, checks and removes them, and imports them from `~/.ssh/config`, a CSV (`name,host,port,user,tags`) or an Ansible inventory, INI or YAML (`ansible_host`, `ansible_port`, `ansible_user` and `ansible_ssh_private_key_file` from the host or its groups; groups, parents included, become tags; `web[01:03]` ranges are expanded).
 - **SSH** (`src-tauri/src/ssh.rs`) runs in the core with russh: no `ssh` binary, and the login is never written to disk.
   - The login (a private key without a passphrase, or a password) is a vault secret with the `gateway` scope, `SERVER_<ID>_KEY` or `SERVER_<ID>_PASSWORD`, so it never reaches a sandbox. It is read for each connection and dropped after it. Importing from `~/.ssh/config` reads the `IdentityFile` it names, from `~/.ssh` only.
   - **Host keys are pinned.** The first key a server shows is recorded (`SHA256:…`). A different key later is refused before logging in, so the login is never sent to a machine pretending to be the server. The server shows **Host key changed**, the change is audited (`server.host_key_changed`) and sent to the Inbox (kind `server`), and nothing connects until someone trusts the new key. Changing a server's host, port or jump host forgets its key, since it's another machine.
   - A jump host is reached first, and the server through a `direct-tcpip` channel on it; every hop's key is checked the same way (at most 4 hops, no loops).
 - **Health:** a check every 5 minutes (`events::spawn_servers`) and on demand connects, logs in and runs a POSIX probe for the OS, architecture and the container engines installed (Docker, Podman). Status (`up`, `down`, `unknown`, `host_key_changed`), latency and the reason it is down are written, with the last 50 checks kept. A change of state is sent as `servers://changed`.
-- **Next:** remote sandboxes and a remote shell for agents (#72), with rules that target servers and tags, then setting servers up for KALYPSO (#133).
+- **Rules:** a `server` policy targets servers by name or tag, for example "ask before running anything on `prod`", which every namespace gets by default (§4.12).
+- **Next:** remote sandboxes and a remote shell for agents (#72), then setting servers up for KALYPSO (#133).
 
 ### 4.23 Inbox (#104, #206)
 - **What it is** (`src-tauri/src/inbox/`, tables `notifications` and `notify_channels`, migrations 0035 and 0037): everything that needs the user, per namespace: approvals, budget alerts, agents that fail or finish, sandbox engine and server problems. The newest 1000 are kept. Secret values are taken out before a notification is stored or sent. A muted agent's notifications arrive already read, except approvals.

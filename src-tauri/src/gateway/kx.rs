@@ -618,6 +618,7 @@ fn spec_kind(spec: &Spec) -> &'static str {
         Spec::Cost { .. } => "cost",
         Spec::Text => "text",
         Spec::SecretRequest { .. } => "secret_request",
+        Spec::Server { .. } => "server",
     }
 }
 
@@ -1647,6 +1648,7 @@ mod parity {
         ("server_delete", "the user's server inventory"),
         ("server_import_ssh_config", "reads the user's ~/.ssh"),
         ("server_import_csv", "the user's server inventory"),
+        ("server_import_ansible", "the user's server inventory"),
         ("server_read_key", "reads the user's ~/.ssh"),
         ("app_restart", "the user's app"),
         ("setup_engine", "first-run setup on the user's machine"),
@@ -1750,6 +1752,10 @@ mod parity {
         ("channel_test", "where the user is notified"),
         ("skill_save", "adding code agents run is the user's"),
         ("skill_delete", "removing skills is the user's"),
+        ("skill_lookup", "adding code agents run is the user's"),
+        ("skill_install", "adding code agents run is the user's"),
+        ("skill_updates", "adding code agents run is the user's"),
+        ("skill_update", "adding code agents run is the user's"),
         ("mcp_save", "adding servers agents run is the user's"),
         ("mcp_delete", "removing servers is the user's"),
         ("prompt_delete", "removing Playbook entries is the user's"),

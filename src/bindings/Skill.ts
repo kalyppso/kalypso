@@ -16,4 +16,8 @@ source: string,
 /**
  * "all", "chosen" or "master".
  */
-scope: string, agents: Array<string>, enabled: boolean, updated_at: string, };
+scope: string, agents: Array<string>, enabled: boolean, updated_at: string, 
+/**
+ * The other files in its folder, handed to agents with it.
+ */
+files: Array<string>, };

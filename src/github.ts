@@ -16,7 +16,7 @@ export interface FoundSkill {
   description: string;
   /** The SKILL.md itself. */
   content: string;
-  /** Other files in its folder. Agents get the SKILL.md only. */
+  /** Other files in its folder. */
   others: number;
 }
 
@@ -26,25 +26,16 @@ export const OFFICIAL: RepoRef = { owner: "kalyppso", repo: "skills", path: "ski
 /** What an installed skill records: `owner/repo/folder@commit`. */
 export const sourceOf = (f: SkillLookup, s: FoundSkill) => `${f.owner}/${f.repo}${s.path ? `/${s.path}` : ""}@${f.sha}`;
 
-/** The repository and folder a recorded source came from, or null for a file or a pasted skill. */
+/** The GitHub repository and folder a recorded source came from (`owner/repo/folder@sha`, or
+ *  `https://github.com/owner/repo#folder@sha` from the core), or null for anything else. */
 export function parseSource(source: string): (RepoRef & { sha: string }) | null {
   const m = /^([^@\s]+)@([0-9a-f]{40})$/.exec(source);
-  const ref = m && parseRepo(m[1]);
+  const ref = m && parseRepo(m[1].replace("#", "/"));
   return ref ? { owner: ref.owner, repo: ref.repo, path: ref.path, sha: m[2] } : null;
 }
 
 /** A name agents can use: lowercase letters, digits and dashes. */
 export const skillSlug = (name: string) => name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64);
-
-/** The newest version of one skill at its source, or null if it isn't there any more. */
-export async function latestSkill(from: RepoRef): Promise<{ found: SkillLookup; skill: FoundSkill } | null> {
-  const official = from.owner === OFFICIAL.owner && from.repo === OFFICIAL.repo;
-  const found = await lookupSkills({ ...from, ref: official ? OFFICIAL.ref : undefined });
-  const skill = found.skills.find((s) => s.path === from.path);
-  const problem = found.skipped.find((s) => s.path === from.path)?.problem;
-  if (!skill && problem) throw new Error(problem);
-  return skill ? { found, skill } : null;
-}
 
 export interface DiffLine {
   kind: "same" | "add" | "del";

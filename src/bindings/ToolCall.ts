@@ -19,4 +19,8 @@ tool?: string,
 /**
  * Estimated cost in millionths of a dollar.
  */
-cost?: number, };
+cost?: number, 
+/**
+ * For a command on a server (`tool` is `server:<name>`), that server's tags.
+ */
+server_tags?: Array<string>, };
