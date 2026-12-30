@@ -536,20 +536,25 @@ pub fn parse_ansible(text: &str) -> Result<Vec<Found>> {
     Ok(out)
 }
 
-/// `web[01:03].x` as `web01.x`, `web02.x`, `web03.x`, keeping the zero padding.
+/// `web[01:03].x` as `web01.x`, `web02.x`, `web03.x`, keeping the zero padding; also letters
+/// (`[a:c]`) and a step (`[1:9:2]`), as Ansible does.
 fn expand_range(pattern: &str) -> Vec<String> {
-    let range = pattern.split_once('[').and_then(|(pre, rest)| {
+    let expanded = pattern.split_once('[').and_then(|(pre, rest)| {
         let (inner, post) = rest.split_once(']')?;
-        let (a, b) = inner.split_once(':')?;
-        let (from, to) = (a.parse::<u32>().ok()?, b.split(':').next()?.parse::<u32>().ok()?);
-        Some((pre, a.len(), from, to, post))
+        let mut parts = inner.split(':');
+        let (a, b) = (parts.next()?, parts.next()?);
+        let step = parts.next().unwrap_or("1").parse::<usize>().ok().filter(|s| *s > 0)?;
+        let letter = |x: &str| (x.len() == 1 && x.as_bytes()[0].is_ascii_alphabetic()).then(|| x.as_bytes()[0]);
+        let items: Vec<String> = match (a.parse::<u32>(), b.parse::<u32>(), letter(a), letter(b)) {
+            (Ok(from), Ok(to), ..) if from <= to && to - from < 1000 => {
+                (from..=to).step_by(step).map(|n| format!("{n:0width$}", width = a.len())).collect()
+            }
+            (.., Some(from), Some(to)) if from <= to => (from..=to).step_by(step).map(|c| (c as char).to_string()).collect(),
+            _ => return None,
+        };
+        Some(items.iter().flat_map(|x| expand_range(&format!("{pre}{x}{post}"))).collect())
     });
-    match range {
-        Some((pre, width, from, to, post)) if from <= to && to - from < 1000 => {
-            (from..=to).flat_map(|n| expand_range(&format!("{pre}{n:0width$}{post}"))).collect()
-        }
-        _ => vec![pattern.to_string()],
-    }
+    expanded.unwrap_or_else(|| vec![pattern.to_string()])
 }
 
 fn unquote(v: &str) -> String {
@@ -675,7 +680,15 @@ fn ansible_yaml(text: &str) -> Vec<(String, Group)> {
                 _ => {}
             }
         }
-        groups.push((name.to_string(), g));
+        // A group named under several parents (or again at the top) is one group.
+        match groups.iter_mut().find(|(n, _)| n == name) {
+            Some((_, old)) => {
+                old.hosts.extend(g.hosts);
+                old.children.extend(g.children);
+                old.vars.extend(g.vars);
+            }
+            None => groups.push((name.to_string(), g)),
+        }
     }
     let mut groups = Vec::new();
     for (name, body) in yaml_map(&lines, &mut 0) {
@@ -826,6 +839,14 @@ mod tests {
         assert_eq!((found[2].host.as_str(), found[2].user.as_str()), ("203.0.113.7", "root"));
         assert_eq!((found[3].host.as_str(), found[3].port), ("jump", 2200));
 
+        // A group under two parents keeps its vars and gets both as tags.
+        let twice = "all:\n  children:\n    eu:\n      children:\n        db:\n          vars:\n            ansible_user: pg\n          hosts:\n            db-1:\n    prod:\n      children:\n        db:\n";
+        let found = parse_ansible(twice).unwrap();
+        assert_eq!((found[0].user.as_str(), found[0].tags.clone()), ("pg", vec!["db".to_string(), "eu".into(), "prod".into()]));
+
+        assert_eq!(expand_range("w[1:5:2]"), ["w1", "w3", "w5"]);
+        assert_eq!(expand_range("db-[a:c]-[01:02]"), ["db-a-01", "db-a-02", "db-b-01", "db-b-02", "db-c-01", "db-c-02"]);
+        assert_eq!(expand_range("x[3:1]"), ["x[3:1]"]);
         assert!(parse_ansible("[web]\nx ansible_port=abc\n").is_err());
         assert!(parse_ansible("").unwrap().is_empty());
     }
