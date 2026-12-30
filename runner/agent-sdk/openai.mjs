@@ -18,7 +18,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { spawn, spawnSync } from "node:child_process";
 import { fromOpenAI, openSession, projectInstructions, toOpenAI, unreachable } from "./session.mjs";
-import { detail, mcpServers } from "./claude-common.mjs";
+import { detail, installSkills, mcpServers } from "./claude-common.mjs";
 import { connectMcp, watchMcp } from "./mcp.mjs";
 import { assembleResponse, fromResponse, toResponses, usesResponses } from "./responses.mjs";
 import { SUMMARY_PROMPT, afterSummary, clearToolResults, estimate, kTokens, resultLimit, tailStart, thresholds, windowFor } from "./context.mjs";
@@ -333,13 +333,8 @@ const skillsDir = path.join(STATE, "skills");
 const skills = (() => {
   let list = [];
   try { list = JSON.parse(process.env.KALYPSO_SKILLS || "[]"); } catch { return []; }
-  try { fs.rmSync(skillsDir, { recursive: true, force: true }); } catch { /* first run */ }
-  return list.filter((k) => /^[a-z0-9][a-z0-9-]*$/.test(k.name)).map((k) => {
-    const file = path.join(skillsDir, k.name, "SKILL.md");
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, k.content);
-    return { ...k, file };
-  });
+  const names = installSkills(process.env.KALYPSO_SKILLS, skillsDir);
+  return list.filter((k) => names.includes(k.name)).map((k) => ({ ...k, file: path.join(skillsDir, k.name, "SKILL.md") }));
 })();
 
 const system = [

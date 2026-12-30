@@ -67,6 +67,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0048_debug_sandboxes.sql"),
     include_str!("migrations/0049_sandbox_profiles.sql"),
     include_str!("migrations/0050_open_sandboxes.sql"),
+    include_str!("migrations/0056_skill_files.sql"),
 ];
 
 #[derive(Debug, Clone, Serialize, TS)]

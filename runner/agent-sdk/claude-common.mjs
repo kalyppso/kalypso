@@ -150,8 +150,16 @@ export function installSkills(json, dir) {
   const names = [];
   for (const k of list) {
     if (!/^[a-z0-9][a-z0-9-]*$/.test(k.name)) continue;
-    fs.mkdirSync(path.join(dir, k.name), { recursive: true });
-    fs.writeFileSync(path.join(dir, k.name, "SKILL.md"), defang(String(k.content ?? "")));
+    const home = path.join(dir, k.name);
+    fs.mkdirSync(home, { recursive: true });
+    fs.writeFileSync(path.join(home, "SKILL.md"), defang(String(k.content ?? "")));
+    // The other files in its folder (scripts, references), kept inside it.
+    for (const f of Array.isArray(k.files) ? k.files : []) {
+      const file = path.resolve(home, String(f.path ?? ""));
+      if (!file.startsWith(home + path.sep)) continue;
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, f.base64 != null ? Buffer.from(String(f.base64), "base64") : String(f.text ?? ""));
+    }
     names.push(k.name);
   }
   return names;
