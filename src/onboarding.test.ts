@@ -40,7 +40,7 @@ describe("onboarding plan", () => {
 
   it("gives each agent the installed skills that suit it", () => {
     const skill = (name: string, description: string, scope = "chosen", enabled = true): Skill =>
-      ({ id: name, ns: "work", name, description, content: "", source: "", scope, agents: [], enabled, updated_at: "" });
+      ({ id: name, ns: "work", name, description, content: "", source: "", scope, agents: [], files: [], enabled, updated_at: "" });
     const installed = [
       skill("code-review", "Review a pull request and list what to fix."),
       skill("docker-compose", "Write and debug compose files."),
