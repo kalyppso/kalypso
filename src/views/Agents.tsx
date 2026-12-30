@@ -14,6 +14,7 @@ import { FailureCard, explainFailure } from "../components/Failure";
 import { ChatApprovals } from "../components/ChatApprovals";
 import type { ForkChange } from "../bindings/ForkChange";
 import type { ForkPoint } from "../bindings/ForkPoint";
+import type { ForkTranscripts } from "../bindings/ForkTranscripts";
 import { Logo } from "../components/Logo";
 import type { AgentPatch } from "../bindings/AgentPatch";
 import { engineDown, useEngine } from "../engine";
@@ -300,8 +301,10 @@ function LiveAgentDetail({ agent: a, onBack, onOpen }: { agent: Agent; onBack: (
   const sb = sandboxes.find((s) => s.id === a.sandboxId);
   const [busy, setBusy] = useState(false);
   const [handOff, setHandOff] = useState(false);
-  const [forking, setForking] = useState(false);
+  // true: from the Fork button; a message: "Fork from here" on it.
+  const [forking, setForking] = useState<boolean | ForkFrom>(false);
   const [reviewing, setReviewing] = useState(false);
+  const [comparing, setComparing] = useState(false);
   const parent = agents.find((x) => x.id === a.forkedFrom);
   // The conversation KALYPSO keeps for it (#128): how long, and how full the model's context was.
   const [session, setSession] = useState<Awaited<ReturnType<typeof api.agentSession>>>(null);
@@ -353,7 +356,7 @@ function LiveAgentDetail({ agent: a, onBack, onOpen }: { agent: Agent; onBack: (
               onPick={(from) => { setHandOff(false); act(`${a.name} carries on from ${from.name}'s conversation with your next message.`, () => api.agentContinueFrom(state.ns, a.id, from.id)); }} />
           )}
           {!a.master && <button className="btn" disabled={busy || !sb} title={sb ? "A copy of this agent and its conversation, in a sandbox of its own" : "Assign a sandbox first"} onClick={() => setForking(true)}><GitFork size={13} /> Fork</button>}
-          {forking && <ForkAgent agent={a} onClose={() => setForking(false)} onForked={(id) => { setForking(false); onOpen(id); }} />}
+          {forking && <ForkAgent agent={a} from={forking === true ? undefined : forking} onClose={() => setForking(false)} onForked={(id) => { setForking(false); onOpen(id); }} />}
           {a.status === "running" && <button className="btn" disabled={busy} onClick={() => act(`${a.name} paused`, () => api.agentPause(state.ns, a.id))}><Pause size={13} /> Pause</button>}
           {a.status === "paused" && <button className="btn" disabled={busy} onClick={() => act(`${a.name} resumed`, () => api.agentResume(state.ns, a.id))}><Play size={13} /> Resume</button>}
           {active ? (
@@ -392,6 +395,7 @@ function LiveAgentDetail({ agent: a, onBack, onOpen }: { agent: Agent; onBack: (
             loading={convo.loading}
             working={gate.working}
             onShowEarlier={convo.hasEarlier ? convo.showEarlier : undefined}
+            onFork={runner && !a.master && sb ? setForking : undefined}
             empty={<div className="chat-crew-empty">{!a.master && <Pecten size={88} active={gate.working} pulse={received} />}<span>No runs yet. Start {a.name}, or send it a message, and what it does shows up here.</span></div>}
           />
           {sb && <ChatApprovals ns={state.ns} source={sb.name} />}
@@ -420,8 +424,14 @@ function LiveAgentDetail({ agent: a, onBack, onOpen }: { agent: Agent; onBack: (
           {parent && (
             <Section title="Fork">
               <p className="small" style={{ margin: "0 0 8px" }}>Forked from <button className="link" onClick={() => onOpen(parent.id)}>{parent.name}</button>.</p>
-              <button className="btn sm" onClick={() => setReviewing(true)}>Review changes</button>
+              <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                <button className="btn sm" onClick={() => setReviewing(true)}>Review changes</button>
+                {runner && <button className="btn sm" onClick={() => setComparing(true)}>Compare</button>}
+                <button className="btn sm" disabled={busy} title={`${a.name} takes ${parent.name}'s place and name. ${parent.name} is stopped and kept, renamed.`}
+                  onClick={() => confirm(`Replace ${parent.name} with ${a.name}? ${parent.name} is stopped and kept as ${parent.name}-archived, and ${a.name} is renamed ${parent.name}.`) && act(`${a.name} replaced ${parent.name}`, () => api.agentForkPromote(state.ns, a.id))}>Promote</button>
+              </div>
               {reviewing && <ForkChanges agent={a} parent={parent} onClose={() => setReviewing(false)} />}
+              {comparing && <ForkCompare agent={a} parent={parent} onClose={() => setComparing(false)} />}
             </Section>
           )}
           <AgentGear agent={a} />
@@ -833,8 +843,20 @@ function ContinueFrom({ agent, others, onClose, onPick }: { agent: Agent; others
   );
 }
 
+/** A message in the transcript that "Fork from here" was picked on. */
+type ForkFrom = { text: string; ts: string };
+
+const when = (ts: string) => Date.parse(`${ts.replace(" ", "T")}Z`);
+
+/** The conversation point for a message in the transcript: the stored message with its text, nearest in time. */
+export function forkPointFor(turns: ForkPoint[], from: ForkFrom): number | undefined {
+  const same = turns.filter((t) => t.text && from.text.startsWith(t.text));
+  const at = when(from.ts);
+  return same.reduce<ForkPoint | undefined>((best, t) => (!best || Math.abs(when(t.ts) - at) < Math.abs(when(best.ts) - at) ? t : best), undefined)?.seq;
+}
+
 /** Fork (#102): a copy of the agent, from a point in its conversation, in a sandbox of its own. */
-function ForkAgent({ agent: a, onClose, onForked }: { agent: Agent; onClose: () => void; onForked: (id: string) => void }) {
+function ForkAgent({ agent: a, from, onClose, onForked }: { agent: Agent; from?: ForkFrom; onClose: () => void; onForked: (id: string) => void }) {
   const { state, dispatch } = useStore();
   const toast = useToast();
   const { agents } = useNamespaced();
@@ -849,11 +871,22 @@ function ForkAgent({ agent: a, onClose, onForked }: { agent: Agent; onClose: () 
   const [restart, setRestart] = useState(a.restart ?? "on-failure");
   const [maxRestarts, setMaxRestarts] = useState(String(a.maxRestarts ?? 3));
   const [maxTurns, setMaxTurns] = useState(String(a.maxTurns ?? 0));
+  const [cap, setCap] = useState("");
+  const [missed, setMissed] = useState(false);
   const [saving, setSaving] = useState(false);
   const { connected } = useProviders();
   const choices = useModelChoices(connected);
   const known = choices.some((c) => c.models.some((m) => m.id === model));
-  useEffect(() => { if (runner) api.agentSessionTurns(state.ns, a.id).then(setTurns).catch(() => setTurns([])); }, [state.ns, a.id]);
+  useEffect(() => {
+    if (!runner) return;
+    api.agentSessionTurns(state.ns, a.id).then((t) => {
+      setTurns(t);
+      if (!from) return;
+      const seq = forkPointFor(t, from);
+      setAt(seq === undefined ? "" : String(seq));
+      setMissed(seq === undefined);
+    }).catch(() => setTurns([]));
+  }, [state.ns, a.id]);
 
   const fork = async () => {
     if (saving) return;
@@ -863,6 +896,7 @@ function ForkAgent({ agent: a, onClose, onForked }: { agent: Agent; onClose: () 
         : !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(n) ? "Use letters, digits, - and _, starting with a letter or digit."
         : agents.some((x) => x.name.toLowerCase() === n.toLowerCase()) ? `An agent called ${n} already exists here.`
         : undefined,
+      cap: cap.trim() && !(+cap > 0) ? "Enter an amount in dollars, more than 0, or leave it empty." : undefined,
     });
     if (!ok) return;
     const settings: AgentPatch = {};
@@ -873,7 +907,7 @@ function ForkAgent({ agent: a, onClose, onForked }: { agent: Agent; onClose: () 
     if ((+maxTurns || 0) !== a.maxTurns) settings.max_turns = Math.max(0, +maxTurns || 0);
     setSaving(true);
     try {
-      const rec = await api.agentFork(state.ns, a.id, { name: n, at: at ? +at : undefined, workspace, settings: Object.keys(settings).length ? settings : undefined });
+      const rec = await api.agentFork(state.ns, a.id, { name: n, at: at ? +at : undefined, workspace, settings: Object.keys(settings).length ? settings : undefined, budget: cap.trim() ? Math.round(+cap * 1e6) : undefined });
       await syncNamespace(state.ns, dispatch);
       toast(`${n} forked from ${a.name}`);
       onForked(rec.id);
@@ -898,8 +932,8 @@ function ForkAgent({ agent: a, onClose, onForked }: { agent: Agent; onClose: () 
         </label>
       </div>
       {runner && (
-        <Field label="Conversation" hint={turns.length ? "The fork's conversation ends with the reply to this message." : "No messages yet: the fork starts with an empty conversation."}>
-          <select className="select" value={at} onChange={(e) => setAt(e.target.value)} disabled={!turns.length}>
+        <Field label="Conversation" hint={missed ? "That message isn't in its current conversation. Pick another point, or fork all of it." : turns.length ? "The fork's conversation ends with the reply to this message." : "No messages yet: the fork starts with an empty conversation."}>
+          <select className="select" value={at} onChange={(e) => { setAt(e.target.value); setMissed(false); }} disabled={!turns.length}>
             <option value="">All of it</option>
             {[...turns].reverse().map((t) => <option key={t.seq} value={t.seq}>Up to: {t.text.split("\n")[0].slice(0, 80)}</option>)}
           </select>
@@ -933,7 +967,39 @@ function ForkAgent({ agent: a, onClose, onForked }: { agent: Agent; onClose: () 
           <input className="input mono" type="number" min={0} value={maxTurns} onChange={(e) => setMaxTurns(e.target.value)} />
         </label>
       </div>
+      <Field label="Monthly cap ($)" error={errors.cap} hint="Optional. The fork's sandbox pauses when it has spent this much in a month. It also counts against the namespace's budget.">
+        <input className="input mono" type="number" min={0} step="any" placeholder="No cap of its own" value={cap} onChange={(e) => { setCap(e.target.value); clear("cap"); }} />
+      </Field>
       <ModalActions onCancel={onClose} onConfirm={fork} confirm={saving ? "Forking…" : "Fork"} />
+    </Modal>
+  );
+}
+
+/** The parent's and the fork's conversations side by side, from the fork point on. */
+function ForkCompare({ agent: a, parent, onClose }: { agent: Agent; parent: Agent; onClose: () => void }) {
+  const { state } = useStore();
+  const [t, setT] = useState<ForkTranscripts | null>(null);
+  const [error, setError] = useState("");
+  useEffect(() => { api.agentForkTranscripts(state.ns, a.id).then(setT).catch((e) => setError(errorMessage(e))); }, [state.ns, a.id]);
+  const column = (name: string, lines: ForkTranscripts["fork"]) => (
+    <section style={{ minWidth: 0 }}>
+      <h4 style={{ margin: "0 0 8px" }}>{name}</h4>
+      {lines.length === 0 && <p className="faint small" style={{ margin: 0 }}>Nothing since the fork.</p>}
+      <ul className="fork-changes">
+        {lines.map((l, i) => (
+          <li key={i}>
+            <span className="faint small">{l.role === "user" ? "You" : name}</span>
+            <p className="small" style={{ margin: "2px 0 0", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{l.text}</p>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+  return (
+    <Modal wide title={`${parent.name} and ${a.name}`} subtitle="Each conversation from the point the fork was made." onClose={onClose}>
+      {error && <p className="agent-reason bad" role="status" style={{ margin: 0 }}>{error}</p>}
+      {!error && !t && <Skeleton rows={3} />}
+      {t && <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>{column(parent.name, t.parent)}{column(a.name, t.fork)}</div>}
     </Modal>
   );
 }

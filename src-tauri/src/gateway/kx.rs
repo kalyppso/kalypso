@@ -1705,6 +1705,8 @@ mod parity {
         ("agent_fork_changes", "the user reviews a fork's files"),
         ("agent_fork_diff", "the user reviews a fork's files"),
         ("agent_fork_apply", "only the user brings a fork's files back"),
+        ("agent_fork_promote", "only the user replaces an agent with its fork"),
+        ("agent_fork_transcripts", "the user compares a fork with its parent"),
         ("master_get", "kalypso itself"),
         ("master_ensure", "kalypso itself"),
         ("master_new_chat", "the user's chats"),

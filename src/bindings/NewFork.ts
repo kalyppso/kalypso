@@ -17,4 +17,9 @@ workspace?: string,
 /**
  * Settings that differ from the parent's.
  */
-settings?: AgentPatch, };
+settings?: AgentPatch, 
+/**
+ * A monthly spending cap of its own, in micro-dollars: a budget rule that pauses its sandbox.
+ * It spends against the namespace's budget either way.
+ */
+budget?: number, };

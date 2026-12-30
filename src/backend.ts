@@ -82,6 +82,7 @@ import type { AgentSession } from "./bindings/AgentSession";
 import type { ForkPoint } from "./bindings/ForkPoint";
 import type { NewFork } from "./bindings/NewFork";
 import type { ForkChange } from "./bindings/ForkChange";
+import type { ForkTranscripts } from "./bindings/ForkTranscripts";
 import type { MetricsRange } from "./bindings/MetricsRange";
 import type { MetricsTick } from "./bindings/MetricsTick";
 import type { CleanupReport } from "./bindings/CleanupReport";
@@ -261,6 +262,9 @@ export const api = {
   agentForkChanges: (ns: string, id: string) => invoke<ForkChange[]>("agent_fork_changes", { ns, id }),
   agentForkDiff: (ns: string, id: string, path: string) => invoke<string>("agent_fork_diff", { ns, id, path }),
   agentForkApply: (ns: string, id: string, paths: string[]) => invoke<number>("agent_fork_apply", { ns, id, paths }),
+  /** The fork replaces its parent: the parent is stopped and kept under another name. */
+  agentForkPromote: (ns: string, id: string) => invoke<AgentRecord>("agent_fork_promote", { ns, id }),
+  agentForkTranscripts: (ns: string, id: string) => invoke<ForkTranscripts>("agent_fork_transcripts", { ns, id }),
   agentRuns: (ns: string, id: string, limit = 50) => invoke<AgentRun[]>("agent_runs", { ns, id, limit }),
   agentEvents: (ns: string, runId: string, after = 0) => invoke<AgentEvent[]>("agent_events", { ns, runId, after }),
   usageSummary: (ns: string | null, days: number) => invoke<UsageSummary>("usage_summary", { ns, days }),
