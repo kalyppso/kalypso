@@ -37,6 +37,12 @@ export function collector(max) {
 
 export const DONE_NUDGE = "You stopped without calling a tool. If the task is done, quote the command and output from this conversation that show it. Otherwise call the next tool.";
 
+/**
+ * Whether a stop without a tool call gets the nudge: once per task, and only when the agent was
+ * working (it called a tool in this task) or said nothing. A plain chat answer finishes as it is.
+ */
+export const shouldNudge = ({ nudged, usedTools, content }) => !nudged && (usedTools || !content?.trim());
+
 /** Arguments the model sent, or `{ error }` (the tool result) when they aren't a JSON object. */
 export function parseArgs(raw) {
   const text = raw || "{}";
@@ -51,7 +57,8 @@ export function parseArgs(raw) {
 export function overflowed(status, body) {
   if (status === 413) return true;
   const msg = typeof body === "object" ? JSON.stringify(body ?? "") : String(body ?? "");
-  return status === 400 && /context|too long|maximum|token/i.test(msg);
+  // Not a bare "token": a 400 about max_tokens is a bad request, not a full window.
+  return status === 400 && /context (length|window)|too long|maximum context|exceeds the (model's )?(maximum|context)|input tokens exceed/i.test(msg);
 }
 
 /** Turns at which to ask the model how it is going: a third and two thirds of the way. */

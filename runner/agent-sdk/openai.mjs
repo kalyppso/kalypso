@@ -23,7 +23,7 @@ import { connectMcp, watchMcp } from "./mcp.mjs";
 import { assembleResponse, fromResponse, toResponses, usesResponses } from "./responses.mjs";
 import { SUMMARY_PROMPT, afterSummary, clearToolResults, estimate, kTokens, resultLimit, tailStart, thresholds, windowFor } from "./context.mjs";
 import { metaTools, split } from "./tool-search.mjs";
-import { DONE_NUDGE, checkpoint, clip as clipEnds, collector, notesMessage, overflowed, parseArgs, stuckDetector } from "./loop.mjs";
+import { DONE_NUDGE, checkpoint, clip as clipEnds, collector, notesMessage, overflowed, parseArgs, shouldNudge, stuckDetector } from "./loop.mjs";
 
 const SOCK = process.env.KALYPSO_GATEWAY_SOCK || "/run/kalypso/gateway/gateway.sock";
 const KEY_FILE = process.env.KALYPSO_GATEWAY_KEY_FILE || "/run/kalypso/secrets/KALYPSO_GATEWAY_KEY";
@@ -534,6 +534,7 @@ async function work(task) {
   let turns = 0;
   // A stop without a tool call gets one nudge to show its evidence first.
   let nudged = false;
+  let usedTools = false;
   const stuck = stuckDetector({ ask: canAsk });
   // Set when the model stops on its own, before the turn limit.
   let finished = false;
@@ -583,13 +584,14 @@ async function work(task) {
     if (msg.content?.trim()) emit({ t: "text", text: msg.content.trim() });
     const calls = msg.tool_calls ?? [];
     if (!calls.length) {
-      if (nudged) { finished = true; break; }
+      if (!shouldNudge({ nudged, usedTools, content: msg.content })) { finished = true; break; }
       nudged = true;
       // An empty reply adds nothing; some APIs refuse one sent back.
       if (!msg.content?.trim()) messages.pop();
       messages.push({ role: "user", content: DONE_NUDGE });
       continue;
     }
+    usedTools = true;
     for (const call of calls) {
       const tool = byName[call.function?.name];
       const { args = {}, error: badArgs } = parseArgs(call.function?.arguments);

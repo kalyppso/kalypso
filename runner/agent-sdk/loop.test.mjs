@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { checkpoint, clip, collector, notesMessage, overflowed, parseArgs, stuckDetector } from "./loop.mjs";
+import { checkpoint, clip, collector, notesMessage, overflowed, parseArgs, shouldNudge, stuckDetector } from "./loop.mjs";
 
 test("clip keeps a third from the start and two thirds from the end", () => {
   assert.equal(clip("short", 10), "short");
@@ -43,6 +43,9 @@ test("a prompt that is too long is recognised", () => {
   assert.ok(overflowed(400, { error: { message: "This model's maximum context length is 8192 tokens" } }));
   assert.ok(overflowed(400, "prompt is too long"));
   assert.ok(!overflowed(400, { error: { message: "unknown field 'foo'" } }));
+  for (const m of ["context_length_exceeded: context window of 8192", "Input is too long for requested model", "prompt is too long: 210000 tokens > 200000 maximum", "This request exceeds the model's maximum", "input tokens exceed the configured limit"]) assert.ok(overflowed(400, { error: { message: m } }), m);
+  assert.ok(!overflowed(400, { error: { message: "max_tokens is too large: 50000. This model supports at most 16384 completion tokens" } }), "a bad max_tokens is not a full window");
+  assert.ok(!overflowed(400, { error: { message: "Invalid token in request" } }));
   assert.ok(!overflowed(500, "context"));
 });
 
@@ -114,4 +117,12 @@ test("eight steps that find nothing new fire", () => {
   assert.deepEqual(r.slice(0, 7), Array(7).fill(null));
   assert.equal(r[7].pattern, "stale");
   assert.equal(r[7].count, 8);
+});
+
+test("only a working agent, or an empty stop, gets the nudge, and only once", () => {
+  assert.equal(shouldNudge({ nudged: false, usedTools: false, content: "Hi! How can I help?" }), false, "a chat answer finishes as it is");
+  assert.equal(shouldNudge({ nudged: false, usedTools: true, content: "All done." }), true, "the agent was working: show the evidence");
+  assert.equal(shouldNudge({ nudged: false, usedTools: false, content: "  " }), true, "an empty stop");
+  assert.equal(shouldNudge({ nudged: false, usedTools: false, content: null }), true);
+  assert.equal(shouldNudge({ nudged: true, usedTools: true, content: "" }), false, "once per task");
 });
