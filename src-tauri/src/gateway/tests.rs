@@ -1683,7 +1683,8 @@ async fn server_commands_are_policy_checked_and_prod_waits_for_the_user() {
         async move { server_exec(&url, &key, "db-1", "uptime").await }
     });
     let req = asks.recv().await.unwrap();
-    assert_eq!(req.policy, "Commands on db-1");
+    assert_eq!(req.policy, "Ask before prod servers");
+    assert_eq!(req.reason, "db-1 is tagged prod");
     assert!(req.detail.contains("uptime"), "{}", req.detail);
     assert!(!pending.is_finished(), "held while the user decides");
     gw.approvals.decide("work", &req.id, false, false).unwrap();

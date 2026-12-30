@@ -4,9 +4,9 @@
 //! - `POST /_kalypso/servers/exec`   `{server, command}`: run one shell line there
 //!
 //! Each command is checked by the namespace's policies as a shell command first, so the rules
-//! agents follow in their sandbox hold on servers too. A server tagged `prod` always asks the
-//! user, unless they said yes to it for the rest of the run. The command runs over SSH with the
-//! server's login from the vault, which agents never see; its output comes back with secret
+//! agents follow in their sandbox hold on servers too, as do rules that target servers by name
+//! or tag (`Spec::Server`; by default, "ask before prod servers"). The command runs over SSH with
+//! the server's login from the vault, which agents never see; its output comes back with secret
 //! values hidden, and every run is in the audit log.
 
 // Handlers answer with an HTTP response as their error, as in the other gateway routes.
@@ -25,8 +25,6 @@ use super::{resolve, token, Gateway};
 use crate::policy::ToolCall;
 use crate::servers::{self, Server};
 
-/// The tag that makes every command on a server wait for the user.
-pub const PROD_TAG: &str = "prod";
 /// The longest command line accepted: anything longer isn't something to approve by reading.
 const MAX_COMMAND: usize = 4096;
 
@@ -93,17 +91,11 @@ pub async fn exec(State(gw): State<Arc<Gateway>>, headers: HeaderMap, body: Byte
         kind: "bash".into(),
         command: Some(req.command.clone()),
         tool: Some(format!("server:{}", srv.name)),
+        server_tags: Some(srv.tags.clone()),
         ..Default::default()
     };
-    let prod = srv.tags.iter().any(|t| t.eq_ignore_ascii_case(PROD_TAG)).then(|| super::DefaultAsk {
-        policy_id: format!("server:{}", srv.id),
-        name: format!("Commands on {}", srv.name),
-        rule: format!("Servers tagged {PROD_TAG} run an agent's commands only after you approve them."),
-        reason: format!("{source} wants to run a command on {}", srv.name),
-        category: "deploy",
-    });
     let target = format!("{}: {}", srv.name, crate::policy::describe(&call, &[]));
-    if let Err(d) = super::decide(&gw, &key_id, &ns, &source, &call, prod).await {
+    if let Err(d) = super::decide(&gw, &key_id, &ns, &source, &call, None).await {
         let _ = gw.db.audit(Some(&ns), &source, "server.exec_denied", &target);
         return refuse(StatusCode::FORBIDDEN, d.reason.unwrap_or_else(|| "blocked by policy".into()));
     }

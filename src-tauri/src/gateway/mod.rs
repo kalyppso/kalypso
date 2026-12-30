@@ -1351,8 +1351,7 @@ pub(crate) async fn decide(
     // Nothing decided it: secret requests still need a yes.
     if let Some(d) = default_ask {
         // Unless a policy already asked, or one about this kind of call decided it: a warning
-        // rule for secrets ("tests may use STRIPE_* without asking") is a yes for secrets, but a
-        // warning about some command is no yes for a prod server.
+        // rule for secrets ("tests may use STRIPE_* without asking") is a yes for secrets.
         let decided = hits.iter().any(|h| h.policy.enforcement == "approve" || h.policy.category == d.category);
         if !decided && !policy::granted(&gw.db, &key_id, &d.policy_id).unwrap_or(false) {
             let synthetic = policy::Policy {

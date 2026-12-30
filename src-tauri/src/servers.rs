@@ -473,6 +473,217 @@ pub fn parse_csv(text: &str) -> Result<Vec<Found>> {
     Ok(out)
 }
 
+/// A group of an Ansible inventory: its hosts with their variables, child groups and variables.
+#[derive(Default)]
+struct Group {
+    hosts: Vec<(String, Vec<(String, String)>)>,
+    children: Vec<String>,
+    vars: Vec<(String, String)>,
+}
+
+/// Servers in an Ansible inventory, INI or YAML: `ansible_host`, `ansible_port`, `ansible_user`
+/// and `ansible_ssh_private_key_file`, from the host or its groups; the groups become tags.
+/// Numeric ranges (`web[01:03]`) are expanded.
+pub fn parse_ansible(text: &str) -> Result<Vec<Found>> {
+    let first = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with(['#', ';']));
+    let yaml = first.is_some_and(|l| l == "---" || l.ends_with(':') || l.contains(": "));
+    let groups = if yaml { ansible_yaml(text) } else { ansible_ini(text) };
+    let mut names: Vec<&str> = Vec::new();
+    for (_, g) in &groups {
+        for (h, _) in &g.hosts {
+            if !names.contains(&h.as_str()) {
+                names.push(h);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for name in names {
+        // The groups holding it, then their parents, closest first, then `all`.
+        let mut chain: Vec<&str> = groups.iter().filter(|(_, g)| g.hosts.iter().any(|(h, _)| h == name)).map(|(n, _)| n.as_str()).collect();
+        let mut i = 0;
+        while i < chain.len() {
+            for (n, g) in &groups {
+                if g.children.iter().any(|c| c == chain[i]) && !chain.contains(&n.as_str()) {
+                    chain.push(n);
+                }
+            }
+            i += 1;
+        }
+        chain.push("all");
+        let host_vars = groups.iter().flat_map(|(_, g)| &g.hosts).filter(|(h, _)| h == name).flat_map(|(_, v)| v);
+        let group_vars = chain.iter().filter_map(|c| groups.iter().find(|(n, _)| n == c)).flat_map(|(_, g)| &g.vars);
+        let vars: Vec<&(String, String)> = host_vars.chain(group_vars).collect();
+        let var = |keys: &[&str]| vars.iter().find(|(k, _)| keys.contains(&k.as_str())).map(|(_, v)| v.clone());
+        // `host:port` in the name is ssh's port too.
+        let (base, name_port) = match name.rsplit_once(':') {
+            Some((b, p)) if p.parse::<u16>().is_ok() => (b, p.parse().ok()),
+            _ => (name, None),
+        };
+        let port = match var(&["ansible_port", "ansible_ssh_port"]) {
+            Some(v) => v.parse().map_err(|_| KalypsoError::Invalid(format!("{base}: the port {v:?} isn't a number")))?,
+            None => name_port.unwrap_or(22),
+        };
+        out.push(Found {
+            name: base.to_string(),
+            host: var(&["ansible_host", "ansible_ssh_host"]).unwrap_or_else(|| base.to_string()),
+            port,
+            user: var(&["ansible_user", "ansible_ssh_user"]).unwrap_or_default(),
+            via: None,
+            identity_file: var(&["ansible_ssh_private_key_file", "ansible_private_key_file"]),
+            tags: chain.iter().filter(|c| !matches!(**c, "all" | "ungrouped")).map(|c| c.to_string()).collect(),
+        });
+    }
+    Ok(out)
+}
+
+/// `web[01:03].x` as `web01.x`, `web02.x`, `web03.x`, keeping the zero padding.
+fn expand_range(pattern: &str) -> Vec<String> {
+    let range = pattern.split_once('[').and_then(|(pre, rest)| {
+        let (inner, post) = rest.split_once(']')?;
+        let (a, b) = inner.split_once(':')?;
+        let (from, to) = (a.parse::<u32>().ok()?, b.split(':').next()?.parse::<u32>().ok()?);
+        Some((pre, a.len(), from, to, post))
+    });
+    match range {
+        Some((pre, width, from, to, post)) if from <= to && to - from < 1000 => {
+            (from..=to).flat_map(|n| expand_range(&format!("{pre}{n:0width$}{post}"))).collect()
+        }
+        _ => vec![pattern.to_string()],
+    }
+}
+
+fn unquote(v: &str) -> String {
+    v.trim().trim_matches(|c| c == '"' || c == '\'').to_string()
+}
+
+fn ansible_ini(text: &str) -> Vec<(String, Group)> {
+    let mut groups: Vec<(String, Group)> = vec![("ungrouped".into(), Group::default())];
+    let (mut at, mut kind) = (0, "hosts");
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(['#', ';']) {
+            continue;
+        }
+        if let Some(head) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            let (name, k) = head.split_once(':').unwrap_or((head, "hosts"));
+            kind = if k == "children" || k == "vars" { k } else { "hosts" };
+            at = groups.iter().position(|(n, _)| n == name).unwrap_or_else(|| {
+                groups.push((name.to_string(), Group::default()));
+                groups.len() - 1
+            });
+            continue;
+        }
+        let mut words = line.split_whitespace();
+        let first = words.next().unwrap_or_default();
+        let g = &mut groups[at].1;
+        match kind {
+            "children" => g.children.push(first.to_string()),
+            "vars" => {
+                if let Some((k, v)) = line.split_once('=') {
+                    g.vars.push((k.trim().to_string(), unquote(v)));
+                }
+            }
+            _ => {
+                let vars: Vec<(String, String)> =
+                    words.filter_map(|w| w.split_once('=')).map(|(k, v)| (k.to_string(), unquote(v))).collect();
+                g.hosts.extend(expand_range(first).into_iter().map(|h| (h, vars.clone())));
+            }
+        }
+    }
+    groups
+}
+
+enum Yaml {
+    Map(Vec<(String, Yaml)>),
+    Scalar(String),
+}
+
+/// The block mapping starting at `lines[*i]`: the small part of YAML inventories use.
+/// shortcut: no lists, anchors or multi-line strings (inventory vars rarely need them for what is
+/// read here); use a YAML crate if inventories need more.
+fn yaml_map(lines: &[(usize, &str)], i: &mut usize) -> Vec<(String, Yaml)> {
+    let mut out = Vec::new();
+    let Some(&(indent, _)) = lines.get(*i) else { return out };
+    while let Some(&(d, line)) = lines.get(*i) {
+        if d < indent {
+            break;
+        }
+        *i += 1;
+        let (k, v) = match line.strip_suffix(':') {
+            Some(k) => (k, ""),
+            None => match line.split_once(": ") {
+                Some(kv) => kv,
+                None => continue,
+            },
+        };
+        if d > indent || k.starts_with("- ") {
+            continue;
+        }
+        let v = v.trim();
+        let value = if v.is_empty() || v == "~" || v == "null" {
+            let deeper = lines.get(*i).is_some_and(|&(n, _)| n > indent);
+            Yaml::Map(if deeper { yaml_map(lines, i) } else { vec![] })
+        } else if let Some(flow) = v.strip_prefix('{').and_then(|f| f.strip_suffix('}')) {
+            Yaml::Map(flow.split(',').filter_map(|kv| kv.split_once(':')).map(|(k, v)| (unquote(k), Yaml::Scalar(unquote(v)))).collect())
+        } else {
+            Yaml::Scalar(unquote(v))
+        };
+        out.push((unquote(k), value));
+    }
+    out
+}
+
+fn ansible_yaml(text: &str) -> Vec<(String, Group)> {
+    let lines: Vec<(usize, &str)> = text
+        .lines()
+        .map(|l| match l.find(" #") {
+            Some(c) => &l[..c],
+            None => l,
+        })
+        .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#') && !matches!(l.trim(), "---" | "..."))
+        .map(|l| (l.len() - l.trim_start().len(), l.trim()))
+        .collect();
+    fn scalars(m: &[(String, Yaml)]) -> Vec<(String, String)> {
+        m.iter()
+            .filter_map(|(k, v)| match v {
+                Yaml::Scalar(s) => Some((k.clone(), s.clone())),
+                Yaml::Map(_) => None,
+            })
+            .collect()
+    }
+    fn walk(name: &str, body: &[(String, Yaml)], groups: &mut Vec<(String, Group)>) {
+        let mut g = Group::default();
+        for (k, v) in body {
+            let Yaml::Map(m) = v else { continue };
+            match k.as_str() {
+                "hosts" => {
+                    for (h, vars) in m {
+                        let vars = match vars {
+                            Yaml::Map(v) => scalars(v),
+                            Yaml::Scalar(_) => vec![],
+                        };
+                        g.hosts.extend(expand_range(h).into_iter().map(|h| (h, vars.clone())));
+                    }
+                }
+                "vars" => g.vars = scalars(m),
+                "children" => {
+                    for (c, body) in m {
+                        g.children.push(c.clone());
+                        walk(c, if let Yaml::Map(b) = body { b } else { &[] }, groups);
+                    }
+                }
+                _ => {}
+            }
+        }
+        groups.push((name.to_string(), g));
+    }
+    let mut groups = Vec::new();
+    for (name, body) in yaml_map(&lines, &mut 0) {
+        walk(&name, if let Yaml::Map(b) = &body { b } else { &[] }, &mut groups);
+    }
+    groups
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -590,5 +801,32 @@ mod tests {
         assert_eq!((found[1].port, found[1].tags.len()), (2200, 2));
         assert!(parse_csv("host,user\nx,y").is_err());
         assert!(parse_csv("name,host,port\nx,y,abc").is_err());
+    }
+
+    #[test]
+    fn ansible_inventories_are_found() {
+        let ini = "# comment\nbastion ansible_host=203.0.113.7\n\n[web]\nweb[01:02].example.com ansible_user=deploy\n\n[db]\ndb-1 ansible_host=10.0.0.5 ansible_port=2222 ansible_ssh_private_key_file=~/.ssh/db\n\n[prod:children]\nweb\ndb\n\n[prod:vars]\nansible_user=ops\n\n[all:vars]\nansible_user=root\n";
+        let found = parse_ansible(ini).unwrap();
+        let names: Vec<&str> = found.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["bastion", "web01.example.com", "web02.example.com", "db-1"]);
+        assert_eq!((found[0].host.as_str(), found[0].user.as_str()), ("203.0.113.7", "root"));
+        assert!(found[0].tags.is_empty());
+        assert_eq!((found[1].user.as_str(), found[1].tags.clone()), ("deploy", vec!["web".to_string(), "prod".into()]));
+        let db = &found[3];
+        assert_eq!((db.host.as_str(), db.port, db.user.as_str()), ("10.0.0.5", 2222, "ops"));
+        assert_eq!(db.identity_file.as_deref(), Some("~/.ssh/db"));
+
+        let yaml = "---\nall:\n  vars:\n    ansible_user: root\n  hosts:\n    bastion:\n      ansible_host: 203.0.113.7  # the way in\n    \"jump:2200\":\n  children:\n    prod:\n      vars:\n        ansible_user: ops\n      children:\n        db:\n          hosts:\n            db-1: {ansible_host: 10.0.0.5, ansible_port: 2222}\n            db-2:\n              ansible_host: '10.0.0.6'\n              ntp:\n                - a\n                - b\n";
+        let found = parse_ansible(yaml).unwrap();
+        let names: Vec<&str> = found.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["db-1", "db-2", "bastion", "jump"]);
+        assert_eq!((found[0].host.as_str(), found[0].port, found[0].user.as_str()), ("10.0.0.5", 2222, "ops"));
+        assert_eq!(found[0].tags, vec!["db", "prod"]);
+        assert_eq!(found[1].host, "10.0.0.6");
+        assert_eq!((found[2].host.as_str(), found[2].user.as_str()), ("203.0.113.7", "root"));
+        assert_eq!((found[3].host.as_str(), found[3].port), ("jump", 2200));
+
+        assert!(parse_ansible("[web]\nx ansible_port=abc\n").is_err());
+        assert!(parse_ansible("").unwrap().is_empty());
     }
 }

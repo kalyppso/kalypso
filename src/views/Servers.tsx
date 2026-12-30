@@ -97,7 +97,7 @@ export function Servers() {
     }
   };
 
-  const importFrom = async (from: "ssh" | "csv") => {
+  const importFrom = async (from: "ssh" | "csv" | "ansible") => {
     if (!live) return toast("Importing needs the desktop app or kalypso-server", "info");
     try {
       if (from === "ssh") {
@@ -107,12 +107,16 @@ export function Servers() {
       } else {
         const input = document.createElement("input");
         input.type = "file";
-        input.accept = ".csv,text/csv";
+        // Ansible inventories are often a file called hosts, with no extension.
+        if (from === "csv") input.accept = ".csv,text/csv";
         input.onchange = async () => {
           const file = input.files?.[0];
           if (!file) return;
           try {
-            setImporting(await api.serverImportCsv(await file.text()));
+            const text = await file.text();
+            const found = from === "csv" ? await api.serverImportCsv(text) : await api.serverImportAnsible(text);
+            if (!found.length) return toast(`${file.name} names no hosts`, "info");
+            setImporting(found);
           } catch (e) {
             toast(errorMessage(e), "err");
           }
@@ -225,6 +229,7 @@ export function Servers() {
                   items={[
                     { label: "From ~/.ssh/config", onClick: () => void importFrom("ssh") },
                     { label: "From a CSV file", onClick: () => void importFrom("csv") },
+                    { label: "From an Ansible inventory", onClick: () => void importFrom("ansible") },
                   ]}
                 />
                 <Button label="Add server" variant="primary" icon={<Icon icon={Plus} />} onClick={() => setEditing("new")} />
@@ -409,7 +414,7 @@ function ServerForm({ server, servers, onClose, onSaved }: { server: Server | nu
   );
 }
 
-/** Pick servers found in ~/.ssh/config or a CSV and add them, with their key files or one shared key. */
+/** Pick servers found in ~/.ssh/config, a CSV or an Ansible inventory and add them, with their key files or one shared key. */
 function ImportDialog({ found, existing, onClose, onDone }: { found: Found[]; existing: Server[]; onClose: () => void; onDone: () => void }) {
   const { state } = useStore();
   const toast = useToast();
