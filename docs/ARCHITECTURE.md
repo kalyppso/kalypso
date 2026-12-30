@@ -356,8 +356,8 @@ The gateway (§4.5) checks the applicable caps before forwarding each request; w
   - six or more identical non-blank lines in a row become one, with a count;
   - base64 runs of 1,000+ characters become a placeholder;
   - binary-looking output, lockfiles (yarn, npm, pnpm, Cargo, Poetry) and minified code lines become a placeholder with their size;
-  - a result that is all JSON loses the whitespace between its tokens (strings, numbers and key order untouched);
-  - a whole HTML page becomes its text, without scripts, styles, comments or tags;
+  - a result that is all JSON, except shell output (often a file the agent edits), loses the whitespace between its tokens (strings, numbers and key order untouched);
+  - a whole HTML page from a fetch tool becomes its text, marked `[HTML page as text]`, without scripts, styles, comments or tags;
   - outputs over 40,000 characters keep the first and last 15,000;
   - a result of 200+ characters identical to an earlier one in the same request becomes `[unchanged since turn N]` (this one covers file reads too: the first copy is still in the conversation).
 - **Cleanup guarantees:** every rule is deterministic, so cached prefixes survive. Results of file-reading tools are never changed, except by the `unchanged` rule. Each rule can be turned off per namespace (setting `cleanup.<ns>`, Spend page), and the characters saved per rule and day go to `cleanup_savings` (migration 0028).

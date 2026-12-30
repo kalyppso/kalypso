@@ -438,7 +438,7 @@ const CLEANUP_RULES: { id: string; label: string; what: string }[] = [
   { id: "repeats", label: "Repeated lines", what: "Six or more identical lines in a row become one, with a count" },
   { id: "blobs", label: "Encoded blobs", what: "Long base64 data becomes a placeholder with its size" },
   { id: "bundles", label: "Binaries, lockfiles and minified code", what: "Become a placeholder with their size" },
-  { id: "json", label: "JSON", what: "JSON results lose the spaces and line breaks between values" },
+  { id: "json", label: "JSON", what: "JSON results from tools other than the shell lose the spaces and line breaks between values" },
   { id: "html", label: "Web pages", what: "A fetched HTML page becomes its text, without scripts, styles or tags" },
   { id: "cap", label: "Very long output", what: "Over 40,000 characters keeps the start and the end" },
   { id: "unchanged", label: "Repeated results", what: "A result the same as an earlier one, like a file read again, points back to it" },
@@ -585,7 +585,7 @@ function CostlyRuns({ ns }: { ns: string }) {
   const [runs, setRuns] = useState<UsageRun[]>([]);
   const [tasks, setTasks] = useState<TaskRecord[]>([]);
   useEffect(() => {
-    api.usageRuns(ns, 30, true).then((r) => setRuns(r.slice(0, 5))).catch(() => setRuns([]));
+    api.usageRuns(ns, 30, true).then(setRuns).catch(() => setRuns([]));
     api.taskList(ns).then(setTasks).catch(() => setTasks([]));
   }, [ns]);
   if (!runs.length) return null;

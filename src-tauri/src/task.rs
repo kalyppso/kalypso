@@ -983,11 +983,14 @@ impl Board {
         };
         let landed = {
             let _one_at_a_time = self.lock.lock().await;
-            check_done(&self.db, &t, run, &said)
+            let landed = check_done(&self.db, &t, run, &said);
+            // Still holding the Board, as `tier` does: no pump may hand the retry to the run
+            // that is being stopped.
+            if let Ok(Some("queued")) = landed {
+                self.raise_effort(&t).await;
+            }
+            landed
         };
-        if let Ok(Some("queued")) = landed {
-            self.raise_effort(&t).await;
-        }
         match landed {
             Ok(Some(_)) => self.finished.store(true, std::sync::atomic::Ordering::Relaxed),
             Ok(None) => {}

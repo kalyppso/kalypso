@@ -12,8 +12,8 @@
 //! - `repeats`: six or more identical non-blank lines in a row become one, with a count.
 //! - `blobs`: base64 runs of 1,000+ characters become a placeholder with their size.
 //! - `bundles`: binary-looking output, lockfiles and minified code lines become a placeholder.
-//! - `json`: a result that is all JSON loses the whitespace between its tokens.
-//! - `html`: a whole HTML page becomes its text, without scripts, styles or tags.
+//! - `json`: a result that is all JSON loses the whitespace between its tokens (not shell output).
+//! - `html`: a whole fetched HTML page becomes its text, without scripts, styles or tags.
 //! - `cap`: an output over 40,000 characters keeps its first and last 15,000, with a note.
 //! - `unchanged`: a result of 200+ characters that is the same as an earlier one in the
 //!   conversation (a file read again unchanged, say) becomes `[unchanged since turn N]`. This one
@@ -34,6 +34,17 @@ const MINIFIED_LINE: usize = 5_000;
 const UNCHANGED_MIN: usize = 200;
 const CAP: usize = 40_000;
 const KEEP: usize = 15_000;
+
+/// Shell tools: their output is often a file (`cat package.json`), so `json` skips it.
+fn shell(tool: &str) -> bool {
+    let t = tool.to_ascii_lowercase();
+    t.contains("bash") || t.contains("shell") || matches!(t.as_str(), "exec_command" | "run_command" | "terminal")
+}
+
+/// Tools that fetch web pages: the only ones `html` applies to.
+fn fetches(tool: &str) -> bool {
+    tool.to_ascii_lowercase().contains("fetch")
+}
 
 /// Tools whose results are file contents: never changed.
 fn reads_files(tool: &str) -> bool {
@@ -203,7 +214,7 @@ pub fn bundles(s: &str) -> String {
         return s.to_string();
     }
     let odd = s.chars().filter(|&c| c == '\u{fffd}' || (c.is_control() && !matches!(c, '\n' | '\r' | '\t' | '\u{1b}'))).count();
-    if s.contains('\0') || odd * 10 > s.chars().count() {
+    if odd * 10 > s.chars().count() {
         return format!("[binary output, {} KB]", kb(s.len()));
     }
     let head: String = s.trim_start().chars().take(500).collect();
@@ -297,6 +308,8 @@ pub fn html(s: &str) -> String {
         return s.to_string();
     }
     let mut text = String::with_capacity(s.len() / 2);
+    // Lowercased once; ASCII lowercasing keeps byte offsets, so `rest` maps onto it.
+    let lower_all = s.to_ascii_lowercase();
     let mut rest = s;
     while let Some(open) = rest.find('<') {
         text.push_str(&rest[..open]);
@@ -313,7 +326,7 @@ pub fn html(s: &str) -> String {
         if matches!(name.as_str(), "script" | "style" | "svg" | "noscript" | "template") {
             // Skip to the matching close tag.
             let close = format!("</{name}");
-            let at = rest.to_ascii_lowercase().find(&close);
+            let at = lower_all[s.len() - rest.len()..].find(&close);
             rest = at.map_or("", |i| rest[i..].find('>').map_or("", |j| &rest[i + j + 1..]));
         } else if name == "li" && !closing {
             text.push_str("\n- ");
@@ -322,7 +335,7 @@ pub fn html(s: &str) -> String {
         }
     }
     text.push_str(rest);
-    let text = text
+    let text = format!("[HTML page as text]\n{text}")
         .replace("&nbsp;", " ")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
@@ -371,7 +384,12 @@ pub fn clean(text: &str, tool: &str, settings: &CleanupSettings, saved: &mut Sav
         ("cap", cap),
     ];
     for (rule, f) in steps {
-        if settings.on(rule) {
+        let skip = match rule {
+            "json" => shell(tool),
+            "html" => !fetches(tool),
+            _ => false,
+        };
+        if settings.on(rule) && !skip {
             let next = f(&s);
             saved.add(rule, s.len().saturating_sub(next.len()));
             s = next;
@@ -606,7 +624,8 @@ mod tests {
         assert_eq!(bundles(&js), "$ cat dist/app.js\n[minified code, 7 KB]\n$ echo done");
         // Ordinary output, long JSON lines and short output stay.
         let data = format!("[{}]", "{\"id\":1,\"name\":\"a\"},".repeat(300).trim_end_matches(','));
-        for keep in ["\u{0} tiny", PYTHON, data.as_str()] {
+        let listing = "src/main.rs\u{0}src/lib.rs\u{0}".repeat(200);
+        for keep in ["\u{0} tiny", PYTHON, data.as_str(), listing.as_str()] {
             assert_eq!(bundles(keep), keep);
         }
         let mut saved = Saved::default();
@@ -624,16 +643,20 @@ mod tests {
         let mut saved = Saved::default();
         clean(pretty, "mcp__api__get", &CleanupSettings::default(), &mut saved);
         assert!(saved.0.iter().any(|(r, _)| *r == "json"));
+        // `cat package.json` is a file the agent may edit: kept as printed.
+        assert_eq!(clean(pretty, "Bash", &CleanupSettings::default(), &mut Saved::default()), pretty);
     }
 
     #[test]
     fn html_pages_become_their_text() {
         let page = "<!DOCTYPE html>\n<html><head><title>Docs</title><style>body { color: red }</style>\n<script>var x = '</div>';</script></head>\n<body><!-- nav -->\n<h1>Install</h1><p>Run   <code>npm i</code> &amp; wait.</p><ul><li>One</li><li>Two &lt;3</li></ul>\n</body></html>";
-        assert_eq!(html(page), "Docs\nInstall\nRun npm i & wait.\n- One\n- Two <3");
+        assert_eq!(html(page), "[HTML page as text]\nDocs\nInstall\nRun npm i & wait.\n- One\n- Two <3");
         assert_eq!(html("<div>a fragment</div>"), "<div>a fragment</div>", "only whole pages");
         let mut saved = Saved::default();
         clean(page, "WebFetch", &CleanupSettings::default(), &mut saved);
         assert!(saved.0.iter().any(|(r, _)| *r == "html"));
+        // The agent's own markup, printed by a command, stays as it is.
+        assert_eq!(clean(page, "bash", &CleanupSettings::default(), &mut Saved::default()), page);
     }
 
     #[test]
