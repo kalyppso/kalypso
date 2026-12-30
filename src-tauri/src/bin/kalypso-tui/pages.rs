@@ -182,6 +182,8 @@ pub enum Ask {
     SkillRef {
         source: String,
     },
+    /// The task harness's model turns per attempt; 0 for each agent's own limit.
+    Turns,
     /// A fork's own monthly cap in dollars (optional).
     ForkCap {
         agent: String,

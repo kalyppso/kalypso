@@ -504,6 +504,7 @@ impl App {
                     Ask::SecretValue { name } => format!("{name}: paste its value (encrypted, never shown again)"),
                     Ask::Budget => "Monthly budget in dollars (0 for no limit)".to_string(),
                     Ask::ForkCap { .. } => "The fork's own monthly cap in dollars (enter for none)".to_string(),
+                    Ask::Turns => "Model turns per attempt at a Board task (0 for each agent's own limit)".to_string(),
                     Ask::ImportFile => "Path of an Ansible inventory, a CSV or an ssh config".to_string(),
                     Ask::ImportKey { hosts } => format!("Key file in ~/.ssh for {} host(s) that name none", hosts.len()),
                     Ask::SkillSource => "Skills from: a folder, a git URL or owner/repo".to_string(),
@@ -1213,7 +1214,11 @@ fn overlay_key(app: &mut App, overlay: Overlay, k: KeyEvent, tx: &mpsc::Unbounde
                 KeyCode::Enter => {
                     let Some(row) = rows.get(sel) else { return app.overlay = Some(Overlay::Settings(filter, sel)) };
                     match row.change {
-                        settings::Change::Pick("embeddings") => return pick_model(app, "embeddings", tx),
+                        settings::Change::Pick(cmd @ ("embeddings" | "planner" | "escalation")) => return pick_model(app, cmd, tx),
+                        settings::Change::Turns => {
+                            let now = kalypso_lib::task::harness_settings(&app.state.db, &app.ns).max_turns.to_string();
+                            return app.overlay = Some(Overlay::Prompt(Ask::Turns, now));
+                        }
                         settings::Change::Pick(cmd) => return pick(app, cmd),
                         settings::Change::Budget => return app.overlay = Some(Overlay::Prompt(Ask::Budget, String::new())),
                         _ => {
@@ -1363,6 +1368,18 @@ fn overlay_key(app: &mut App, overlay: Overlay, k: KeyEvent, tx: &mpsc::Unbounde
                         return;
                     }
                     Ask::SecretValue { name } => Op::SecretSet { key: name, value: text },
+                    Ask::Turns => {
+                        let set = match text.trim().parse::<u32>() {
+                            Ok(n) if n <= 1000 => settings::set_harness(app, |h| h.max_turns = n).map(|_| n),
+                            _ => Err("Type a whole number of turns, 0 to 1000.".to_string()),
+                        };
+                        match set {
+                            Ok(0) => app.toast("Each agent keeps its own turn limit".into(), false),
+                            Ok(n) => app.toast(format!("An attempt may take {n} turns"), false),
+                            Err(e) => app.toast(e, true),
+                        }
+                        return;
+                    }
                     Ask::Budget => {
                         match settings::set_budget(app, &text) {
                             Ok(m) => app.toast(m, false),
@@ -1585,6 +1602,20 @@ fn pick(app: &mut App, cmd: &str) {
             let agents = kalypso_lib::agent::list(&app.state.db, &app.ns).unwrap_or_default();
             let names = std::iter::once("kalypso".to_string()).chain(agents.into_iter().filter(|a| !a.master).map(|a| a.name)).collect();
             ("talk", names, app.chat.with.clone().unwrap_or_else(|| "kalypso".into()))
+        }
+        "planner" | "escalation" => {
+            let h = kalypso_lib::task::harness_settings(&app.state.db, &app.ns);
+            let (cmd, empty, now) = if cmd == "planner" {
+                ("planner", settings::OWN_MODEL, h.planner_model)
+            } else {
+                ("escalation", settings::NO_ESCALATION, h.escalation_model)
+            };
+            let mut items = vec![empty.to_string()];
+            items.extend(app.models.names());
+            if !now.is_empty() && !items.contains(&now) {
+                items.push(now.clone());
+            }
+            (cmd, items, if now.is_empty() { empty.into() } else { now })
         }
         "import" => {
             let mut items = vec![format!("{ALL} {} hosts", app.found.len())];
@@ -1900,6 +1931,16 @@ fn command(app: &mut App, line: &str, tx: &mpsc::UnboundedSender<Msg>) -> bool {
                 Ok(_) if model.is_empty() => app.toast("Memory recall runs on this computer".into(), false),
                 Ok(_) => app.toast(format!("Memories are embedded again with {model} on the next search"), false),
                 Err(e) => app.toast(e.to_string(), true),
+            }
+        }
+        "planner" | "escalation" if !rest.is_empty() => {
+            let empty = rest == settings::OWN_MODEL || rest == settings::NO_ESCALATION;
+            let model = if empty { String::new() } else { rest.to_string() };
+            let planner = head == "planner";
+            let shown = if empty { "off".to_string() } else { model.clone() };
+            match settings::set_harness(app, |h| if planner { h.planner_model = model } else { h.escalation_model = model }) {
+                Ok(()) => app.toast(format!("{}: {shown}", if planner { "Task planner" } else { "Escalation model" }), false),
+                Err(e) => app.toast(e, true),
             }
         }
         "skill-add" => app.overlay = Some(Overlay::Prompt(Ask::SkillSource, String::new())),
