@@ -1,6 +1,8 @@
 //! Runaway-loop guard (#131 §5): an agent that sends the exact same tool call again and again,
 //! with nothing else in between, is stuck. On the sixth time in a row the call is refused and the
 //! agents behind that key are paused, with the reason in their transcript and a notification.
+//! On the third, the call still runs but comes back with a warning that the agent is repeating
+//! itself (OpenHands' stuck detector does the same): a cheap nudge before the pause.
 //!
 //! Waiting on purpose doesn't count: `kx agent wait`, `plan-wait`, `task-wait` and `sleep`.
 //!
@@ -12,6 +14,8 @@ use std::sync::Mutex;
 
 /// Identical calls in a row that count as stuck.
 pub const LIMIT: u32 = 6;
+/// Identical calls in a row that get a warning first.
+pub const WARN: u32 = 3;
 /// Calls the cheap model reads at a time to judge progress.
 pub const WINDOW: usize = 30;
 /// The most of one call it reads.
@@ -34,12 +38,22 @@ fn waits(call: &serde_json::Value) -> bool {
             .any(|w| cmd.starts_with(w))
 }
 
+/// What a tool call amounts to, counted against the calls before it.
+#[derive(Debug, PartialEq)]
+pub enum Seen {
+    Fine,
+    /// The [`WARN`]th identical call in a row: let it run, with a warning.
+    Repeating(u32),
+    /// The [`LIMIT`]th: refuse it and pause.
+    Stuck(u32),
+}
+
 impl LoopGuard {
-    /// Note a tool call from `key`. Returns how many times in a row it came when that reaches
-    /// [`LIMIT`] (and starts counting again), else None.
-    pub fn see(&self, key: &str, call: &serde_json::Value) -> Option<u32> {
+    /// Note a tool call from `key`. At [`LIMIT`] identical calls in a row it is stuck (and
+    /// counting starts again); at [`WARN`] it is repeating.
+    pub fn see(&self, key: &str, call: &serde_json::Value) -> Seen {
         if waits(call) {
-            return None;
+            return Seen::Fine;
         }
         // serde_json orders object keys, so equal calls give equal strings.
         let fp = call.to_string();
@@ -53,9 +67,12 @@ impl LoopGuard {
         if entry.1 >= LIMIT {
             let n = entry.1;
             entry.1 = 0;
-            return Some(n);
+            return Seen::Stuck(n);
         }
-        None
+        if entry.1 == WARN {
+            return Seen::Repeating(WARN);
+        }
+        Seen::Fine
     }
 }
 
@@ -77,6 +94,14 @@ impl LoopGuard {
 /// What the agent and the user are told when the cheap model sees no progress.
 pub fn no_progress(by: &str) -> String {
     format!("stuck: {by} read its last {WINDOW} steps and saw no progress. Paused so it doesn't keep spending; look at its last steps, then resume or give it new instructions")
+}
+
+/// What the agent is told with the call that repeats: it still runs.
+pub fn repeating(n: u32) -> String {
+    format!(
+        "you have made this exact call {n} times in a row. Repeating it will give the same result. Stop and try a different approach: \
+         re-read the last output, question your assumption, and change the command, the input or the plan. At {LIMIT} in a row you will be paused."
+    )
 }
 
 /// What the agent and the user are told.
@@ -101,18 +126,18 @@ mod tests {
         let g = LoopGuard::default();
         let test = json!({"kind": "bash", "command": "npm test"});
         let edit = json!({"kind": "file_write", "path": "src/a.ts"});
-        for _ in 0..5 {
-            assert_eq!(g.see("k1", &test), None);
-        }
+        let seen: Vec<Seen> = (0..5).map(|_| g.see("k1", &test)).collect();
+        assert_eq!(seen, [Seen::Fine, Seen::Fine, Seen::Repeating(WARN), Seen::Fine, Seen::Fine], "a warning at the third");
         // An edit in between: fixing and re-running tests is normal work.
-        assert_eq!(g.see("k1", &edit), None);
-        for _ in 0..5 {
-            assert_eq!(g.see("k1", &test), None);
+        assert_eq!(g.see("k1", &edit), Seen::Fine);
+        for i in 1..LIMIT {
+            assert_eq!(g.see("k1", &test) == Seen::Fine, i != WARN, "call {i}");
         }
-        assert_eq!(g.see("k1", &test), Some(LIMIT));
+        assert_eq!(g.see("k1", &test), Seen::Stuck(LIMIT));
         // Counting starts again, and other keys are separate.
-        assert_eq!(g.see("k1", &test), None);
-        assert_eq!(g.see("k2", &test), None);
+        assert_eq!(g.see("k1", &test), Seen::Fine);
+        assert_eq!(g.see("k2", &test), Seen::Fine);
+        assert!(repeating(WARN).contains("3 times in a row") && repeating(WARN).contains("different approach"));
         // Same fields in another order are the same call.
         let a = json!({"kind": "bash", "command": "ls"});
         let b: serde_json::Value = serde_json::from_str(r#"{"command":"ls","kind":"bash"}"#).unwrap();
@@ -137,7 +162,7 @@ mod tests {
         let g = LoopGuard::default();
         for cmd in ["kx agent wait scout --timeout 600", "kx-agent plan-wait plan-1", "sleep 30"] {
             for _ in 0..10 {
-                assert_eq!(g.see("k", &json!({"kind": "bash", "command": cmd})), None, "{cmd}");
+                assert_eq!(g.see("k", &json!({"kind": "bash", "command": cmd})), Seen::Fine, "{cmd}");
             }
         }
         assert!(reason(&json!({"kind":"bash","command":"npm test"}), 6).contains("6 times in a row (npm test)"));

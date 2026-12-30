@@ -38,8 +38,8 @@ use pricing::Pricing;
 
 pub mod agents;
 pub mod cleanup;
-pub mod embeddings;
 pub mod decisions;
+pub mod embeddings;
 pub mod git;
 pub mod kx;
 pub mod links;
@@ -1098,7 +1098,8 @@ async fn policy_check(State(gw): State<Arc<Gateway>>, headers: HeaderMap, body: 
     };
     // Stuck in a loop (#131): refuse, and pause the agents behind this key.
     let raw: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-    if let Some(n) = gw.loops.see(&key_id, &raw) {
+    let seen = gw.loops.see(&key_id, &raw);
+    if let loops::Seen::Stuck(n) = seen {
         let why = loops::reason(&raw, n);
         tracing::warn!(ns = %ns, source = %source, "{why}");
         if let Some(sup) = gw.agents.get().cloned() {
@@ -1119,7 +1120,13 @@ async fn policy_check(State(gw): State<Arc<Gateway>>, headers: HeaderMap, body: 
         });
     }
     match decide(&gw, &key_id, &ns, &source, &call, None).await {
-        Ok(warnings) => axum::Json(PolicyDecision { decision: "allow".into(), policy: None, reason: None, warnings }).into_response(),
+        Ok(mut warnings) => {
+            // Runners put warnings in the tool result, so the model reads this one.
+            if let loops::Seen::Repeating(n) = seen {
+                warnings.push(loops::repeating(n));
+            }
+            axum::Json(PolicyDecision { decision: "allow".into(), policy: None, reason: None, warnings }).into_response()
+        }
         Err(denied) => axum::Json(denied).into_response(),
     }
 }

@@ -142,6 +142,9 @@ pub struct NewTask {
     brief: String,
     #[serde(default)]
     after: Vec<String>,
+    /// A command that must exit 0 in the worker's sandbox before the step counts as done.
+    #[serde(default)]
+    verify: String,
 }
 
 pub async fn create_task(
@@ -165,7 +168,7 @@ pub async fn create_task(
             format!("there is no agent called {}. Create it first with: kx-agent create", req.agent.trim()),
         );
     };
-    match task::create_delegated(&gw.db, &me.ns, &plan_id, &worker.id, &req.title, &req.brief, &req.after) {
+    match task::create_delegated(&gw.db, &me.ns, &plan_id, &worker.id, &req.title, &req.brief, &req.after, &req.verify) {
         Ok(t) => {
             let _ = gw.db.audit(Some(&me.ns), &me.name, "master.task.create", &t.title);
             b.changed(&me.ns);

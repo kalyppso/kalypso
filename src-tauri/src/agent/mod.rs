@@ -57,6 +57,7 @@ pub struct AgentRecord {
     /// rating picks (#132). Fixed for a run, because changing it mid-conversation breaks the cache.
     pub effort: String,
     /// With effort "auto", the effort picked for the current task; empty for the model's default.
+    /// With a fixed effort, a higher one for a task's retry; empty for its own.
     pub effort_now: String,
     /// Agent-scoped secrets granted to it (secret ids), delivered to its sandbox.
     pub secrets: Vec<String>,
@@ -68,6 +69,14 @@ pub struct AgentRecord {
     #[serde(skip)]
     #[ts(skip)]
     pub(crate) task_sent: bool,
+    /// Another model for the current task's attempt (a retry's escalation); empty for its own.
+    #[serde(skip)]
+    #[ts(skip)]
+    pub(crate) model_now: String,
+    /// A turn limit for the current task's attempt; 0 for its own `max_turns`.
+    #[serde(skip)]
+    #[ts(skip)]
+    pub(crate) turns_now: u32,
 }
 
 #[derive(Debug, Clone, Deserialize, TS)]
@@ -175,7 +184,7 @@ pub struct AgentEvent {
 const RUNTIMES: &[&str] = &["command", "claude-sdk", "claude-code", "openai-compat"];
 const RESTARTS: &[&str] = &["never", "on-failure", "always"];
 const COLS: &str =
-    "id, ns, name, role, runtime, model, sandbox_id, command, max_turns, restart, max_restarts, status, status_reason, created_at, repo, repo_account, branch, master, effort,\n     (SELECT group_concat(secret_id) FROM agent_secrets WHERE agent_id = agents.id), created_by, task_sent, effort_now,\n     (SELECT parent_id FROM agent_forks WHERE agent_id = agents.id)";
+    "id, ns, name, role, runtime, model, sandbox_id, command, max_turns, restart, max_restarts, status, status_reason, created_at, repo, repo_account, branch, master, effort,\n     (SELECT group_concat(secret_id) FROM agent_secrets WHERE agent_id = agents.id), created_by, task_sent, effort_now,\n     (SELECT parent_id FROM agent_forks WHERE agent_id = agents.id), model_now, turns_now";
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<AgentRecord> {
     Ok(AgentRecord {
@@ -203,6 +212,8 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<AgentRecord> {
         task_sent: r.get(21)?,
         effort_now: r.get(22)?,
         forked_from: r.get(23)?,
+        model_now: r.get(24)?,
+        turns_now: r.get::<_, i64>(25)?.max(0) as u32,
     })
 }
 
@@ -294,11 +305,31 @@ pub const AUTO_EFFORT: &str = "auto";
 
 impl AgentRecord {
     /// The effort its runner uses: the one picked for the current task when it is "auto".
+    /// A fixed effort gives way to a higher one picked for a task's retry; the model's
+    /// default (empty) never does, since the model may not take an effort at all.
     pub fn effort_in_use(&self) -> &str {
-        if self.effort == AUTO_EFFORT {
+        if self.effort == AUTO_EFFORT || (!self.effort.is_empty() && !self.effort_now.is_empty()) {
             &self.effort_now
         } else {
             &self.effort
+        }
+    }
+
+    /// The model its runner uses: another one picked for the current task's attempt, else its own.
+    pub fn model_in_use(&self) -> &str {
+        if self.model_now.is_empty() {
+            &self.model
+        } else {
+            &self.model_now
+        }
+    }
+
+    /// The turn limit its runner uses: the current task's attempt's, else its own.
+    pub fn turns_in_use(&self) -> u32 {
+        if self.turns_now > 0 {
+            self.turns_now
+        } else {
+            self.max_turns
         }
     }
 }
@@ -498,7 +529,8 @@ pub fn update(db: &Db, ns: &str, id: &str, p: AgentPatch) -> Result<AgentRecord>
     db.with(|c| {
         c.execute(
             "UPDATE agents SET role = ?2, model = ?3, sandbox_id = ?4, command = ?5, max_turns = ?6, restart = ?7, max_restarts = ?8,
-             repo = ?9, repo_account = ?10, branch = ?11, effort = ?12, runtime = ?13, name = ?14, task_sent = ?15 WHERE id = ?1",
+             repo = ?9, repo_account = ?10, branch = ?11, effort = ?12, runtime = ?13, name = ?14, task_sent = ?15,
+             effort_now = '', model_now = '', turns_now = 0 WHERE id = ?1",
             rusqlite::params![
                 id,
                 a.role,
@@ -596,10 +628,11 @@ pub fn delete(db: &Db, ns: &str, id: &str) -> Result<()> {
     db.audit(Some(ns), "user", "agent.delete", &a.name)
 }
 
-/// Record the effort picked for an "auto" agent's current task (#132).
-pub(crate) fn set_effort_now(db: &Db, id: &str, effort: &str) -> Result<()> {
+/// Record what the current task's attempt runs with: effort (for "auto", the one its rating
+/// picked, #132), model and turn limit overrides.
+pub(crate) fn set_attempt(db: &Db, id: &str, effort: &str, model: &str, turns: u32) -> Result<()> {
     db.with(|c| {
-        c.execute("UPDATE agents SET effort_now = ?2 WHERE id = ?1", (id, effort))?;
+        c.execute("UPDATE agents SET effort_now = ?2, model_now = ?3, turns_now = ?4 WHERE id = ?1", (id, effort, model, turns))?;
         Ok(())
     })
 }
