@@ -87,3 +87,14 @@ test("the kept tail starts at a user turn, and a summary leads into it", () => {
   assert.match(next[1].content, /^Summary of the conversation so far:\nGoal: x/);
   assert.equal(next[2].content, "b");
 });
+
+test("the task goes with the summary word for word, unless the kept tail still has it", () => {
+  const sys = { role: "system", content: "s" };
+  const tail = [call("c1", "bash"), result("c1", 10)];
+  const next = afterSummary(sys, "Goal: x", tail, "fix the build");
+  assert.equal(next.length, 4, "no extra message, so turns still start at user messages");
+  assert.match(next[1].content, /Goal: x\n\nThe task \(unchanged\):\nfix the build$/);
+  const kept = afterSummary(sys, "Goal: x", [{ role: "user", content: "fix the build" }, ...tail], "fix the build");
+  assert.doesNotMatch(kept[1].content, /The task/);
+  assert.doesNotMatch(afterSummary(sys, "Goal: x", tail)[1].content, /The task/);
+});

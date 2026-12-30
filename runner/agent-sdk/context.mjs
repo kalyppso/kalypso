@@ -123,9 +123,14 @@ State: what works, what fails, the last error if any.
 Next: the open steps, in order.
 Keep names, paths, numbers and error messages exact. Leave out anything that no longer matters. Write only the summary.`;
 
-/** The messages to carry on with after a summary: system, the summary, then the kept tail. */
-export function afterSummary(system, summary, tail) {
-  return [system, { role: "user", content: `Summary of the conversation so far:\n${summary}` }, ...tail];
+/**
+ * The messages to carry on with after a summary: system, the summary, then the kept tail. The
+ * task being worked on goes with the summary word for word, unless the tail still has it, so a
+ * summary can't drift from the goal.
+ */
+export function afterSummary(system, summary, tail, task) {
+  const keep = task && !tail.some((m) => m.role === "user" && m.content === task);
+  return [system, { role: "user", content: `Summary of the conversation so far:\n${summary}${keep ? `\n\nThe task (unchanged):\n${task}` : ""}` }, ...tail];
 }
 
 /** "48.2k" */

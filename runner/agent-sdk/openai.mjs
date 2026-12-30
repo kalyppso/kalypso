@@ -23,6 +23,7 @@ import { connectMcp, watchMcp } from "./mcp.mjs";
 import { assembleResponse, fromResponse, toResponses, usesResponses } from "./responses.mjs";
 import { SUMMARY_PROMPT, afterSummary, clearToolResults, estimate, kTokens, resultLimit, tailStart, thresholds, windowFor } from "./context.mjs";
 import { metaTools, split } from "./tool-search.mjs";
+import { DONE_NUDGE, checkpoint, clip as clipEnds, collector, notesMessage, overflowed, parseArgs, stuckDetector } from "./loop.mjs";
 
 const SOCK = process.env.KALYPSO_GATEWAY_SOCK || "/run/kalypso/gateway/gateway.sock";
 const KEY_FILE = process.env.KALYPSO_GATEWAY_KEY_FILE || "/run/kalypso/secrets/KALYPSO_GATEWAY_KEY";
@@ -35,6 +36,8 @@ const MAX_OUT = 20000;
 // 0 means no limit; still stop a runaway loop eventually.
 const MAX_TURNS = Number(process.env.KALYPSO_MAX_TURNS) || 200;
 const WORK = process.env.KALYPSO_REPO_DIR || process.env.KALYPSO_CWD || "/work";
+// Notes the agent keeps for itself; shown back to it at the end of every prompt.
+const NOTES = path.join(process.env.KALYPSO_STATE_DIR || "/work/.kalypso", "notes.md");
 
 // Partial reply text ("delta") is shown live but never stored: it is gathered for a moment and
 // sent as one line, so a fast model doesn't print a line per token. Any other event drops what
@@ -63,7 +66,7 @@ const emit = (event) => {
 };
 // The most of a tool's output the model gets: less on a small context window, set below.
 let maxOut = MAX_OUT;
-const clip = (s, n = maxOut) => (s.length > n ? s.slice(0, n) + `\n… (${s.length - n} more characters)` : s);
+const clip = (s, n = maxOut) => clipEnds(s, n);
 const fail = (text, code = 2) => {
   emit({ t: "error", text });
   process.exit(code);
@@ -241,12 +244,13 @@ const TOOLS = [
     run: (a) => new Promise((resolve) => {
       const limit = Math.min(Math.max(Number(a.timeout_seconds) || 120, 1), 1800) * 1000;
       const child = spawn("/bin/bash", ["-lc", String(a.command ?? "")], { cwd: WORK, env: process.env });
-      let out = "";
-      const add = (c) => { if (out.length < MAX_OUT * 2) out += c; };
+      // The start and a rolling end: errors and test summaries come last.
+      const out = collector(MAX_OUT);
+      const add = (c) => out.add(c);
       child.stdout.on("data", add);
       child.stderr.on("data", add);
       const timer = setTimeout(() => { child.kill("SIGKILL"); add(`\n(stopped after ${limit / 1000} s)`); }, limit);
-      child.on("close", (code) => { clearTimeout(timer); resolve(`${clip(out) || "(no output)"}\n[exit ${code}]`); });
+      child.on("close", (code) => { clearTimeout(timer); resolve(`${clip(out.text()) || "(no output)"}\n[exit ${code}]`); });
       child.on("error", (e) => { clearTimeout(timer); resolve(`could not run: ${e.message}`); });
     }),
   },
@@ -349,6 +353,8 @@ const system = [
   "Never answer with a bare refusal. If you can't or shouldn't do something, say why in one sentence and what you can do instead, then keep helping: one thing you decline doesn't change how you answer anything else.",
   repo && `You work in the GitHub repository ${repo}, cloned at ${WORK}, on your own branch ${branch}. Commit your work there. To share it, push your branch (git push -u origin ${branch}) and open a pull request with: gh-api POST /repos/${repo}/pulls '{"title":"…","head":"${branch}","base":"<default branch>","body":"…"}'. Never push to main or master, and never force-push.`,
   "Work step by step, check your results (run the tests), and finish with a short summary of what you did.",
+  "Never say something works or is done unless a tool output in this conversation shows it; quote that output in your summary.",
+  `Keep notes in ${NOTES} as you go: facts found, hypotheses, dead ends, what is left. You'll see them at the end of every prompt, so they outlast a summarized conversation.`,
   mcp.tools.length && "Tools named mcp__<server>__<tool> come from MCP servers the user gave you.",
   mcpSplit.deferred.length && "Most of your MCP tools aren't listed: find the one you need with find_tools, then call it with use_tool.",
   skills.length && `Skills you have. When a task matches one, read its file with read_file first and follow it:\n${skills.map((k) => `- ${k.name}: ${k.description} (${k.file})`).join("\n")}`,
@@ -397,8 +403,9 @@ function ask(urlPath) {
 }
 
 /** Before each model call: clear old tool output, then summarize, when the prompt gets too big. */
-async function manageContext() {
-  let used = Math.max(promptTokens, estimate(messages));
+// `force`: the provider said the prompt is too long, whatever our count says.
+async function manageContext(force = false) {
+  let used = Math.max(promptTokens, estimate(messages), force ? LIMITS.compactAt : 0);
   if (used < LIMITS.clearAt) return;
   const c = clearToolResults(messages, LIMITS.keep);
   // Clearing rewrites the cached prefix: only worth it when it frees a good share.
@@ -408,7 +415,7 @@ async function manageContext() {
     promptTokens = 0;
     emit({ t: "status", text: `Cleared ${c.cleared} old tool result${c.cleared === 1 ? "" : "s"} to stay within the context (about ${kTokens(c.freed)} tokens freed; KALYPSO keeps the full history)` });
   }
-  if (used < LIMITS.compactAt) return;
+  if (used < LIMITS.compactAt && !force) return;
   const start = tailStart(messages, undefined, LIMITS.compactAt);
   if (start < 0) return;
   save();
@@ -422,7 +429,7 @@ async function manageContext() {
   const summary = res.status === 200 ? res.body?.choices?.[0]?.message?.content?.trim() : "";
   if (!summary) return emit({ t: "status", text: `Couldn't summarize (${modelError(res.status, res.body)}); carrying on as it is` });
   const tail = messages.slice(start);
-  messages = afterSummary(messages[0], summary, tail);
+  messages = afterSummary(messages[0], summary, tail, currentTask);
   shownAt = -1;
   store.checkpoint(summary, tail.length);
   synced = messages.length;
@@ -517,9 +524,17 @@ async function complete(payload) {
   }
 }
 
+// The task work() is on: kept word for word through summaries.
+let currentTask = "";
+const canAsk = spawnSync("/bin/sh", ["-c", "command -v kx-ask"]).status === 0;
+
 async function work(task) {
   messages.push({ role: "user", content: task });
+  currentTask = task;
   let turns = 0;
+  // A stop without a tool call gets one nudge to show its evidence first.
+  let nudged = false;
+  const stuck = stuckDetector({ ask: canAsk });
   // Set when the model stops on its own, before the turn limit.
   let finished = false;
   const tokens = { in: 0, out: 0 };
@@ -527,11 +542,18 @@ async function work(task) {
     turns++;
     await manageContext();
     let res;
-    try {
-      res = await complete({ model: MODEL, messages: withCacheMarks(messages), tools: toolSpecs, tool_choice: "auto", ...effortParams(), ...cacheParams() });
-    } catch (e) {
-      emit({ t: "error", text: `Couldn't reach the model through KALYPSO: ${e.message}` });
-      return;
+    for (let retried = false; ; retried = true) {
+      // The notes go last and aren't stored: recited fresh each turn.
+      const notes = notesMessage(NOTES);
+      try {
+        res = await complete({ model: MODEL, messages: withCacheMarks(notes ? [...messages, notes] : messages), tools: toolSpecs, tool_choice: "auto", ...effortParams(), ...cacheParams() });
+      } catch (e) {
+        emit({ t: "error", text: `Couldn't reach the model through KALYPSO: ${e.message}` });
+        return;
+      }
+      if (retried || !overflowed(res.status, res.body)) break;
+      emit({ t: "status", text: `${PROVIDER} says the prompt is too long; making room and trying again` });
+      await manageContext(true);
     }
     if (res.status !== 200 || typeof res.body !== "object") {
       emit({ t: "error", text: modelError(res.status, res.body) });
@@ -560,13 +582,21 @@ async function work(task) {
     }
     if (msg.content?.trim()) emit({ t: "text", text: msg.content.trim() });
     const calls = msg.tool_calls ?? [];
-    if (!calls.length) { finished = true; break; }
+    if (!calls.length) {
+      if (nudged) { finished = true; break; }
+      nudged = true;
+      // An empty reply adds nothing; some APIs refuse one sent back.
+      if (!msg.content?.trim()) messages.pop();
+      messages.push({ role: "user", content: DONE_NUDGE });
+      continue;
+    }
     for (const call of calls) {
       const tool = byName[call.function?.name];
-      let args = {};
-      try { args = JSON.parse(call.function?.arguments || "{}"); } catch { /* left empty: the tool reports what's missing */ }
+      const { args = {}, error: badArgs } = parseArgs(call.function?.arguments);
       let result;
-      if (!tool) {
+      if (badArgs) {
+        result = badArgs;
+      } else if (!tool) {
         result = `There is no tool called ${call.function?.name}. Use one of: ${TOOLS.map((t) => t.name).join(", ")}.`;
       } else {
         const label = `${tool.name}  ${String(tool.summary(args) ?? "").split("\n")[0].slice(0, 300)}`;
@@ -586,14 +616,24 @@ async function work(task) {
           }
           emit({ t: "output", text: clip(result, 4000) });
         }
+        // The model sees the policy's warnings too, not only the user.
+        if (d.warnings?.length) result += `\n\nKALYPSO policy warnings:\n${d.warnings.map((w) => `- ${w}`).join("\n")}`;
       }
-      messages.push({ role: "tool", tool_call_id: call.id, content: clip(String(result)) });
+      result = clip(String(result));
+      const s = stuck.observe(call.function?.name, args, result);
+      if (s) {
+        emit({ t: "status", text: `Looks stuck (${s.pattern}, ${s.count} steps); asking the agent to change its approach` });
+        result += `\n\n${s.note}`;
+      }
+      messages.push({ role: "tool", tool_call_id: call.id, content: result });
     }
     if (images.length) {
       messages.push({ role: "user", content: [{ type: "text", text: `The image${images.length === 1 ? "" : "s"} you opened: ${images.map((i) => i.path).join(", ")}` }, ...images.map((i) => ({ type: "image_url", image_url: { url: i.url } }))] });
       shownAt = messages.length - 1;
       images = [];
     }
+    const halfway = checkpoint(turns, MAX_TURNS);
+    if (halfway) messages.push({ role: "user", content: halfway });
     save();
   }
   save();
