@@ -9,31 +9,47 @@
   "at": 3.47,
   "end": 9.95,
   "view": "chat",
-  "text": "This is Ask. Tell me what you need in plain words, and I'll plan the work, start the right agents, and report back."
+  "text": "This is Ask. Tell me what you need in plain words, and I'll plan the work, start the right agents, and report back.",
+  "target": "ask",
+  "note": "Type what you need here and press Enter."
  },
  {
   "at": 10.45,
-  "end": 16.89,
+  "end": 11.3,
   "view": "agents",
-  "text": "Here's your crew. Every agent runs in its own sandbox, so nothing touches your machine unless you allow it."
+  "text": "Here's your crew."
+ },
+ {
+  "at": 11.6,
+  "end": 16.89,
+  "view": "sandboxes",
+  "text": "Every agent runs in its own sandbox, so nothing touches your machine unless you allow it.",
+  "target": "sandboxes",
+  "note": "Each row is an isolated container. Agents work only inside theirs."
  },
  {
   "at": 17.39,
   "end": 21.94,
   "view": "tracker",
-  "text": "The Board shows the work as tasks. A task is only done when its check passes."
+  "text": "The Board shows the work as tasks. A task is only done when its check passes.",
+  "target": "board",
+  "note": "Tasks move from left to right as agents work on them."
  },
  {
   "at": 22.44,
   "end": 28.84,
   "view": "policies",
-  "text": "Rules are checked on every tool call. Write them in plain language, and risky calls wait for your approval."
+  "text": "Rules are checked on every tool call. Write them in plain language, and risky calls wait for your approval.",
+  "target": "rules",
+  "note": "Each rule blocks a call, asks you first, or only warns."
  },
  {
   "at": 29.34,
   "end": 35.1,
   "view": "secrets",
-  "text": "The Vault keeps your keys encrypted. Agents only ever see stand-ins, never the real thing."
+  "text": "The Vault keeps your keys encrypted. Agents only ever see stand-ins, never the real thing.",
+  "target": "vault",
+  "note": "Keys you add are listed here, never their values."
  },
  {
   "at": 35.6,

@@ -178,7 +178,7 @@ export function Tracker() {
         <div className="stat"><div className="stat-label">{board.live ? "Cost" : "Cost today"}</div><div className="stat-value">{usd(tasks.reduce((s, t) => s + t.cost, 0))}</div><div className="stat-sub">{tasks.reduce((s, t) => s + t.minutes, 0)} agent minutes</div></div>
       </div>
 
-      <div className={`board ${dragging ? "is-dragging" : ""}`}>
+      <div className={`board ${dragging ? "is-dragging" : ""}`} data-tour="board">
         {COLUMNS.map((c) => {
           const items = visible.filter((t) => t.status === c.id);
           return (

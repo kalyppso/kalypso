@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { crewFor, emptyProfile, firstTask, memoryFor, pickModels, rulesFor, suggestCaps } from "./onboarding";
+import type { Skill } from "./bindings/Skill";
+import {
+  MARK_KEY, PROFILE_KEY, crewFor, emptyProfile, firstTask, markInterview, memoryFor, opensInterview, pickModels, rulesFor, skillsFor, suggestCaps,
+} from "./onboarding";
 
 describe("onboarding plan", () => {
   it("always proposes at least one agent, at most three", () => {
@@ -33,5 +36,50 @@ describe("onboarding plan", () => {
     expect(firstTask({ ...p, code: "local", repos: ["~/code"] })).not.toContain("~/code");
     expect(memoryFor(p)).toContain("acme/web");
     expect(memoryFor(emptyProfile())).toBeNull();
+  });
+
+  it("gives each agent the installed skills that suit it", () => {
+    const skill = (name: string, description: string, scope = "chosen", enabled = true): Skill =>
+      ({ id: name, ns: "work", name, description, content: "", source: "", scope, agents: [], enabled, updated_at: "" });
+    const installed = [
+      skill("code-review", "Review a pull request and list what to fix."),
+      skill("docker-compose", "Write and debug compose files."),
+      skill("write-docs", "Keep the docs and README up to date."),
+      skill("for-everyone", "Review anything.", "all"),
+      skill("switched-off", "Review code.", "chosen", false),
+    ];
+    const [coder, reviewer] = crewFor({ ...emptyProfile(), work: ["Web app"] });
+    expect(skillsFor(reviewer, installed).map((s) => s.name)).toEqual(["code-review"]);
+    // "debug" matches the compose skill for the coder; "docs" doesn't match "docker".
+    expect(skillsFor(coder, installed).map((s) => s.name)).toEqual(["docker-compose"]);
+    const [writer] = crewFor({ ...emptyProfile(), role: "Writer" });
+    expect(skillsFor(writer, installed).map((s) => s.name)).toEqual(["write-docs"]);
+    expect(skillsFor(crewFor(emptyProfile())[0], installed)).toEqual([]);
+    expect(skillsFor(reviewer, [])).toEqual([]);
+  });
+});
+
+describe("skipping the interview", () => {
+  it("creates nothing and leaves a working, empty app that doesn't ask again", async () => {
+    // A fake backend that records every call: skipping may only mark the interview.
+    const settings = new Map<string, unknown>();
+    const calls: string[] = [];
+    const api = new Proxy({} as Record<string, (...a: unknown[]) => Promise<unknown>>, {
+      get: (_, name: string) => async (...args: unknown[]) => {
+        calls.push(name);
+        if (name === "settingsSet") settings.set(args[0] as string, args[1]);
+        if (name === "settingsGet") return settings.get(args[0] as string) ?? null;
+        return [];
+      },
+    });
+    expect(opensInterview(await api.settingsGet(MARK_KEY), await api.settingsGet("setup"))).toBe(true);
+    calls.length = 0;
+    await markInterview(api as never, "skipped");
+    expect(calls).toEqual(["settingsSet"]);
+    expect([...settings]).toEqual([[MARK_KEY, "skipped"]]);
+    // Next launch goes on to the tour offer, with no profile saved: the tour still ends on a task.
+    expect(opensInterview(await api.settingsGet(MARK_KEY), await api.settingsGet("setup"))).toBe(false);
+    expect(await api.settingsGet(PROFILE_KEY)).toBeNull();
+    expect(firstTask(null)).toMatch(/workspace/);
   });
 });

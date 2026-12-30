@@ -177,7 +177,7 @@ export function Policies() {
         </div>
       )}
 
-      <div className="card flush" style={{ marginBottom: 24 }}>
+      <div className="card flush" style={{ marginBottom: 24 }} data-tour="rules">
         {rows.map((p) => {
           const open = expanded === p.id;
           return (

@@ -872,6 +872,7 @@ export function Composer({ onSend, placeholder, blocked, autoFocus, value, onVal
       )}
       <div
         className={`cv-composer ${blocked ? "blocked" : ""} ${large ? "large" : ""} ${dragging ? "dragging" : ""}`}
+        data-tour="ask"
         onDragOver={attach && !blocked ? (e) => { e.preventDefault(); setDragging(true); } : undefined}
         onDragLeave={() => setDragging(false)}
         onDrop={attach && !blocked ? (e) => { e.preventDefault(); setDragging(false); addFiles(e.dataTransfer.files); } : undefined}
