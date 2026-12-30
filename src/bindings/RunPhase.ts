@@ -5,4 +5,8 @@ export type RunPhase = { id: string, role: string, gate: string,
 /**
  * The tasks of its latest pass, a review gate's check last.
  */
-tasks: Array<Task>, };
+tasks: Array<Task>, 
+/**
+ * The user skipped its latest pass.
+ */
+skipped: boolean, };

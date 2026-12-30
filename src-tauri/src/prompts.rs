@@ -16,7 +16,7 @@ use crate::store::Db;
 use crate::vault::new_id;
 
 const KINDS: &[&str] = &["instruction", "persona"];
-const MAX_PROMPT: usize = 20_000;
+pub(crate) const MAX_PROMPT: usize = 20_000;
 
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
 #[ts(export)]

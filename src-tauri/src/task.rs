@@ -1049,16 +1049,21 @@ impl Board {
     /// Stop a whole plan: every step not finished is cancelled, and agents working on one stop.
     pub async fn stop_plan(&self, ns: &str, plan_id: &str, by: &str) -> Result<u32> {
         let p = plan(&self.db, ns, plan_id)?;
-        let mut stopped = 0;
-        for t in p.tasks.iter().filter(|t| matches!(t.status.as_str(), "queued" | "running")) {
+        let live: Vec<Task> = p.tasks.into_iter().filter(|t| matches!(t.status.as_str(), "queued" | "running")).collect();
+        self.cancel_tasks(ns, &live, by).await?;
+        Ok(live.len() as u32)
+    }
+
+    /// Cancel these tasks (finished ones stay as they are), stopping the agents still on them.
+    pub async fn cancel_tasks(&self, ns: &str, tasks: &[Task], by: &str) -> Result<()> {
+        for t in tasks {
             cancel(&self.db, ns, &t.id, by)?;
             if t.status == "running" {
-                let _ = self.sup.stop(ns, &t.agent_id, &format!("plan stopped by {by}")).await;
+                let _ = self.sup.stop(ns, &t.agent_id, &format!("stopped by {by}")).await;
             }
-            stopped += 1;
         }
         self.changed(ns);
-        Ok(stopped)
+        Ok(())
     }
 
     /// After a pump: if a task ended, give the tasks that may have been waiting on it a look.
