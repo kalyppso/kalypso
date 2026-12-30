@@ -1,5 +1,5 @@
 //! Model prices in layers: hand-checked Claude prices (`pricing.default.toml`), every
-//! other provider's chat models generated from LiteLLM's public price list
+//! other provider's chat and embedding models generated from LiteLLM's public price list
 //! (`pricing.providers.toml`, see `tools/gen-prices.py`) and refreshed from that list once a day
 //! (`prices.json`), and the user's `pricing.toml` in the
 //! app data folder on top. The user's file is created from the Claude defaults on first run and
@@ -111,7 +111,7 @@ impl Table {
         t
     }
 
-    /// Chat models of the providers KALYPSO supports, from LiteLLM's list. The same rules as
+    /// Chat and embedding models of the providers KALYPSO supports, from LiteLLM's list. The same rules as
     /// `tools/gen-prices.py`, which makes the built-in one.
     fn from_litellm(list: &serde_json::Value) -> Result<Self, String> {
         let list = list.as_object().ok_or("the price list isn't an object")?;
@@ -121,7 +121,7 @@ impl Table {
                 let text = |k: &str| v.get(k).and_then(|x| x.as_str());
                 let name = key.strip_prefix(prefix).unwrap_or(key);
                 if text("litellm_provider") != Some(provider)
-                    || text("mode") != Some("chat")
+                    || !matches!(text("mode"), Some("chat" | "embedding"))
                     || key.starts_with("ft:")
                     || name.starts_with("claude")
                     // `prefix*` is the price files' own pattern, never a model.
@@ -132,7 +132,9 @@ impl Table {
                 }
                 // $ per token there, $ per million here.
                 let rate = |k: &str| v.get(k).and_then(|x| x.as_f64()).map(|x| x * 1e6).filter(|x| (0.0..=MAX_PRICE).contains(x));
-                let (Some(input), Some(output)) = (rate("input_cost_per_token"), rate("output_cost_per_token")) else { continue };
+                // Embeddings make no output tokens, and some entries leave the price out.
+                let output = rate("output_cost_per_token").or((text("mode") == Some("embedding")).then_some(0.0));
+                let (Some(input), Some(output)) = (rate("input_cost_per_token"), output) else { continue };
                 // A rate too good to be true is left out, and the plain input price counts.
                 let cached = |k: &str| rate(k).filter(|x| *x > 0.0 && *x >= input * MIN_CACHE_SHARE).or(Some(input));
                 let long = rate("input_cost_per_token_above_200k_tokens").zip(rate("output_cost_per_token_above_200k_tokens"));
@@ -327,7 +329,9 @@ mod tests {
     #[test]
     fn other_providers_are_priced_and_the_users_file_wins() {
         let t = Table::builtin();
-        for m in ["gpt-5", "deepseek-chat", "gemini-2.5-pro", "grok-4.20"] {
+        for m in
+            ["gpt-5", "deepseek-chat", "gemini-2.5-pro", "grok-4.20", "text-embedding-3-small", "mistral-embed", "gemini-embedding-001"]
+        {
             assert!(t.find(m).is_some(), "{m} has a built-in price");
         }
         // Cache reads come from the data, not the old 0.1 x input guess.
@@ -353,6 +357,7 @@ mod tests {
             "groq/endless": {"litellm_provider": "groq", "mode": "chat", "input_cost_per_token": 1e305, "output_cost_per_token": 1e305},
             "groq/*": {"litellm_provider": "groq", "mode": "chat", "input_cost_per_token": 1e-12, "output_cost_per_token": 1e-12},
             "deepseek-chat": {"litellm_provider": "deepseek", "mode": "chat", "input_cost_per_token": 1e-12, "output_cost_per_token": 1e-12},
+            "mistral/new-embed": {"litellm_provider": "mistral", "mode": "embedding", "input_cost_per_token": 2e-7},
             "whisper-1": {"litellm_provider": "openai", "mode": "audio_transcription", "input_cost_per_token": 1.0, "output_cost_per_token": 1.0},
             "azure/x": {"litellm_provider": "azure", "mode": "chat", "input_cost_per_token": 1.0, "output_cost_per_token": 1.0},
         });
@@ -366,6 +371,7 @@ mod tests {
     fn a_downloaded_list_updates_other_providers_only() {
         let fetched = Table::from_litellm(&list()).unwrap();
         assert!(["whisper-1", "azure/x", "x", "claude-opus-5-5"].iter().all(|m| !fetched.models.contains_key(*m)));
+        assert_eq!(fetched.find("new-embed").map(|p| p.output), Some(0.0), "embeddings have no output price");
         let t = Table::builtin_with(fetched);
         let new = t.find("new-flash").unwrap();
         assert!((new.input - 0.3).abs() < 1e-9 && (new.cache_read.unwrap() - 0.075).abs() < 1e-9);

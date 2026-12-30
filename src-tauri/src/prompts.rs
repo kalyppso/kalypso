@@ -184,6 +184,9 @@ pub struct ChatSettings {
     /// What the master agent may do to KALYPSO's setup with `kx` (#146): "full", "read" (look,
     /// never change) or "off". Its crew and plans don't depend on this.
     pub manage: String,
+    /// What finds memories by meaning (#129): "" for the local model, or a provider's embedding
+    /// model as `provider/model`, called through the gateway with this namespace's key.
+    pub embeddings: String,
 }
 
 impl Default for ChatSettings {
@@ -195,6 +198,7 @@ impl Default for ChatSettings {
             memory: true,
             stop_crew: true,
             manage: "full".into(),
+            embeddings: String::new(),
         }
     }
 }
@@ -214,10 +218,17 @@ pub fn set_chat_settings(db: &Db, ns: &str, s: ChatSettings) -> Result<ChatSetti
     if !["full", "read", "off"].contains(&s.manage.as_str()) {
         return Err(KalypsoError::Invalid(format!("unknown management setting {}", s.manage)));
     }
+    let e = s.embeddings.trim();
+    if !e.is_empty() && !e.split_once('/').is_some_and(|(p, m)| !p.is_empty() && p != "anthropic" && !m.trim().is_empty()) {
+        return Err(KalypsoError::Invalid(format!("pick an embedding model as provider/model, not {e}")));
+    }
+    if let Some((p, _)) = e.split_once('/') {
+        crate::providers::check_id(p)?;
+    }
     if s.instructions.len() > MAX_PROMPT {
         return Err(KalypsoError::Invalid(format!("instructions are at most {MAX_PROMPT} characters")));
     }
-    let s = ChatSettings { instructions: s.instructions.trim().to_string(), ..s };
+    let s = ChatSettings { instructions: s.instructions.trim().to_string(), embeddings: e.to_string(), ..s };
     db.set_setting(&settings_key(ns), &serde_json::to_value(&s).map_err(|e| KalypsoError::Invalid(e.to_string()))?)?;
     Ok(s)
 }
@@ -405,6 +416,7 @@ mod tests {
                 memory: true,
                 stop_crew: true,
                 manage: "full".into(),
+                embeddings: String::new(),
             },
         )
         .unwrap();
@@ -430,5 +442,10 @@ mod tests {
         assert!(!compose(&db, &master).unwrap().contains("acme/platform"));
         assert!(!compose(&db, &worker).unwrap().contains("Memory:"));
         assert!(set_chat_settings(&db, "work", ChatSettings { style: "loud".into(), ..Default::default() }).is_err());
+        for bad in ["text-embedding-3-small", "anthropic/x", "openai/ ", "OpenAI/x", "foo bar/x"] {
+            assert!(set_chat_settings(&db, "work", ChatSettings { embeddings: bad.into(), ..Default::default() }).is_err(), "{bad}");
+        }
+        let s = ChatSettings { embeddings: " openai/text-embedding-3-small ".into(), ..Default::default() };
+        assert_eq!(set_chat_settings(&db, "work", s).unwrap().embeddings, "openai/text-embedding-3-small");
     }
 }

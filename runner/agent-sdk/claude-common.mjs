@@ -7,6 +7,8 @@ import http from "node:http";
 import net from "node:net";
 import path from "node:path";
 
+import { projectInstructions } from "./session.mjs";
+
 /** Translate a Claude tool call into the policy engine's terms: all of it, so rules see what runs. */
 export function toolCall(name, input = {}) {
   const s = (v) => (typeof v === "string" ? v : undefined);
@@ -86,6 +88,8 @@ export function instructions(env = process.env) {
     "Never answer with a bare refusal. If you can't or shouldn't do something, say why in one sentence and what you can do instead, then keep helping: one thing you decline doesn't change how you answer anything else.",
     ...(repoNotes || []),
     role && `Your role: ${role}`,
+    // Claude Code reads CLAUDE.md from its working directory itself; AGENTS.md comes from here.
+    projectInstructions(workDir, false),
   ]
     .filter(Boolean)
     .join("\n");

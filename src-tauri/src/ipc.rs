@@ -828,7 +828,8 @@ pub async fn channel_test(s: Core<'_>, ns: String, id: String) -> Result<()> {
 }
 
 /// Memories for the Memory page (#129): all of them, narrowed by scope, agent or a search.
-#[tauri::command]
+// Async: with a provider embedding model, a search makes a network call.
+#[tauri::command(async)]
 pub fn memory_list(
     s: Core<'_>,
     ns: String,
@@ -849,7 +850,8 @@ pub fn memory_list(
 }
 
 /// A memory you add, shared by every agent in the namespace.
-#[tauri::command]
+// Async: with a provider embedding model, a search makes a network call.
+#[tauri::command(async)]
 pub fn memory_add(s: Core<'_>, ns: String, text: String, about: Option<String>) -> Result<crate::memory::Memory> {
     ensure_ns(&s, &ns)?;
     Ok(crate::memory::remember(&s.db, &ns, None, &text, about.as_deref(), false)?.memory)

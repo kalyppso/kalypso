@@ -5,7 +5,7 @@ import { checkForUpdates } from "../components/UpdateNotice";
 import { openSetup } from "./Setup";
 import { openOnboarding } from "./Onboarding";
 import { useCallback, useEffect, useState } from "react";
-import { api, errorMessage, isLive } from "../backend";
+import { api, errorMessage, isLive, useBudgetOverview } from "../backend";
 import type { AuditEntry } from "../bindings/AuditEntry";
 import { Check, Cpu, Database, Palette, RefreshCw, ScrollText, SlidersHorizontal, User } from "lucide-react";
 import { ProvidersSection, modelLabel, useModelChoices, useProviders } from "../components/Providers";
@@ -116,6 +116,52 @@ function JudgeSetting() {
   );
 }
 
+/** What finds memories by meaning (#129): the local model, or a provider's embedding model. */
+function EmbeddingSetting() {
+  const { state } = useStore();
+  const toast = useToast();
+  const [current, setCurrent] = useState<string | null>(null);
+  const [lists, setLists] = useState<Record<string, string[]>>({});
+  const { connected } = useProviders();
+  const ids = connected.filter((p) => p.id !== "anthropic").map((p) => p.id);
+  useEffect(() => { setCurrent(null); api.chatSettingsGet(state.ns).then((s) => setCurrent(s.embeddings)).catch(() => {}); }, [state.ns]);
+  useEffect(() => {
+    let live = true;
+    for (const id of ids) api.providerModels(state.ns, id).then((ms) => live && setLists((l) => ({ ...l, [id]: ms.filter((m) => /embed/i.test(m)) }))).catch(() => {});
+    return () => { live = false; };
+  }, [state.ns, ids.join(",")]);
+  const listed = Object.entries(lists).some(([p, ms]) => ms.some((m) => `${p}/${m}` === current));
+  const [prices, setPrices] = useState<string[] | null>(null);
+  useEffect(() => { api.pricingModels().then(setPrices).catch(() => {}); }, []);
+  const { overview } = useBudgetOverview(state.ns);
+  const model = current?.split("/").slice(1).join("/") ?? "";
+  // The same match as the gateway's price lookup: an exact name or a `prefix*` entry.
+  const priced = !prices || prices.some((p) => p === model || (p.endsWith("*") && model.startsWith(p.slice(0, -1))));
+  const refused = !!model && !priced && !!overview?.budget.block_unpriced && overview.budget.monthly_limit > 0;
+  const pick = async (model: string) => {
+    try {
+      const s = await api.chatSettingsGet(state.ns);
+      setCurrent((await api.chatSettingsSet(state.ns, { ...s, embeddings: model })).embeddings);
+      toast(model ? "Memories are embedded again with this model on the next search" : "Back to the model on this computer");
+    } catch (e) {
+      toast(errorMessage(e), "err");
+    }
+  };
+  return (
+    <Setting title="Memory recall model" desc={`What finds memories by meaning in ${state.ns}. The default runs on this computer, offline. A provider's model uses your key for that provider, counts toward this namespace's budget, and receives the text of every memory in this namespace.${refused ? ` ${model} has no known price and this namespace refuses unpriced models, so recall uses keywords only. Add its price to pricing.toml, or allow unpriced models on the Spend page.` : ""}`}>
+      <select className="select" value={current ?? ""} disabled={current === null} onChange={(e) => pick(e.target.value)} style={{ width: 200 }} aria-label="Memory recall model">
+        <option value="">On this computer</option>
+        {current && !listed && <option value={current}>{current}</option>}
+        {connected.filter((p) => lists[p.id]?.length).map((p) => (
+          <optgroup key={p.id} label={p.name}>
+            {lists[p.id].map((m) => <option key={m} value={`${p.id}/${m}`}>{m}</option>)}
+          </optgroup>
+        ))}
+      </select>
+    </Setting>
+  );
+}
+
 /** The judge's model also looks at calls the rules let through, and can only ask you first (#132). */
 function SecondOpinionSetting() {
   const { state } = useStore();
@@ -185,6 +231,7 @@ function Preferences() {
         </Setting>
         {live && <JudgeSetting />}
         {live && <SecondOpinionSetting />}
+        {live && <EmbeddingSetting />}
         <Setting title="Refresh model prices" desc="Once a day, download LiteLLM's public price list from GitHub, so new models count toward budgets. Your pricing.toml still wins.">
           <Toggle on={p.refreshPrices} onChange={(v) => set({ refreshPrices: v })} label="Refresh model prices" />
         </Setting>

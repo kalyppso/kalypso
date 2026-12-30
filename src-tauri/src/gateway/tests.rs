@@ -1887,3 +1887,101 @@ async fn proofs_are_for_milestones_so_an_agent_without_a_task_gets_none() {
     assert_eq!(post().await.unwrap().status(), 200);
     assert_eq!(crate::proofs::list(&e.db, "work", 5).unwrap()[0].task_id, "t1");
 }
+
+type Embeds = Arc<Mutex<Vec<(String, serde_json::Value)>>>;
+
+/// A fake `/embeddings`: words about shipping point one way, about databases another.
+async fn fake_embeddings(
+    State(seen): State<Embeds>,
+    headers: axum::http::HeaderMap,
+    axum::Json(b): axum::Json<serde_json::Value>,
+) -> Response {
+    let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+    seen.lock().unwrap().push((auth, b.clone()));
+    let boom = b["input"].as_array().unwrap().iter().any(|t| t.as_str().unwrap().contains("boom"));
+    if b["model"] == "broken" || boom {
+        return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(serde_json::json!({"error": {"message": "down"}}))).into_response();
+    }
+    let texts: Vec<String> = b["input"].as_array().unwrap().iter().map(|t| t.as_str().unwrap().to_lowercase()).collect();
+    let count = |t: &str, ws: &[&str]| ws.iter().filter(|w| t.contains(*w)).count() as f32;
+    let data: Vec<serde_json::Value> = texts
+        .iter()
+        .enumerate()
+        .map(|(i, t)| serde_json::json!({"index": i, "embedding": [count(t, &["ship", "release", "deploy"]), count(t, &["postgres", "database"]), 0.1]}))
+        .collect();
+    axum::Json(serde_json::json!({"data": data, "model": b["model"], "usage": {"prompt_tokens": 1000 * texts.len(), "total_tokens": 1000 * texts.len()}}))
+        .into_response()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_can_embed_memories_through_the_gateway() {
+    let db = Arc::new(Db::open_in_memory().unwrap());
+    db.with(|c| Ok(c.execute_batch("INSERT INTO namespaces (id, name) VALUES ('work','work');")?)).unwrap();
+    let vault = Arc::new(Vault::ephemeral());
+    vault.create_ns_key(&db, "work").unwrap();
+    let seen: Embeds = Default::default();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    vault.set(&db, "work", "OPENAI_BASE_URL", &format!("http://{}/v1", l.local_addr().unwrap()), "gateway").unwrap();
+    vault.set(&db, "work", "OPENAI_API_KEY", "sk-openai", "gateway").unwrap();
+    let app = axum::Router::new().route("/v1/embeddings", post(fake_embeddings)).with_state(seen.clone());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let _gw = Gateway::new(db.clone(), vault.clone(), Pricing::builtin());
+    let pick = |model: &str| {
+        let s = crate::prompts::ChatSettings { embeddings: model.into(), ..Default::default() };
+        crate::prompts::set_chat_settings(&db, "work", s).unwrap();
+    };
+    let models = || -> Vec<Option<String>> {
+        db.with(|c| Ok(c.prepare("SELECT embedding_model FROM memories")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?))
+            .unwrap()
+    };
+    use crate::memory::{recall, remember, Viewer};
+
+    pick("openai/text-embedding-3-small");
+    remember(&db, "work", None, "Releases go through the tag workflow.", None, false).unwrap();
+    remember(&db, "work", None, "Postgres is the database.", None, false).unwrap();
+    let hits = recall(&db, "work", Viewer::User, "how do we ship", 5).unwrap();
+    assert_eq!(hits.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["Releases go through the tag workflow."], "no shared word");
+    assert!(models().iter().all(|m| m.as_deref() == Some("openai/text-embedding-3-small")));
+    {
+        let seen = seen.lock().unwrap();
+        assert!(seen.iter().all(|(auth, b)| auth == "Bearer sk-openai" && b["model"] == "text-embedding-3-small"));
+    }
+    let metered: i64 = db
+        .with(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM usage_events WHERE source = 'memory' AND provider = 'openai' AND input_tokens > 0 AND cost_micros > 0",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert!(metered >= 3, "{metered}");
+
+    // Another model: every vector is made again with it before the next search.
+    pick("openai/text-embedding-3-large");
+    assert_eq!(recall(&db, "work", Viewer::User, "postgres", 5).unwrap()[0].text, "Postgres is the database.");
+    assert!(models().iter().all(|m| m.as_deref() == Some("openai/text-embedding-3-large")));
+
+    // A batch that fails keeps the ones before it, and only the rest is sent again.
+    db.with(|c| {
+        for i in 0..=100 {
+            let text = if i == 100 { "boom".to_string() } else { format!("filler {i}") };
+            c.execute(
+                "INSERT INTO memories (id, ns, text, source, scope) VALUES (?1, 'work', ?2, 'you', 'namespace')",
+                (format!("f{i}"), text),
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    pick("openai/flaky");
+    assert_eq!(recall(&db, "work", Viewer::User, "how do we ship", 5).unwrap()[0].text, "Releases go through the tag workflow.");
+    assert_eq!(models().iter().filter(|m| m.as_deref() == Some("openai/flaky")).count(), 96);
+    recall(&db, "work", Viewer::User, "how do we ship", 5).unwrap();
+    assert_eq!(seen.lock().unwrap().last().unwrap().1["input"].as_array().unwrap().len(), 7);
+
+    // A provider that fails leaves recall to keywords.
+    pick("openai/broken");
+    assert_eq!(recall(&db, "work", Viewer::User, "tag workflow", 5).unwrap().len(), 1);
+    assert!(recall(&db, "work", Viewer::User, "how do we ship", 5).unwrap().is_empty());
+}

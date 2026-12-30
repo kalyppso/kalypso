@@ -48,7 +48,7 @@ export function useChatPrefs(): [ChatPrefs, (p: Partial<ChatPrefs>) => void] {
 // ---------- The settings window ----------
 
 type Tab = "instructions" | "memory" | "preferences";
-const DEFAULTS: Settings = { instructions: "", style: "balanced", stop_when_done: true, memory: true, stop_crew: true, manage: "full" };
+const DEFAULTS: Settings = { instructions: "", style: "balanced", stop_when_done: true, memory: true, stop_crew: true, manage: "full", embeddings: "" };
 
 export function ChatSettingsModal({ master, onClose }: { master: Agent | undefined; onClose: () => void }) {
   const { state, dispatch } = useStore();
