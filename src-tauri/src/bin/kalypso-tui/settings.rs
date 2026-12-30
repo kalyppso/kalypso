@@ -123,6 +123,18 @@ pub fn rows(app: &crate::App) -> Vec<Row> {
         row("memory", "kalypso's memory", yes(chat.memory), Change::Flip),
         row("stop_when_done", "Stop agents when their work is done", yes(chat.stop_when_done), Change::Flip),
         row("stop_crew", "Stopping kalypso stops its crew", yes(chat.stop_crew), Change::Flip),
+        row(
+            "embeddings",
+            "Memory recall model",
+            if chat.embeddings.is_empty() { crate::LOCAL_EMBED.into() } else { chat.embeddings.clone() },
+            Change::Pick("embeddings"),
+        ),
+        row(
+            "decisions",
+            "Quick decisions (the judge's model sizes tasks, spots stuck agents)",
+            yes(ipc::decisions_enabled(Core(st), app.ns.clone()).unwrap_or(true)),
+            Change::Flip,
+        ),
         row("budget", "Monthly budget", if limit > 0 { money(limit) } else { "no limit".into() }, Change::Budget),
         row("ns", "Namespace", app.ns.clone(), Change::Pick("ns")),
     ]
@@ -160,6 +172,10 @@ pub fn apply(app: &mut crate::App, key: &str) -> Result<(), String> {
             let patch = kalypso_lib::agent::AgentPatch { effort: Some(to), ..Default::default() };
             let (st2, ns2) = (st.clone(), ns.clone());
             tokio::spawn(async move { ipc::agent_update(Core(&st2), ns2, m.id, patch).await });
+        }
+        "decisions" => {
+            let now = ipc::decisions_enabled(Core(&st), ns.clone()).map_err(|e| e.to_string())?;
+            ipc::decisions_enabled_set(Core(&st), ns, !now).map_err(|e| e.to_string())?;
         }
         "style" | "manage" | "memory" | "stop_when_done" | "stop_crew" => {
             let mut c = ipc::chat_settings_get(Core(&st), ns.clone()).map_err(|e| e.to_string())?;

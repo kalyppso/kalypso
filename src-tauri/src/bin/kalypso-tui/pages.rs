@@ -43,6 +43,12 @@ pub enum Out {
         id: String,
         start: bool,
     },
+    /// Fork this agent: pick the message its conversation ends with, then a cap.
+    Fork(String),
+    /// Show a fork's and its parent's conversations since the fork.
+    Compare(String),
+    /// Pick a playbook to run for this request (a Board task).
+    RunFor(String),
 }
 
 pub enum Op {
@@ -70,6 +76,19 @@ pub enum Op {
         request: String,
     },
     PlaybookStop {
+        id: String,
+    },
+    PlaybookSkip {
+        id: String,
+    },
+    /// Fork `agent` at a user message (its seq; all of it when None), with a monthly cap in micro-dollars.
+    Fork {
+        agent: String,
+        at: Option<i64>,
+        budget: Option<i64>,
+    },
+    /// A fork takes its parent's place.
+    Promote {
         id: String,
     },
     ProviderKey {
@@ -138,6 +157,11 @@ pub enum Ask {
         name: String,
     },
     Budget,
+    /// A fork's own monthly cap in dollars (optional).
+    ForkCap {
+        agent: String,
+        at: Option<i64>,
+    },
     /// A secret's name, then its value.
     SecretName,
     SecretValue {
@@ -169,6 +193,8 @@ pub struct Crew {
     sel: usize,
     recent: Vec<(String, String)>,
     recent_for: String,
+    /// The fork `P` was pressed on once; a second `P` promotes it.
+    armed: Option<String>,
 }
 
 impl Crew {
@@ -208,10 +234,24 @@ impl Crew {
 
     pub fn key(&mut self, k: &KeyEvent, st: &AppState, ns: &str) -> Out {
         if up_down(k, &mut self.sel, self.agents.len()) {
+            self.armed = None;
             let _ = self.load_recent(st, ns);
             return Out::None;
         }
         let Some(a) = self.agents.get(self.sel) else { return Out::None };
+        if k.code == KeyCode::Char('P') {
+            if a.forked_from.is_none() {
+                return Out::Toast(format!("{} isn't a fork; P promotes a fork over its parent", a.name));
+            }
+            let id = a.id.clone();
+            if self.armed.as_deref() == Some(id.as_str()) {
+                self.armed = None;
+                return Out::Op(Op::Promote { id });
+            }
+            let name = a.name.clone();
+            self.armed = Some(id);
+            return Out::Toast(format!("P again: {name} takes its parent's place; the parent is stopped and kept as -archived"));
+        }
         let live = matches!(a.status.as_str(), "running" | "starting" | "restarting");
         let action = match k.code {
             KeyCode::Char('s') if live => "stop",
@@ -220,6 +260,8 @@ impl Crew {
             KeyCode::Char('p') if live => "pause",
             KeyCode::Char('t') if !a.master => return Out::Ask(Ask::NewTask { agent: a.id.clone() }),
             KeyCode::Char('m') => return Out::AgentModel(a.id.clone()),
+            KeyCode::Char('f') if !a.master => return Out::Fork(a.id.clone()),
+            KeyCode::Char('v') if a.forked_from.is_some() => return Out::Compare(a.id.clone()),
             KeyCode::Enter | KeyCode::Char('c') if !a.master => return Out::ChatWith(a.id.clone()),
             KeyCode::Char('r') => "restart",
             _ => return Out::None,
@@ -330,6 +372,12 @@ impl Board {
                     return Out::Ask(Ask::SendBack { id: t.id.clone() });
                 }
             }
+            KeyCode::Char('p') => {
+                if let Some(t) = self.selected() {
+                    let request = if t.description.is_empty() { t.title.clone() } else { format!("{}: {}", t.title, t.description) };
+                    return Out::RunFor(request);
+                }
+            }
             _ => {
                 let len = self.column(self.col).len();
                 up_down(k, &mut self.row, len);
@@ -396,6 +444,9 @@ impl Board {
         if self.selected().is_some_and(|t| t.status == "review") {
             k.extend([("y", "approve"), ("x", "send back")]);
         }
+        if self.selected().is_some() {
+            k.push(("p", "run a playbook on it"));
+        }
         k
     }
 }
@@ -419,6 +470,8 @@ pub struct Playbooks {
     books: Vec<kalypso_lib::playbook::PlaybookInfo>,
     runs: Vec<kalypso_lib::playbook::PlaybookRun>,
     sel: usize,
+    /// The run `s` was pressed on once; a second `s` skips its phase.
+    armed: Option<String>,
 }
 
 impl Playbooks {
@@ -445,9 +498,22 @@ impl Playbooks {
 
     pub fn key(&mut self, k: &KeyEvent, st: &AppState, ns: &str) -> Out {
         if up_down(k, &mut self.sel, self.books.len()) {
+            self.armed = None;
             return Out::None;
         }
         let Some(b) = self.books.get(self.sel) else { return Out::None };
+        if k.code == KeyCode::Char('s') {
+            let Some(r) = self.runs.iter().find(|r| r.name == b.name && matches!(r.status.as_str(), "running" | "waiting")) else {
+                return Out::Toast("No run of it is going.".into());
+            };
+            if self.armed.as_deref() == Some(r.id.as_str()) {
+                self.armed = None;
+                return Out::Op(Op::PlaybookSkip { id: r.id.clone() });
+            }
+            let phase = r.phase.clone();
+            self.armed = Some(r.id.clone());
+            return Out::Toast(format!("s again to skip {phase}: its open tasks are left as they are"));
+        }
         match k.code {
             KeyCode::Enter | KeyCode::Char('r') if !b.error.is_empty() => {
                 Out::Toast(format!("{} can't run: {}", b.name, short(&b.error, 80)))
@@ -757,12 +823,30 @@ impl Sandboxes {
 pub struct Spend {
     overview: Option<kalypso_lib::budget::BudgetOverview>,
     summary: Option<kalypso_lib::gateway::UsageSummary>,
+    /// The five most expensive runs of the last 30 days.
+    costly: Vec<kalypso_lib::gateway::UsageRun>,
+    /// Over the last 30 days: (done, failed, what they cost in dollars).
+    ended: (usize, usize, f64),
 }
 
 impl Spend {
     pub fn load(&mut self, st: &AppState, ns: &str) -> Res<()> {
         self.overview = Some(ipc::budget_overview(Core(st), ns.into())?);
         self.summary = Some(ipc::usage_summary(Core(st), Some(ns.into()), Some(14))?);
+        self.costly = ipc::usage_runs(Core(st), ns.into(), Some(30), Some(true))?;
+        // Failed tasks count in: that money was spent getting work done. Times are UTC text.
+        let since = (chrono::Utc::now() - chrono::Duration::days(30)).format("%Y-%m-%d %H:%M:%S").to_string();
+        self.ended = (0, 0, 0.0);
+        for t in ipc::task_list(Core(st), ns.into())? {
+            if matches!(t.status.as_str(), "done" | "failed") && t.finished_at.as_deref().is_some_and(|f| f >= since.as_str()) {
+                if t.status == "done" {
+                    self.ended.0 += 1
+                } else {
+                    self.ended.1 += 1
+                }
+                self.ended.2 += t.cost_usd;
+            }
+        }
         Ok(())
     }
 
@@ -841,8 +925,34 @@ impl Spend {
                 Cell::from(Line::from(dim(format!("{} calls", g.totals.requests))).right_aligned()),
             ])
         });
-        let widths = [Constraint::Length(28), Constraint::Length(22), Constraint::Length(10), Constraint::Length(12)];
+        let [models, costly] = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).spacing(1).areas(models);
+        let widths = [Constraint::Min(16), Constraint::Length(22), Constraint::Length(10), Constraint::Length(12)];
         f.render_widget(Table::new(rows, widths).column_spacing(2).block(panel("By model", false)), models);
+
+        let (done, failed, spent) = self.ended;
+        let per_task = if done > 0 {
+            format!("${:.2} per done task, 30 days ({done} done, {failed} failed)", spent / done as f64)
+        } else {
+            "no task done in 30 days".into()
+        };
+        let rows = self.costly.iter().map(|r| {
+            let t = &r.totals;
+            let mut why = vec![format!("{} calls", t.requests), format!("context {}", tokens(r.context_max))];
+            if t.errors > 0 {
+                why.push(format!("{} retried", t.errors));
+            }
+            if r.loop_stops > 0 {
+                why.push(format!("{} loop stops", r.loop_stops));
+            }
+            Row::new(vec![
+                Cell::from(r.source.clone()),
+                Cell::from(Line::from(money(t.cost_micros)).right_aligned()),
+                Cell::from(dim(why.join(" · "))),
+            ])
+        });
+        let widths = [Constraint::Length(18), Constraint::Length(9), Constraint::Min(20)];
+        let title = format!("Most expensive · {per_task}");
+        f.render_widget(Table::new(rows, widths).column_spacing(2).block(panel(&title, false)), costly);
     }
 }
 

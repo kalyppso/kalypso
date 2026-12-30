@@ -38,8 +38,8 @@ use pricing::Pricing;
 
 pub mod agents;
 pub mod cleanup;
-pub mod embeddings;
 pub mod decisions;
+pub mod embeddings;
 pub mod git;
 pub mod kx;
 pub mod links;

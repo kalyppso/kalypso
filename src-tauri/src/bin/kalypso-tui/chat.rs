@@ -182,6 +182,15 @@ impl Chat {
                 "input" => message(&mut out, "you", th().accent2, text),
                 "text" | "result" => message(&mut out, self.with.as_deref().unwrap_or("kalypso"), th().accent, text),
                 "error" => message(&mut out, "error", th().red, text),
+                // The runner's notes: a stuck agent, a retry, a summary. Start-up lines stay quiet.
+                "status" => {
+                    let quiet = matches!(text.trim(), "started" | "resumed") || text.contains(" tools");
+                    let color = if quiet { th().faint } else { th().yellow };
+                    out.push(Line::from(vec![
+                        Span::styled("   ── ", Style::new().fg(th().faint)),
+                        Span::styled(text.clone(), Style::new().fg(color)),
+                    ]));
+                }
                 // Tool calls and the like: one quiet line each, and under a file write or edit
                 // the code it puts in place, coloured, with a diff for an edit.
                 _ => {

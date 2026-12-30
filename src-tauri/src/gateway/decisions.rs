@@ -84,6 +84,40 @@ pub fn set_enabled(db: &Db, ns: &str, on: bool) -> Result<()> {
     db.audit(Some(ns), "user", "decisions.enabled", if on { "on" } else { "off" })
 }
 
+/// A logged decision, for the terminal app's log.
+#[derive(Debug, Clone)]
+pub struct Logged {
+    pub ts: String,
+    pub source: String,
+    pub about: String,
+    /// "" when the reply was unclear.
+    pub answer: String,
+    pub confidence: Option<f64>,
+    pub model: String,
+    pub cost_micros: Option<i64>,
+}
+
+/// The namespace's latest decisions, newest first.
+pub fn recent(db: &Db, ns: &str, limit: u32) -> Result<Vec<Logged>> {
+    db.with(|c| {
+        let mut q = c.prepare(
+            "SELECT ts, source, about, answer, confidence, model, cost_micros FROM decisions WHERE ns = ?1 ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = q.query_map(rusqlite::params![ns, limit], |r| {
+            Ok(Logged {
+                ts: r.get(0)?,
+                source: r.get(1)?,
+                about: r.get(2)?,
+                answer: r.get(3)?,
+                confidence: r.get(4)?,
+                model: r.get(5)?,
+                cost_micros: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    })
+}
+
 /// The reply after any thinking.
 fn after_thinking(reply: &str) -> &str {
     reply.rsplit_once("</think>").map_or(reply, |(_, a)| a).trim()

@@ -177,6 +177,10 @@ struct App {
     namespaces: Vec<String>,
     /// The agent the model picker is choosing for.
     model_for: Option<String>,
+    /// The agent the `:fork` picker forks.
+    fork_of: Option<String>,
+    /// What a playbook started from the Board is asked to do.
+    prefill: Option<String>,
     /// A picker to open once the model lists being fetched are in.
     pick_after: Option<&'static str>,
     /// `g` pressed once: a second `g` goes to the top.
@@ -223,6 +227,8 @@ impl App {
             hist: 0,
             namespaces: Vec::new(),
             model_for: None,
+            fork_of: None,
+            prefill: None,
             pick_after: None,
             pending_g: false,
             csel: 0,
@@ -484,6 +490,7 @@ impl App {
                     Ask::SecretName => "The secret's name, like GITHUB_TOKEN".to_string(),
                     Ask::SecretValue { name } => format!("{name}: paste its value (encrypted, never shown again)"),
                     Ask::Budget => "Monthly budget in dollars (0 for no limit)".to_string(),
+                    Ask::ForkCap { .. } => "The fork's own monthly cap in dollars (enter for none)".to_string(),
                 };
                 // A key shows as dots.
                 let text = if matches!(ask, Ask::ProviderKey { .. } | Ask::SecretValue { .. }) {
@@ -633,9 +640,12 @@ impl App {
                 ("p", "pause"),
                 ("t", "task"),
                 ("m", "model"),
+                ("f", "fork"),
+                ("v", "compare fork"),
+                ("P P", "promote fork"),
             ],
             2 => self.board.hints(),
-            3 => vec![("j/k", "pick"), ("enter", "run"), ("y", "approve"), ("x", "stop")],
+            3 => vec![("j/k", "pick"), ("enter", "run"), ("y", "approve"), ("x", "stop"), ("s s", "skip phase")],
             4 => vec![("j/k", "pick"), ("y/n", "approve/deny"), ("m", "read")],
             5 => self.boxes.hints(),
             PROOFS => vec![("j/k", "pick"), ("enter", "open"), ("h", "up"), ("J/K", "scroll"), ("f", "full width"), ("a", "older")],
@@ -1121,6 +1131,7 @@ fn overlay_key(app: &mut App, overlay: Overlay, k: KeyEvent, tx: &mpsc::Unbounde
                 KeyCode::Enter => {
                     let Some(row) = rows.get(sel) else { return app.overlay = Some(Overlay::Settings(filter, sel)) };
                     match row.change {
+                        settings::Change::Pick("embeddings") => return pick_model(app, "embeddings", tx),
                         settings::Change::Pick(cmd) => return pick(app, cmd),
                         settings::Change::Budget => return app.overlay = Some(Overlay::Prompt(Ask::Budget, String::new())),
                         _ => {
@@ -1187,13 +1198,27 @@ fn overlay_key(app: &mut App, overlay: Overlay, k: KeyEvent, tx: &mpsc::Unbounde
                 let verify = Some(text.trim().to_string()).filter(|v| !v.is_empty());
                 spawn_op(app, Op::TaskCreate { agent, title, verify }, tx);
             }
+            KeyCode::Enter if matches!(ask, Ask::ForkCap { .. }) => {
+                let Ask::ForkCap { agent, at } = ask else { unreachable!() };
+                let typed = text.trim().trim_start_matches('$');
+                let budget = match typed.parse::<f64>() {
+                    _ if typed.is_empty() => None,
+                    Ok(d) if d > 0.0 => Some((d * 1_000_000.0).round() as i64),
+                    _ => {
+                        app.toast("Type a cap in dollars, more than 0, or leave it empty.".into(), true);
+                        app.overlay = Some(Overlay::Prompt(Ask::ForkCap { agent, at }, text));
+                        return;
+                    }
+                };
+                spawn_op(app, Op::Fork { agent, at, budget }, tx);
+            }
             KeyCode::Enter if !text.trim().is_empty() => {
                 let op = match ask {
                     Ask::NewTask { agent } => {
                         app.overlay = Some(Overlay::Prompt(Ask::TaskCheck { agent, title: text }, String::new()));
                         return;
                     }
-                    Ask::TaskCheck { .. } => unreachable!("handled above"),
+                    Ask::TaskCheck { .. } | Ask::ForkCap { .. } => unreachable!("handled above"),
                     Ask::SendBack { id } => Op::TaskReview { id, approve: false, note: text },
                     Ask::RunPlaybook { source, name } => Op::PlaybookStart { source, name, request: text },
                     Ask::ProviderKey { id, .. } => Op::ProviderKey { id, key: text.trim().to_string() },
@@ -1428,10 +1453,41 @@ fn pick(app: &mut App, cmd: &str) {
             let names = std::iter::once("kalypso".to_string()).chain(agents.into_iter().filter(|a| !a.master).map(|a| a.name)).collect();
             ("talk", names, app.chat.with.clone().unwrap_or_else(|| "kalypso".into()))
         }
+        "embeddings" => {
+            let mut items: Vec<String> = app
+                .models
+                .models
+                .iter()
+                .filter(|(p, _)| p.as_str() != "anthropic")
+                .flat_map(|(p, ms)| ms.iter().filter(|m| m.to_lowercase().contains("embed")).map(move |m| format!("{p}/{m}")))
+                .collect();
+            items.sort();
+            items.insert(0, LOCAL_EMBED.into());
+            let now = ipc::chat_settings_get(Core(&app.state), app.ns.clone()).map(|c| c.embeddings).unwrap_or_default();
+            if !now.is_empty() && !items.contains(&now) {
+                items.push(now.clone());
+            }
+            ("embeddings", items, if now.is_empty() { LOCAL_EMBED.into() } else { now })
+        }
         _ => ("run", app.books.names(), String::new()),
     };
     let sel = items.iter().position(|i| *i == now).unwrap_or(0);
     app.overlay = Some(Overlay::Pick(Pick { cmd, items, filter: String::new(), sel, was: th().name }));
+}
+
+/// The memory recall model that runs on this computer, in the picker.
+const LOCAL_EMBED: &str = "on this computer";
+
+/// Pick the user message an agent's fork ends with: the whole conversation first, then the latest.
+fn fork_pick(app: &mut App, id: String) {
+    let turns = match ipc::agent_session_turns(Core(&app.state), app.ns.clone(), id.clone()) {
+        Ok(t) => t,
+        Err(e) => return app.toast(e.to_string(), true),
+    };
+    let mut items = vec!["whole conversation".to_string()];
+    items.extend(turns.iter().rev().map(|t| format!("#{} {}", t.seq, short(&t.text.replace('\n', " "), 70))));
+    app.fork_of = Some(id);
+    app.overlay = Some(Overlay::Pick(Pick { cmd: "fork", items, filter: String::new(), sel: 0, was: th().name }));
 }
 
 /// An agent's conversation over its last runs, oldest first. Each start or restart is a new run,
@@ -1590,6 +1646,30 @@ fn act(app: &mut App, out: Out, tx: &mpsc::UnboundedSender<Msg>) {
             });
         }
         Out::ChatWith(id) => chat_with(app, Some(id), tx),
+        Out::Fork(id) => fork_pick(app, id),
+        Out::Compare(id) => match ipc::agent_fork_transcripts(Core(&app.state), app.ns.clone(), id) {
+            Ok(t) => {
+                app.shell.open = true;
+                for (who, lines) in [("parent", &t.parent), ("fork", &t.fork)] {
+                    app.shell.push(format!("── {who}, since the fork ──"), false);
+                    if lines.is_empty() {
+                        app.shell.push("  nothing since the fork".into(), false);
+                    }
+                    for l in lines {
+                        let by = if l.role == "user" { "you" } else { who };
+                        app.shell.push(format!("{by}: {}", l.text.replace('\n', " ")), false);
+                    }
+                }
+            }
+            Err(e) => app.toast(e.to_string(), true),
+        },
+        Out::RunFor(request) => {
+            if app.books.names().is_empty() {
+                let _ = app.books.load(&app.state.clone(), &app.ns.clone());
+            }
+            app.prefill = Some(request);
+            pick(app, "run");
+        }
         Out::AgentModel(id) => {
             app.model_for = Some(id);
             pick_model(app, "agent-model", tx);
@@ -1632,7 +1712,57 @@ fn command(app: &mut App, line: &str, tx: &mpsc::UnboundedSender<Msg>) -> bool {
             Some(f) => f.hidden = false,
             None => app.toast("No question is waiting.".into(), false),
         },
-        "theme" | "ns" | "run" | "talk" if rest.is_empty() => pick(app, head),
+        "theme" | "ns" | "run" | "talk" if rest.is_empty() => {
+            app.prefill = None;
+            pick(app, head)
+        }
+        "fork" if !rest.is_empty() => match app.fork_of.take() {
+            Some(agent) => {
+                let at = rest.strip_prefix('#').and_then(|r| r.split(' ').next()).and_then(|n| n.parse().ok());
+                app.overlay = Some(Overlay::Prompt(Ask::ForkCap { agent, at }, String::new()));
+            }
+            None => app.toast("Press f on Crew, or :talk to an agent and :fork.".into(), true),
+        },
+        "fork" => match app.chat.with.as_ref().and(app.chat.master.clone()) {
+            Some(id) => fork_pick(app, id),
+            None => app.toast("kalypso can't be forked: :talk to an agent first, or press f on Crew.".into(), true),
+        },
+        "embeddings" if !rest.is_empty() => {
+            let model = if rest == LOCAL_EMBED { "" } else { rest };
+            let (st, ns) = (app.state.clone(), app.ns.clone());
+            let set = ipc::chat_settings_get(Core(&st), ns.clone()).and_then(|mut c| {
+                c.embeddings = model.into();
+                ipc::chat_settings_set(Core(&st), ns, c)
+            });
+            match set {
+                Ok(_) if model.is_empty() => app.toast("Memory recall runs on this computer".into(), false),
+                Ok(_) => app.toast(format!("Memories are embedded again with {model} on the next search"), false),
+                Err(e) => app.toast(e.to_string(), true),
+            }
+        }
+        "decisions" => match kalypso_lib::gateway::decisions::recent(&app.state.db, &app.ns, 30) {
+            Ok(list) => {
+                let on = ipc::decisions_enabled(Core(&app.state), app.ns.clone()).unwrap_or(true);
+                app.shell.open = true;
+                app.shell.push(
+                    format!("Quick decisions in {}, newest first (they are {}; , to change)", app.ns, if on { "on" } else { "off" }),
+                    false,
+                );
+                if list.is_empty() {
+                    app.shell.push("None yet.".into(), false);
+                }
+                for d in list {
+                    let answer = if d.answer.is_empty() { "unclear".to_string() } else { d.answer };
+                    let sure = d.confidence.map(|c| format!(" {:.0}%", c * 100.0)).unwrap_or_default();
+                    let cost = d.cost_micros.map(money).unwrap_or_default();
+                    app.shell.push(
+                        format!("{}  {:<15} {} → {answer}{sure}  {} {cost}", d.ts, d.source, short(&d.about, 60), d.model),
+                        answer == "unclear",
+                    );
+                }
+            }
+            Err(e) => app.toast(e.to_string(), true),
+        },
         "kalypso" => chat_with(app, None, tx),
         "talk" => match kalypso_lib::agent::list(&app.state.db, &app.ns).ok().and_then(|l| l.into_iter().find(|a| a.name == rest)) {
             Some(a) if !a.master => chat_with(app, Some(a.id), tx),
@@ -1696,7 +1826,8 @@ fn command(app: &mut App, line: &str, tx: &mpsc::UnboundedSender<Msg>) -> bool {
             let (name, request) = rest.split_once(' ').unwrap_or((rest, ""));
             match app.books.find(name) {
                 Some((source, name)) if request.is_empty() => {
-                    app.overlay = Some(Overlay::Prompt(Ask::RunPlaybook { source, name }, String::new()))
+                    let text = app.prefill.take().unwrap_or_default();
+                    app.overlay = Some(Overlay::Prompt(Ask::RunPlaybook { source, name }, text))
                 }
                 Some((source, name)) => spawn_op(app, Op::PlaybookStart { source, name, request: request.into() }, tx),
                 None => app.toast(format!("No playbook called {name}"), true),
@@ -1874,6 +2005,24 @@ fn spawn_op(app: &mut App, op: Op, tx: &mpsc::UnboundedSender<Msg>) {
                     format!("{}: started", r.name)
                 }
                 Op::PlaybookStop { id } => format!("{}: stopped", ipc::playbook_stop(c(), ns, id).await?.name),
+                Op::PlaybookSkip { id } => {
+                    let r = ipc::playbook_skip(c(), ns, id).await?;
+                    format!("{}: skipped to {} ({})", r.name, r.phase, r.status)
+                }
+                Op::Fork { agent, at, budget } => {
+                    let parent = kalypso_lib::agent::get(&st.db, &ns, &agent)?;
+                    let names: Vec<String> = kalypso_lib::agent::list(&st.db, &ns)?.into_iter().map(|a| a.name).collect();
+                    // Agent names are up to 40 characters.
+                    let base = format!("{}-fork", parent.name.chars().take(32).collect::<String>());
+                    let (mut name, mut n) = (base.clone(), 2);
+                    while names.contains(&name) {
+                        name = format!("{base}-{n}");
+                        n += 1;
+                    }
+                    let fork = kalypso_lib::agent::fork::NewFork { name, at, workspace: None, settings: None, budget };
+                    format!("{} made; it's on Crew", ipc::agent_fork(c(), ns, agent, fork).await?.name)
+                }
+                Op::Promote { id } => format!("{} took its parent's place", ipc::agent_fork_promote(c(), ns, id).await?.name),
                 Op::ProviderKey { id, key } => {
                     let input = serde_json::from_value(serde_json::json!({ "id": id, "api_key": key }))
                         .map_err(|e| kalypso_lib::error::KalypsoError::Invalid(e.to_string()))?;

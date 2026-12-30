@@ -33,6 +33,8 @@ pub const COMMANDS: &[Cmd] = &[
     c("kalypso", "", "talk to kalypso again"),
     c("task", "<title>", "add a task for the selected or first crew member"),
     c("run", "<playbook> [request]", "start a playbook"),
+    c("fork", "", "fork the agent chat talks to, from one of your messages"),
+    c("decisions", "", "the quick decisions the cheap model made, in the terminal box"),
     c("answer", "", "show the question waiting for you"),
     c("approve", "[all]", "approve the oldest waiting call, or all of them"),
     c("deny", "[all]", "deny the oldest waiting call, or all of them"),
