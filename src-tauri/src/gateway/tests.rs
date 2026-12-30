@@ -1775,12 +1775,13 @@ async fn the_task_router_rates_with_the_cheap_model_and_is_metered() {
     // Turned off: no model call and no rating, so the agent keeps its model's default effort.
     super::decisions::set_enabled(&e.db, "work", false).unwrap();
     assert!(super::router::rate_task(&e.gateway, "work", "", "Rename", "").await.unwrap_err().to_string().contains("off"));
-    assert_eq!(super::router::second_opinion(&e.gateway, "work", "", "bash", "rm -rf /").await, None);
+    // The second opinion is turned on by itself, so it still runs: it never goes quiet.
+    assert!(super::router::second_opinion(&e.gateway, "work", "", "bash", "rm -rf /").await.is_some());
     assert_eq!(super::router::stuck(&e.gateway, "work", "", &vec!["cargo test".to_string(); 30]).await, None);
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     let s = summary(&e.db, Some("work"), 1).unwrap();
     let calls: i64 = s.by_source.iter().map(|g| g.totals.requests).sum();
-    assert_eq!(calls, 2, "no model call while off");
+    assert_eq!(calls, 3, "only the second opinion calls a model while off");
     assert!(super::router::rate_task(&e.gateway, "lab", "", "Rename", "").await.is_err(), "no model key in lab");
 }
 

@@ -1133,7 +1133,7 @@ impl Board {
                 match self.sup.send_tracked(ns, &a.id, &brief(&t)).await {
                     Ok((run_id, event)) => {
                         // How the task was routed (#132), in the transcript it starts.
-                        if t.attempts == 0 && !t.rating.is_empty() {
+                        if t.attempts == 0 && !t.rating.is_empty() && !t.rating.starts_with("not rated") {
                             self.sup.note(a, &run_id, &format!("routed: {}", t.rating));
                         }
                         let r = self.db.with(|c| {

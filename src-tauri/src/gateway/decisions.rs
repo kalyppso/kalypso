@@ -5,7 +5,8 @@
 //!
 //! Every answer is kept in `decisions` with its confidence, cost and the task or key it was for,
 //! so thresholds can be tuned against what really happened. A namespace can turn them off for
-//! privacy: then no model sees anything and each use falls back to what it does without one.
+//! privacy: then each use falls back to what it does without one. The second opinion, which the
+//! user turns on by itself, still runs.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -50,6 +51,8 @@ pub struct Question<'a> {
     pub key_id: &'a str,
     /// The Board task it's for, if any.
     pub task_id: &'a str,
+    /// A check the user turned on by itself (the second opinion): asked even with decisions off.
+    pub explicit: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -71,7 +74,7 @@ fn enabled_key(ns: &str) -> String {
     format!("decisions.{ns}")
 }
 
-/// Whether cheap decisions are on in `ns`. On by default; off means no model sees anything.
+/// Whether cheap decisions are on in `ns`. On by default; off stops all but the second opinion.
 pub fn enabled(db: &Db, ns: &str) -> bool {
     db.setting(&enabled_key(ns)).ok().flatten().and_then(|v| v.as_bool()).unwrap_or(true)
 }
@@ -101,10 +104,10 @@ fn read(reply: &str, options: &[&'static str]) -> Option<(&'static str, Option<f
 }
 
 /// Ask `q` in `ns`. Metered and budget-checked like a model call, and logged, whatever the
-/// answer. An error when decisions are off, no model can be asked, or the reply is unclear:
+/// answer. An error when decisions are off (unless `q.explicit`), no model can be asked, or the reply is unclear:
 /// each caller falls back to what it does without one.
 pub async fn decide(gw: &Arc<Gateway>, ns: &str, q: &Question<'_>) -> Result<Decision> {
-    if !enabled(&gw.db, ns) {
+    if !q.explicit && !enabled(&gw.db, ns) {
         return Err(KalypsoError::Runtime(format!("cheap decisions are off in {ns}")));
     }
     let judge = crate::policy::find_judge(&gw.db, &gw.vault, ns)?;

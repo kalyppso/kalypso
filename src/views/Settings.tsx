@@ -138,7 +138,7 @@ function DecisionsSetting() {
   useEffect(() => { setOn(null); api.decisionsEnabled(state.ns).then(setOn).catch(() => {}); }, [state.ns]);
   const set = (v: boolean) => api.decisionsEnabledSet(state.ns, v).then(() => setOn(v)).catch((e) => toast(errorMessage(e), "err"));
   return (
-    <Setting title="Quick decisions" desc={`The policy judge's model answers small questions in ${state.ns}: how hard a task is, whether an agent is stuck, and the second opinion. It reads the task or the agent's last steps to answer. When off, nothing is sent: tasks use the model's default effort, only the fixed loop rule runs, and there is no second opinion.`}>
+    <Setting title="Quick decisions" desc={`The policy judge's model answers small questions in ${state.ns}: how hard a task is and whether an agent is stuck. It reads the task or the agent's last steps to answer. When off, neither is sent: tasks use the model's default effort and only the fixed loop rule runs. Second opinion has its own switch above.`}>
       <Toggle on={on ?? true} onChange={set} label="Quick decisions" />
     </Setting>
   );
