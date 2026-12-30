@@ -181,9 +181,12 @@ export function VoiceWelcome() {
   useEffect(() => {
     if (!line?.target || !line.note) return;
     const { target, note } = line;
+    // Left the line's page (the sidebar still takes clicks): drop the outline and the note.
+    const clear = () => { document.querySelectorAll(".tour-spot").forEach((el) => el.classList.remove("tour-spot")); setSpot(null); };
+    if (state.view !== line.view) { clear(); return; }
     const raf = requestAnimationFrame(() => {
       const el = document.querySelector<HTMLElement>(`[data-tour="${target}"]`);
-      if (!el) return;
+      if (!el) { clear(); return; }
       el.scrollIntoView({ block: "nearest" });
       el.classList.add("tour-spot");
       const r = el.getBoundingClientRect();

@@ -60,8 +60,8 @@ describe("onboarding plan", () => {
 });
 
 describe("skipping the interview", () => {
-  it("creates nothing and leaves a working, empty app that doesn't ask again", async () => {
-    // A fake backend that records every call: skipping may only mark the interview.
+  it("marks the interview with one settings write and doesn't ask again", async () => {
+    // A fake backend that records every call: markInterview (what skip calls) only writes the mark.
     const settings = new Map<string, unknown>();
     const calls: string[] = [];
     const api = new Proxy({} as Record<string, (...a: unknown[]) => Promise<unknown>>, {

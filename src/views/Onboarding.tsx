@@ -238,6 +238,7 @@ function Review({ profile, onApplied, onEmpty }: { profile: Profile; onApplied: 
       try { await run(); out.push({ label }); } catch (e) { out.push({ label, error: errorMessage(e) }); }
     };
     const crewIds: string[] = [];
+    const assigns: [string, string][] = [];
     const crew = crewFor(profile).filter((c) => on(`agent:${c.name}`));
     if (crew.length) {
       await step(`Crew: ${crew.map((c) => c.name).join(", ")}`, async () => {
@@ -264,10 +265,14 @@ function Review({ profile, onApplied, onEmpty }: { profile: Profile; onApplied: 
             restart: "on-failure", max_restarts: 3, max_turns: 40, ...(c.repo && account ? { repo, repo_account: account.id } : {}),
           })).id;
           crewIds.push(id);
-          for (const s of skillsFor(c, installed)) if (!s.agents.includes(id)) await api.skillAssign(ns, s.id, id, true);
+          for (const s of skillsFor(c, installed)) if (!s.agents.includes(id)) assigns.push([s.id, id]);
         }
       });
     }
+    // Skills are an extra: their own line, so one failing never cuts the crew short.
+    if (assigns.length) await step("Skills", async () => {
+      for (const [skill, agent] of assigns) await api.skillAssign(ns, skill, agent, true);
+    });
     if (on("rules")) await step("Rules", async () => {
       const have = new Set((await api.policyList(ns)).map((r) => r.name));
       for (const r of rulesFor(profile.care)) if (!have.has(r.name)) await api.policyCreate(ns, r);
