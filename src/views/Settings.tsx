@@ -130,6 +130,20 @@ function SecondOpinionSetting() {
   );
 }
 
+/** Small questions the cheap model answers while agents work, such as how hard a task is (#132). */
+function DecisionsSetting() {
+  const { state } = useStore();
+  const toast = useToast();
+  const [on, setOn] = useState<boolean | null>(null);
+  useEffect(() => { setOn(null); api.decisionsEnabled(state.ns).then(setOn).catch(() => {}); }, [state.ns]);
+  const set = (v: boolean) => api.decisionsEnabledSet(state.ns, v).then(() => setOn(v)).catch((e) => toast(errorMessage(e), "err"));
+  return (
+    <Setting title="Quick decisions" desc={`The policy judge's model answers small questions in ${state.ns}: how hard a task is, whether an agent is stuck, and the second opinion. It reads the task or the agent's last steps to answer. When off, nothing is sent: tasks use the model's default effort, only the fixed loop rule runs, and there is no second opinion.`}>
+      <Toggle on={on ?? true} onChange={set} label="Quick decisions" />
+    </Setting>
+  );
+}
+
 function Preferences() {
   const { state, dispatch } = useStore();
   const toast = useToast();
@@ -185,6 +199,7 @@ function Preferences() {
         </Setting>
         {live && <JudgeSetting />}
         {live && <SecondOpinionSetting />}
+        {live && <DecisionsSetting />}
         <Setting title="Refresh model prices" desc="Once a day, download LiteLLM's public price list from GitHub, so new models count toward budgets. Your pricing.toml still wins.">
           <Toggle on={p.refreshPrices} onChange={(v) => set({ refreshPrices: v })} label="Refresh model prices" />
         </Setting>

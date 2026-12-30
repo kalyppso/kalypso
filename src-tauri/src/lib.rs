@@ -139,6 +139,8 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
         ipc::policy_judge_set,
         ipc::policy_second_opinion,
         ipc::policy_second_opinion_set,
+        ipc::decisions_enabled,
+        ipc::decisions_enabled_set,
         ipc::policy_pending,
         ipc::policy_decide,
         ipc::sandbox_providers,

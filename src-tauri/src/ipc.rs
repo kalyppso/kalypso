@@ -520,6 +520,19 @@ pub fn policy_second_opinion_set(s: Core<'_>, ns: String, on: bool) -> Result<()
     crate::policy::set_second_opinion(&s.db, &ns, on)
 }
 
+/// Whether the cheap model answers small questions such as task routing in a namespace (#132).
+#[tauri::command]
+pub fn decisions_enabled(s: Core<'_>, ns: String) -> Result<bool> {
+    ensure_ns(&s, &ns)?;
+    Ok(crate::gateway::decisions::enabled(&s.db, &ns))
+}
+
+#[tauri::command]
+pub fn decisions_enabled_set(s: Core<'_>, ns: String, on: bool) -> Result<()> {
+    ensure_ns(&s, &ns)?;
+    crate::gateway::decisions::set_enabled(&s.db, &ns, on)
+}
+
 #[tauri::command]
 pub fn policy_pending(s: Core<'_>, ns: String) -> Result<Vec<ApprovalRequest>> {
     ensure_ns(&s, &ns)?;

@@ -917,11 +917,14 @@ impl Board {
     /// model's default effort; the reason is kept on the task.
     async fn tier(&self, a: &AgentRecord, t: &Task) {
         let rated = match self.gateway.get().and_then(std::sync::Weak::upgrade) {
-            Some(gw) => crate::gateway::router::rate_task(&gw, &a.ns, &t.title, &t.description).await,
+            Some(gw) => crate::gateway::router::rate_task(&gw, &a.ns, &t.id, &t.title, &t.description).await,
             None => Err(crate::error::KalypsoError::Runtime("no task router".into())),
         };
         let (effort, rating) = match rated {
-            Ok(r) => (r.effort, format!("{}, {} effort ({})", r.level, r.effort, r.by)),
+            Ok(r) => {
+                let sure = r.confidence.map(|c| format!(", {:.0}% sure", c * 100.0)).unwrap_or_default();
+                (r.effort, format!("{}, {} effort ({}{sure})", r.level, r.effort, r.by))
+            }
             Err(e) => ("", clip(&format!("not rated, model's default effort: {e}"), MAX_NOTE)),
         };
         let r = self.db.with(|c| Ok(c.execute("UPDATE tasks SET rating = ?2 WHERE id = ?1", (&t.id, &rating))?));
@@ -1129,6 +1132,10 @@ impl Board {
             Step::Hand(t) => {
                 match self.sup.send_tracked(ns, &a.id, &brief(&t)).await {
                     Ok((run_id, event)) => {
+                        // How the task was routed (#132), in the transcript it starts.
+                        if t.attempts == 0 && !t.rating.is_empty() {
+                            self.sup.note(a, &run_id, &format!("routed: {}", t.rating));
+                        }
                         let r = self.db.with(|c| {
                             c.execute(
                                 "UPDATE tasks SET status = 'running', status_note = '', run_id = ?2, input_event = ?3, steers = 0,

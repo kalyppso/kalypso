@@ -276,6 +276,7 @@ impl Db {
                 c.execute("DELETE FROM policy_events WHERE ts < datetime('now', ?1)", [&cutoff])?;
             }
             c.execute("DELETE FROM usage_events WHERE ts < datetime('now', ?1)", [format!("-{USAGE_KEEP_DAYS} days")])?;
+            c.execute("DELETE FROM decisions WHERE ts < datetime('now', ?1)", [format!("-{USAGE_KEEP_DAYS} days")])?;
             c.execute("DELETE FROM audit_log WHERE ts < datetime('now', ?1)", [format!("-{AUDIT_KEEP_DAYS} days")])?;
             // Monitoring buckets (#21) are kept 30 days whatever the transcript setting.
             let oldest = crate::metrics::now_minute() - crate::metrics::RETENTION_DAYS * 1440;
