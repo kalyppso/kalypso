@@ -44,8 +44,9 @@ const USAGE = `usage:
 
 plans (work the user can follow on the Board):
   kx-agent plan "what the whole request is"     start a plan; prints its ID
-  kx-agent task PLAN_ID AGENT "step" --brief "what done looks like" [--after TASK_ID,...]
-                                                one step for one agent; --after makes it wait for others
+  kx-agent task PLAN_ID AGENT "step" --brief "what done looks like" [--after TASK_ID,...] [--verify "CMD"]
+                                                one step for one agent; --after makes it wait for others;
+                                                --verify: a command that must exit 0 in its sandbox for the step to count as done
   kx-agent plan-wait PLAN_ID [--timeout S]      wait until every step has finished, then show the results
   kx-agent plan-show PLAN_ID                    where each step stands now
   kx-agent task-wait TASK_ID | task-show TASK_ID | task-log TASK_ID
@@ -390,9 +391,9 @@ try {
     case "task": {
       const [plan, agent, ...words] = pos;
       const title = words.join(" ").trim();
-      if (!plan || !agent || !title) die('usage: kx-agent task PLAN_ID AGENT "step title" --brief "what done looks like" [--after TASK_ID,...]');
+      if (!plan || !agent || !title) die('usage: kx-agent task PLAN_ID AGENT "step title" --brief "what done looks like" [--after TASK_ID,...] [--verify "CMD"]');
       const after = (flags.after || "").split(",").map((s) => s.trim()).filter(Boolean);
-      const t = await call("POST", `/${enc(plan)}/tasks`, { agent, title, brief: flags.brief || "", after }, "/_kalypso/plans");
+      const t = await call("POST", `/${enc(plan)}/tasks`, { agent, title, brief: flags.brief || "", after, verify: flags.verify || "" }, "/_kalypso/plans");
       process.stdout.write(`Task ${t.id} for ${t.agent}: ${t.title}${after.length ? ` (starts after ${after.join(", ")})` : " (starts now)"}\n`);
       break;
     }

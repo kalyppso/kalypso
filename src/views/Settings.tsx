@@ -190,6 +190,51 @@ function DecisionsSetting() {
   );
 }
 
+/** How Board tasks are retried (task harness): planner, escalation model, turns per attempt. */
+type Harness = { planner_model: string; escalation_model: string; max_turns: number };
+const NO_HARNESS: Harness = { planner_model: "", escalation_model: "", max_turns: 0 };
+
+function HarnessSettings() {
+  const { state } = useStore();
+  const toast = useToast();
+  const key = `harness.${state.ns}`;
+  const [h, setH] = useState<Harness | null>(null);
+  useEffect(() => { setH(null); api.settingsGet(key).then((v) => setH({ ...NO_HARNESS, ...(v as Partial<Harness> | null) })).catch(() => setH(NO_HARNESS)); }, [key]);
+  const { connected } = useProviders();
+  const choices = useModelChoices(connected);
+  const save = (patch: Partial<Harness>) => {
+    if (!h) return;
+    const next = { ...h, ...patch };
+    api.settingsSet(key, next).then(() => setH(next)).catch((e) => toast(errorMessage(e), "err"));
+  };
+  const pick = (label: string, value: string, empty: string, onPick: (m: string) => void) => (
+    <select className="select" value={value} disabled={!h} onChange={(e) => onPick(e.target.value)} style={{ width: 200 }} aria-label={label}>
+      <option value="">{empty}</option>
+      {value && !choices.some((c) => c.models.some((m) => m.id === value)) && <option value={value}>{value}</option>}
+      {choices.map((c) => (
+        <optgroup key={c.provider.id} label={c.provider.name}>
+          {c.loading && <option disabled>Loading models…</option>}
+          {c.models.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+        </optgroup>
+      ))}
+    </select>
+  );
+  return (
+    <>
+      <Setting title="Task planner" desc={`Before each attempt at a Board task in ${state.ns}, this model writes 3 to 5 steps, each with a check, into the agent's brief. A strong model is best; it is asked once per attempt.`}>
+        {pick("Task planner", h?.planner_model ?? "", "The agent's model", (m) => save({ planner_model: m }))}
+      </Setting>
+      <Setting title="Escalation model" desc="After two failed attempts, a task's next attempt runs on this model, if the agent's runtime can run it. Every retry starts a new conversation at high effort.">
+        {pick("Escalation model", h?.escalation_model ?? "", "Keep the agent's", (m) => save({ escalation_model: m }))}
+      </Setting>
+      <Setting title="Turns per attempt" desc="Model turns one attempt may take before it ends as failed and is retried with a note on what went wrong. 0 keeps each agent's own limit.">
+        <input className="input mono" type="number" min={0} max={1000} value={h?.max_turns ?? 0} disabled={!h} style={{ width: 100 }} aria-label="Turns per attempt"
+          onChange={(e) => save({ max_turns: Math.max(0, Math.min(1000, Math.floor(Number(e.target.value) || 0))) })} />
+      </Setting>
+    </>
+  );
+}
+
 function Preferences() {
   const { state, dispatch } = useStore();
   const toast = useToast();
@@ -247,6 +292,7 @@ function Preferences() {
         {live && <SecondOpinionSetting />}
         {live && <EmbeddingSetting />}
         {live && <DecisionsSetting />}
+        {live && <HarnessSettings />}
         <Setting title="Refresh model prices" desc="Once a day, download LiteLLM's public price list from GitHub, so new models count toward budgets. Your pricing.toml still wins.">
           <Toggle on={p.refreshPrices} onChange={(v) => set({ refreshPrices: v })} label="Refresh model prices" />
         </Setting>

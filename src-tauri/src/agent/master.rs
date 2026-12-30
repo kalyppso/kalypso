@@ -317,8 +317,8 @@ mod crew_tests {
         // Paused, so its steps stay queued (there's no container engine in tests).
         crate::agent::set_status(&db, &w.id, "paused", "by you").unwrap();
         let p = crate::task::create_plan(&db, "work", "Ship the limiter").unwrap();
-        let a = crate::task::create_delegated(&db, "work", &p.id, &w.id, "Add rate limiting", "", &[]).unwrap();
-        crate::task::create_delegated(&db, "work", &p.id, &w.id, "Document it", "", std::slice::from_ref(&a.id)).unwrap();
+        let a = crate::task::create_delegated(&db, "work", &p.id, &w.id, "Add rate limiting", "", &[], "").unwrap();
+        crate::task::create_delegated(&db, "work", &p.id, &w.id, "Document it", "", std::slice::from_ref(&a.id), "").unwrap();
         let (steps, _) = stop_crew(&db, &sup, &board, "work", "kalypso was stopped").await.unwrap();
         assert_eq!(steps, 2);
         let plan = crate::task::plan(&db, "work", &p.id).unwrap();

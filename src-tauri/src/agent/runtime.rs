@@ -182,10 +182,10 @@ impl AgentRuntime for ClaudeSdkRuntime {
         let mut env = vec![
             format!("KALYPSO_AGENT={}", a.name),
             format!("KALYPSO_AGENT_ID={}", a.id),
-            format!("KALYPSO_MODEL={}", a.model),
+            format!("KALYPSO_MODEL={}", a.model_in_use()),
             format!("KALYPSO_ROLE={}", role_of(a, &ctx.extra)),
             format!("KALYPSO_TASK={}", first_task(a)),
-            format!("KALYPSO_MAX_TURNS={}", a.max_turns),
+            format!("KALYPSO_MAX_TURNS={}", a.turns_in_use()),
             // Empty: the model's own default.
             format!("KALYPSO_EFFORT={}", a.effort_in_use()),
             format!("KALYPSO_MCP={}", ctx.mcp),
@@ -228,7 +228,7 @@ impl AgentRuntime for OpenAiRuntime {
 
     async fn start(&self, ctx: &AgentCtx<'_>) -> Result<Run> {
         let a = ctx.agent;
-        let Some((provider, model)) = a.model.split_once('/') else {
+        let Some((provider, model)) = a.model_in_use().split_once('/') else {
             return Err(KalypsoError::Invalid(format!("{} needs a model as provider/model, for example ollama/llama3.1", a.name)));
         };
         let pid_file = pid_file(&a.id);
@@ -242,7 +242,7 @@ impl AgentRuntime for OpenAiRuntime {
             format!("KALYPSO_MODEL={model}"),
             format!("KALYPSO_ROLE={}", role_of(a, &ctx.extra)),
             format!("KALYPSO_TASK={}", first_task(a)),
-            format!("KALYPSO_MAX_TURNS={}", a.max_turns),
+            format!("KALYPSO_MAX_TURNS={}", a.turns_in_use()),
             // Empty: the model's own default.
             format!("KALYPSO_EFFORT={}", a.effort_in_use()),
             format!("KALYPSO_MCP={}", ctx.mcp),
@@ -296,10 +296,10 @@ impl AgentRuntime for ClaudeCodeRuntime {
         let mut env = vec![
             format!("KALYPSO_AGENT={}", a.name),
             format!("KALYPSO_AGENT_ID={}", a.id),
-            format!("KALYPSO_MODEL={}", a.model),
+            format!("KALYPSO_MODEL={}", a.model_in_use()),
             format!("KALYPSO_ROLE={}", role_of(a, &ctx.extra)),
             format!("KALYPSO_TASK={}", a.command),
-            format!("KALYPSO_MAX_TURNS={}", a.max_turns),
+            format!("KALYPSO_MAX_TURNS={}", a.turns_in_use()),
             // Empty: the model's own default.
             format!("KALYPSO_EFFORT={}", a.effort_in_use()),
             format!("KALYPSO_MCP={}", ctx.mcp),
@@ -312,7 +312,7 @@ impl AgentRuntime for ClaudeCodeRuntime {
         let cmd = ["/bin/sh", "-c", wrapper.as_str()];
         let (env, cwd) = with_repo(env, a);
         let (stream, handle) = ctx.provider.open_process(&a.ns, ctx.sandbox_id, &cmd, &cwd, &env).await?;
-        let max_turns = a.max_turns;
+        let max_turns = a.turns_in_use();
         let events = lines_up_to(stream.output, CLAUDE_CODE_MAX_LINE)
             .flat_map(move |e| futures_util::stream::iter(claude_code_events(e, max_turns)))
             .boxed();

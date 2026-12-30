@@ -477,7 +477,7 @@ pub fn find_judge(db: &Db, vault: &Vault, ns: &str) -> Result<Judge> {
     judge_at(db, vault, ns, provider, model)
 }
 
-fn judge_at(db: &Db, vault: &Vault, ns: &str, provider: &str, model: &str) -> Result<Judge> {
+pub(crate) fn judge_at(db: &Db, vault: &Vault, ns: &str, provider: &str, model: &str) -> Result<Judge> {
     let prefix = secret_prefix(provider);
     let known = preset(provider);
     let base_url = vault
