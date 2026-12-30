@@ -25,6 +25,7 @@ import type { AgentEvent } from "./bindings/AgentEvent";
 import type { AgentPatch } from "./bindings/AgentPatch";
 import type { AgentRecord } from "./bindings/AgentRecord";
 import type { PlaybookInfo } from "./bindings/PlaybookInfo";
+import type { AgentFiles } from "./bindings/AgentFiles";
 import type { PlaybookRun } from "./bindings/PlaybookRun";
 import type { AgentRun } from "./bindings/AgentRun";
 import type { AgentUpdate } from "./bindings/AgentUpdate";
@@ -216,7 +217,8 @@ export const api = {
   playbookDelete: (ns: string, name: string) => invoke<void>("playbook_delete", { ns, name }),
   playbookRepo: (ns: string, repo: string) => invoke<PlaybookInfo[]>("playbook_repo", { ns, repo }),
   playbookApprove: (ns: string, source: string, content: string) => invoke<PlaybookInfo>("playbook_approve", { ns, source, content }),
-  playbookStart: (ns: string, source: string, name: string, request: string, repo?: string) => invoke<PlaybookRun>("playbook_start", { ns, source, name, request, repo }),
+  playbookAgentFiles: (ns: string, source: string, name: string, repo?: string) => invoke<AgentFiles>("playbook_agent_files", { ns, source, name, repo }),
+  playbookStart: (ns: string, source: string, name: string, request: string, repo?: string, filesVersion?: string) => invoke<PlaybookRun>("playbook_start", { ns, source, name, request, repo, filesVersion }),
   playbookRuns: (ns: string) => invoke<PlaybookRun[]>("playbook_runs", { ns }),
   playbookStop: (ns: string, id: string) => invoke<PlaybookRun>("playbook_stop", { ns, id }),
   playbookImportRole: (ns: string, content: string, model: string) => invoke<AgentRecord>("playbook_import_role", { ns, content, model }),

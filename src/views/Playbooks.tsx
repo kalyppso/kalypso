@@ -181,8 +181,9 @@ function Detail({ book, onClose, onChanged, onApproved }: { book: PlaybookInfo; 
   const [shown, setShown] = useState(book);
   useEffect(() => {
     if (!edited) return setShown(book);
-    const t = setTimeout(() => api.playbookCheck(state.ns, content).then(setShown).catch(() => {}), 300);
-    return () => clearTimeout(t);
+    let live = true;
+    const t = setTimeout(() => api.playbookCheck(state.ns, content).then((r) => live && setShown(r)).catch((e) => live && toast(errorMessage(e), "err")), 300);
+    return () => { live = false; clearTimeout(t); };
   }, [content]);
 
   const act = async (what: () => Promise<unknown>, done: string) => {
@@ -209,7 +210,16 @@ function Detail({ book, onClose, onChanged, onApproved }: { book: PlaybookInfo; 
   };
   const start = async () => {
     if (!check({ request: request.trim() ? undefined : "Say what the run is for." })) return;
-    if (await act(() => api.playbookStart(state.ns, book.source, book.name, request, repo.trim() || undefined), `Started ${book.name}. Its tasks are on the Board.`)) onChanged();
+    setBusy(true);
+    try {
+      if (!(await startRun(state.ns, book, request, repo.trim() || undefined))) return;
+      toast(`Started ${book.name}. Its tasks are on the Board.`);
+      onChanged();
+    } catch (e) {
+      toast(errorMessage(e), "err");
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
@@ -269,12 +279,23 @@ function PhaseDiagram({ phases }: { phases: PhaseInfo[] }) {
   );
 }
 
+/**
+ * Start a run once the user said yes to the repository's agent files it would make agents from.
+ * False when they said no.
+ */
+async function startRun(ns: string, book: PlaybookInfo, request: string, repo?: string) {
+  const files = await api.playbookAgentFiles(ns, book.source, book.name, repo);
+  if (!files.approved && !confirm(`This run makes agents from the repository's .kalypso/agents files: ${files.agents.join(", ")}. Each file's text becomes that agent's prompt. Run it?`)) return false;
+  await api.playbookStart(ns, book.source, book.name, request, repo, files.approved ? undefined : files.version);
+  return true;
+}
+
 /** Where each kind of Claude Code file lives, and what it becomes here. */
 const KINDS = [
   { id: "agent", label: "Agent", file: ".claude/agents/NAME.md", becomes: "An agent in its own sandbox, with the file's prompt as its persona." },
   { id: "skill", label: "Skill", file: ".claude/skills/NAME/SKILL.md", becomes: "A skill every agent has." },
   { id: "command", label: "Command", file: ".claude/commands/NAME.md", becomes: "A skill every agent has, named after the command." },
-  { id: "agents-md", label: "AGENTS.md", file: "AGENTS.md", becomes: "An instruction every agent is given." },
+  { id: "agents-md", label: "AGENTS.md", file: "AGENTS.md", becomes: "An instruction for every agent in the namespace now." },
 ];
 
 function Import({ onClose }: { onClose: () => void }) {
@@ -370,7 +391,7 @@ export function StartPlaybook() {
     if (!book || !check({ request: request.trim() ? undefined : "Say what the run is for." })) return;
     setBusy(true);
     try {
-      await api.playbookStart(state.ns, book.source, book.name, request, repo.trim() || undefined);
+      if (!(await startRun(state.ns, book, request, repo.trim() || undefined))) return;
       toast(`Started ${book.name}. Its tasks are on the Board.`);
       close();
     } catch (e) {

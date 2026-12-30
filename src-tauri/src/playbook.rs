@@ -447,10 +447,62 @@ async fn repo_file(hub: &crate::github::GitHub, tok: &str, path: &str) -> Option
     String::from_utf8(base64::engine::general_purpose::STANDARD.decode(b64).ok()?).ok()
 }
 
+/// Where the user's yes to a set of agent files is kept, by [`files_version`].
+const SOURCE_AGENT_FILES: &str = "agent-files";
+
+/// The sha256 of the agent files a run would use (names and exact text): what a user approves.
+pub fn files_version(files: &BTreeMap<String, String>) -> String {
+    let mut h = Sha256::new();
+    for (name, content) in files {
+        h.update(format!("{}\0{name}\0{}\0{content}", name.len(), content.len()).as_bytes());
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Whether the user approved these agent files; no files need no yes.
+pub fn files_approved(db: &Db, ns: &str, files: &BTreeMap<String, String>) -> Result<bool> {
+    Ok(files.is_empty() || is_approved(db, ns, SOURCE_AGENT_FILES, &files_version(files))?)
+}
+
+/// The user approves these exact agent files; any change needs a new yes.
+pub fn approve_files(db: &Db, ns: &str, files: &BTreeMap<String, String>, by: &str) -> Result<()> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let v = files_version(files);
+    db.with(|c| {
+        c.execute("INSERT OR IGNORE INTO playbook_approvals (ns, source, version) VALUES (?1, ?2, ?3)", (ns, SOURCE_AGENT_FILES, &v))?;
+        Ok(())
+    })?;
+    let names: Vec<&str> = files.keys().map(String::as_str).collect();
+    db.audit(Some(ns), by, "playbook.approve", &format!(".kalypso/agents {} ({})", names.join(", "), &v[..12]))
+}
+
+/// The agent files a run would use, as the user is asked about them.
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export)]
+pub struct AgentFiles {
+    /// [`files_version`]: given back when the user says yes.
+    pub version: String,
+    /// No files, or the user already approved these.
+    pub approved: bool,
+    /// One per file: `coder (model x)`.
+    pub agents: Vec<String>,
+}
+
+pub fn agent_files(db: &Db, ns: &str, files: &BTreeMap<String, String>) -> Result<AgentFiles> {
+    Ok(AgentFiles { version: files_version(files), approved: files_approved(db, ns, files)?, agents: describe_files(files) })
+}
+
+/// The agents these files would make, for the user to approve: `coder (model x)`, one per file.
+pub fn describe_files(files: &BTreeMap<String, String>) -> Vec<String> {
+    files.iter().map(|(name, c)| file_model(c).map_or_else(|| name.clone(), |m| format!("{name} (model {m})"))).collect()
+}
+
 /// The agent files (`.kalypso/agents/<agent>.md`, the shape of `.claude/agents`) for the agents a
-/// run would have to make, read from the playbook's repository, else the run's. Missing ones are left out.
-// shortcut: these files are not part of the approved playbook version; they only set a new agent's
-// persona and model. Hash them into the version if they ever carry more (tools, policies).
+/// run would have to make, read from the playbook's repository, else the run's. Missing ones are left
+/// out, and so are all when GitHub can't be reached. A run uses them only once the user approved
+/// them ([`files_approved`]).
 pub async fn role_files(
     db: &Db,
     vault: &crate::vault::Vault,
@@ -474,7 +526,13 @@ pub async fn role_files(
         return Ok(out);
     }
     let Some(a) = crate::github::for_ns(db, ns)?.into_iter().find(|a| a.status == "ok") else { return Ok(out) };
-    let tok = crate::github::token(db, vault, hub, &a.id).await?;
+    let tok = match crate::github::token(db, vault, hub, &a.id).await {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::warn!(error = %e, repo, "could not read the agent files");
+            return Ok(out);
+        }
+    };
     for name in wanted {
         if let Some(c) = repo_file(hub, &tok, &format!("/repos/{repo}/contents/.kalypso/agents/{name}.md")).await {
             out.insert(name, c);
@@ -555,7 +613,7 @@ pub async fn import_role(db: &Db, rt: &crate::sandbox::Runtime, ns: &str, conten
 
 /// The rest of Claude Code's files: a skill (`.claude/skills/*/SKILL.md`) or a command
 /// (`.claude/commands/NAME.md`) becomes a skill every agent has; `AGENTS.md` becomes an
-/// instruction every agent is given. Returns what it made, for the user.
+/// instruction for every agent in the namespace now. Returns what it made, for the user.
 pub fn import_file(db: &Db, ns: &str, kind: &str, name: &str, content: &str) -> Result<String> {
     let name = name.trim();
     let skill = |name: Option<String>, description: Option<String>, source: &str| {
@@ -586,12 +644,15 @@ pub fn import_file(db: &Db, ns: &str, kind: &str, name: &str, content: &str) -> 
             Ok(format!("the skill {}", skill(Some(name.clone()), Some(description), ".claude/commands")?.name))
         }
         "agents-md" => {
+            // A second import of the same name replaces the first.
+            let name = if name.is_empty() { "AGENTS.md" } else { name };
+            let id = crate::prompts::list(db, ns)?.into_iter().find(|p| p.name == name).map(|p| p.id);
             let p = crate::prompts::save(
                 db,
                 ns,
                 crate::prompts::PromptInput {
-                    id: None,
-                    name: if name.is_empty() { "AGENTS.md".into() } else { name.into() },
+                    id,
+                    name: name.into(),
                     kind: "instruction".into(),
                     description: "Imported from AGENTS.md".into(),
                     content: content.into(),
@@ -779,10 +840,21 @@ fn missing_agents<'a>(
                     "there is no role {role}: write it in the playbook, add .kalypso/agents/{role}.md to the repository, or make an agent called {role}"
                 )));
             }
+            if file.is_some_and(|f| persona(f).len() > crate::prompts::MAX_PROMPT) {
+                return Err(KalypsoError::Invalid(format!(
+                    ".kalypso/agents/{name}.md is too long: its prompt may be at most {} characters",
+                    crate::prompts::MAX_PROMPT
+                )));
+            }
             missing.push((name, role.clone(), file));
         }
     }
     Ok(missing)
+}
+
+/// An agent file's prompt: its text under the front matter.
+fn persona(file: &str) -> &str {
+    split_front(file).map(|(_, b)| b).unwrap_or(file).trim()
 }
 
 /// `model:` from an agent file's front matter, unless it is a Claude Code alias (sonnet, opus,
@@ -854,13 +926,16 @@ async fn ensure_agents(
             },
             by,
         )?;
-        if let Some(body) = file.map(|f| split_front(f).map(|(_, b)| b).unwrap_or(f).trim()).filter(|b| !b.is_empty()) {
+        if let Some(body) = file.map(persona).filter(|b| !b.is_empty()) {
+            // One left by a deleted agent of the same name is taken over, not a conflict.
+            let pname = format!("{name} (.kalypso/agents)");
+            let id = crate::prompts::list(db, ns)?.into_iter().find(|p| p.name == pname).map(|p| p.id);
             crate::prompts::save(
                 db,
                 ns,
                 crate::prompts::PromptInput {
-                    id: None,
-                    name: format!("{name} (.kalypso/agents)"),
+                    id,
+                    name: pname,
                     kind: "persona".into(),
                     description: description.unwrap_or_default(),
                     content: body.into(),
@@ -900,6 +975,12 @@ pub async fn start(
     let repo = repo.trim().trim_end_matches(".git");
     if !repo.is_empty() && !valid_repo(repo) {
         return Err(KalypsoError::Invalid("name the repository as owner/name".into()));
+    }
+    if !files_approved(db, ns, files)? {
+        return Err(KalypsoError::Invalid(format!(
+            "the agent files it would use ({}) aren't approved yet; they set the new agents' prompts and models",
+            describe_files(files).join(", ")
+        )));
     }
     ensure_agents(db, rt, ns, &pb, files, repo, by).await?;
     let id = crate::vault::new_id("pbr");
@@ -1900,6 +1981,25 @@ mod tests {
     }
 
     #[test]
+    fn agent_files_are_used_only_once_the_user_approved_them() {
+        let db = db();
+        crew(&db);
+        let p =
+            info(&db, "work", SOURCE_BUILT_IN, "---\nname: t\nroles:\n  coder: {}\nphases:\n  - id: a\n    role: coder\n---\n").unwrap();
+        let files = BTreeMap::from([("planner".to_string(), "---\nname: planner\n---\nYou plan.".to_string())]);
+        let rt = crate::sandbox::Runtime::with(vec![]);
+        let err = tauri::async_runtime::block_on(start(&db, &rt, "work", &p, &files, "go", "", "user")).unwrap_err();
+        assert!(err.to_string().contains("planner") && err.to_string().contains("aren't approved"), "{err}");
+        assert!(!agent_files(&db, "work", &files).unwrap().approved);
+        approve_files(&db, "work", &files, "user").unwrap();
+        assert!(files_approved(&db, "work", &files).unwrap());
+        let changed = BTreeMap::from([("planner".to_string(), "---\nname: planner\n---\nYou plan badly.".to_string())]);
+        assert!(!files_approved(&db, "work", &changed).unwrap(), "a changed file needs a new yes");
+        assert!(files_approved(&db, "work", &BTreeMap::new()).unwrap());
+        assert!(tauri::async_runtime::block_on(start(&db, &rt, "work", &p, &files, "go", "", "user")).is_ok());
+    }
+
+    #[test]
     fn a_restart_resumes_the_run_at_the_same_phase() {
         let db = db();
         agent(&db, "researcher");
@@ -1944,6 +2044,8 @@ mod tests {
         );
         assert_eq!(file_model(m[0].2.unwrap()).as_deref(), Some("openai/gpt-5"));
         assert_eq!(file_model("---\nname: x\nmodel: sonnet\n---\nhi"), None, "a Claude Code alias leaves the model to KALYPSO");
+        let long = BTreeMap::from([("planner".to_string(), "x".repeat(crate::prompts::MAX_PROMPT + 1))]);
+        assert!(missing_agents(&pb, &[], &long).unwrap_err().to_string().contains("too long"), "refused before any agent is made");
         // An agent called planner does as well as a file.
         let existing = [agent(&db, "planner")];
         assert_eq!(missing_agents(&pb, &existing, &none).unwrap().len(), 1);
@@ -1991,6 +2093,9 @@ mod tests {
         assert_eq!(import_file(&db, "work", "agents-md", "", "Small commits.").unwrap(), "the instruction AGENTS.md");
         let p = crate::prompts::list(&db, "work").unwrap();
         assert_eq!((p[0].kind.as_str(), p[0].agents.clone()), ("instruction", vec![coder.id]));
+        assert!(import_file(&db, "work", "agents-md", "", "Squash commits.").is_ok(), "a second import replaces the first");
+        let p = crate::prompts::list(&db, "work").unwrap();
+        assert_eq!((p.len(), p[0].content.as_str()), (1, "Squash commits."));
         assert!(import_file(&db, "work", "command", "", "x").is_err());
         assert!(import_file(&db, "work", "rule", "", "x").is_err());
     }

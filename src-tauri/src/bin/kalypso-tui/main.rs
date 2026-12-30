@@ -1870,7 +1870,7 @@ fn spawn_op(app: &mut App, op: Op, tx: &mpsc::UnboundedSender<Msg>) {
                     format!("{}: {}", t.title, if approve { "approved" } else { "sent back" })
                 }
                 Op::PlaybookStart { source, name, request } => {
-                    let r = ipc::playbook_start(c(), ns, source, name, request, None).await?;
+                    let r = ipc::playbook_start(c(), ns, source, name, request, None, None).await?;
                     format!("{}: started", r.name)
                 }
                 Op::PlaybookStop { id } => format!("{}: stopped", ipc::playbook_stop(c(), ns, id).await?.name),

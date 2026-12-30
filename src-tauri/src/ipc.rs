@@ -1199,6 +1199,22 @@ pub fn playbook_approve(s: Core<'_>, ns: String, source: String, content: String
     crate::playbook::approve(&s.db, &ns, &source, &content)
 }
 
+/// The repository's agent files a run would make agents from, for the user to approve before it starts.
+#[tauri::command]
+pub async fn playbook_agent_files(
+    s: Core<'_>,
+    ns: String,
+    source: String,
+    name: String,
+    repo: Option<String>,
+) -> Result<crate::playbook::AgentFiles> {
+    ensure_ns(&s, &ns)?;
+    let p = crate::playbook::resolve(&s.db, &s.vault, &s.github, &ns, &source, &name).await?;
+    let files = crate::playbook::role_files(&s.db, &s.vault, &s.github, &ns, &p, &repo.unwrap_or_default()).await?;
+    crate::playbook::agent_files(&s.db, &ns, &files)
+}
+
+/// `files_version` is the version of the agent files the user was shown and said yes to.
 #[tauri::command]
 pub async fn playbook_start(
     s: Core<'_>,
@@ -1207,11 +1223,15 @@ pub async fn playbook_start(
     name: String,
     request: String,
     repo: Option<String>,
+    files_version: Option<String>,
 ) -> Result<crate::playbook::PlaybookRun> {
     ensure_ns(&s, &ns)?;
     let p = crate::playbook::resolve(&s.db, &s.vault, &s.github, &ns, &source, &name).await?;
     let repo = repo.unwrap_or_default();
     let files = crate::playbook::role_files(&s.db, &s.vault, &s.github, &ns, &p, &repo).await?;
+    if files_version.is_some_and(|v| v == crate::playbook::files_version(&files)) {
+        crate::playbook::approve_files(&s.db, &ns, &files, "user")?;
+    }
     let run = crate::playbook::start(&s.db, &s.rt, &ns, &p, &files, &request, &repo, "user").await?;
     crate::playbook::wake(&s.db, &s.board, &ns).await;
     s.board.changed(&ns);

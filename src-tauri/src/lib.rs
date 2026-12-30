@@ -222,6 +222,7 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
         ipc::playbook_repo,
         ipc::playbook_approve,
         ipc::playbook_start,
+        ipc::playbook_agent_files,
         ipc::playbook_runs,
         ipc::playbook_stop,
         ipc::playbook_import_role,
