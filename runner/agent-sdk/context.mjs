@@ -53,10 +53,24 @@ export async function windowFor(provider, model, { env = process.env, ask = asyn
 /** The most characters of one tool result to send: at most about an eighth of the window. */
 export const resultLimit = (window, most) => Math.min(most, Math.floor(window / 2));
 
-/** When to clear and when to summarize, in prompt tokens. KALYPSO_CLEAR_AT / KALYPSO_COMPACT_AT override. */
-export function thresholds(window, env = process.env) {
-  const clearAt = Number(env.KALYPSO_CLEAR_AT) || Math.min(CLEAR_TOKENS, Math.floor(window * 0.6));
-  const compactAt = Number(env.KALYPSO_COMPACT_AT) || Math.min(COMPACT_TOKENS, Math.floor(window * 0.8));
+/** What OpenAI suggests leaving a reasoning model for its thinking and answer. */
+export const REASONING_OUTPUT = 25_000;
+
+/**
+ * Tokens kept free for a reasoning model's output (#131 §4): its thinking and answer share the
+ * window with the prompt, and one that runs out of room thinks, gets cut off and is paid for
+ * anyway. `maxOutput` is the limit asked for; at most a quarter of the window.
+ */
+export const outputReserve = (window, maxOutput) => Math.min(maxOutput, Math.floor(window / 4));
+
+/**
+ * When to clear and when to summarize, in prompt tokens, with `reserve` tokens of the window kept
+ * for the model's output. KALYPSO_CLEAR_AT / KALYPSO_COMPACT_AT override.
+ */
+export function thresholds(window, env = process.env, reserve = 0) {
+  const room = window - reserve;
+  const clearAt = Number(env.KALYPSO_CLEAR_AT) || Math.min(CLEAR_TOKENS, Math.floor(room * 0.6));
+  const compactAt = Number(env.KALYPSO_COMPACT_AT) || Math.min(COMPACT_TOKENS, Math.floor(room * 0.8));
   // In a small window, six results alone would fill it.
   return { clearAt, compactAt: Math.max(compactAt, clearAt), keep: window < 32_000 ? 2 : KEEP_RESULTS };
 }
@@ -123,9 +137,14 @@ State: what works, what fails, the last error if any.
 Next: the open steps, in order.
 Keep names, paths, numbers and error messages exact. Leave out anything that no longer matters. Write only the summary.`;
 
-/** The messages to carry on with after a summary: system, the summary, then the kept tail. */
-export function afterSummary(system, summary, tail) {
-  return [system, { role: "user", content: `Summary of the conversation so far:\n${summary}` }, ...tail];
+/**
+ * The messages to carry on with after a summary: system, the summary, then the kept tail. The
+ * task being worked on goes with the summary word for word, unless the tail still has it, so a
+ * summary can't drift from the goal.
+ */
+export function afterSummary(system, summary, tail, task) {
+  const keep = task && !tail.some((m) => m.role === "user" && m.content === task);
+  return [system, { role: "user", content: `Summary of the conversation so far:\n${summary}${keep ? `\n\nThe task (unchanged):\n${task}` : ""}` }, ...tail];
 }
 
 /** "48.2k" */

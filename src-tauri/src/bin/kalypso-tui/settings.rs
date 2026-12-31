@@ -80,6 +80,20 @@ pub enum Change {
     Pick(&'static str),
     /// Ask for the monthly limit.
     Budget,
+    /// Ask for the task harness's turns per attempt.
+    Turns,
+}
+
+/// The planner picker's row for "the attempt's own model", and the escalation picker's for off.
+pub const OWN_MODEL: &str = "the agent's model";
+pub const NO_ESCALATION: &str = "off (keep the agent's)";
+
+/// Change the task harness's settings (`harness.<ns>`), the same JSON the desktop app saves.
+pub fn set_harness(app: &crate::App, change: impl FnOnce(&mut kalypso_lib::task::HarnessSettings)) -> Result<(), String> {
+    let mut h = kalypso_lib::task::harness_settings(&app.state.db, &app.ns);
+    change(&mut h);
+    let value = serde_json::to_value(&h).map_err(|e| e.to_string())?;
+    ipc::settings_set(Core(&app.state), format!("harness.{}", app.ns), value).map_err(|e| e.to_string())
 }
 
 pub struct Row {
@@ -95,6 +109,8 @@ pub fn rows(app: &crate::App) -> Vec<Row> {
     let chat = ipc::chat_settings_get(Core(st), app.ns.clone()).unwrap_or_default();
     let master = kalypso_lib::agent::master::get(&st.db, &app.ns).ok().flatten();
     let limit = ipc::budget_overview(Core(st), app.ns.clone()).map(|o| o.budget.monthly_limit).unwrap_or(0);
+    let harness = kalypso_lib::task::harness_settings(&st.db, &app.ns);
+    let or = |v: &str, empty: &str| if v.is_empty() { empty.to_string() } else { v.to_string() };
     let yes = |b: bool| if b { "on" } else { "off" }.to_string();
     let row = |key, label, value: String, change| Row { key, label, value, change };
     vec![
@@ -123,6 +139,31 @@ pub fn rows(app: &crate::App) -> Vec<Row> {
         row("memory", "kalypso's memory", yes(chat.memory), Change::Flip),
         row("stop_when_done", "Stop agents when their work is done", yes(chat.stop_when_done), Change::Flip),
         row("stop_crew", "Stopping kalypso stops its crew", yes(chat.stop_crew), Change::Flip),
+        row(
+            "embeddings",
+            "Memory recall model",
+            if chat.embeddings.is_empty() { crate::LOCAL_EMBED.into() } else { chat.embeddings.clone() },
+            Change::Pick("embeddings"),
+        ),
+        row(
+            "decisions",
+            "Quick decisions (the judge's model sizes tasks, spots stuck agents)",
+            yes(ipc::decisions_enabled(Core(st), app.ns.clone()).unwrap_or(true)),
+            Change::Flip,
+        ),
+        row("planner", "Task planner (plans each attempt at a Board task)", or(&harness.planner_model, OWN_MODEL), Change::Pick("planner")),
+        row(
+            "escalation",
+            "Escalation model (after two failed attempts)",
+            or(&harness.escalation_model, NO_ESCALATION),
+            Change::Pick("escalation"),
+        ),
+        row(
+            "turns",
+            "Turns per attempt",
+            if harness.max_turns == 0 { "agent's own limit".into() } else { harness.max_turns.to_string() },
+            Change::Turns,
+        ),
         row("budget", "Monthly budget", if limit > 0 { money(limit) } else { "no limit".into() }, Change::Budget),
         row("ns", "Namespace", app.ns.clone(), Change::Pick("ns")),
     ]
@@ -160,6 +201,10 @@ pub fn apply(app: &mut crate::App, key: &str) -> Result<(), String> {
             let patch = kalypso_lib::agent::AgentPatch { effort: Some(to), ..Default::default() };
             let (st2, ns2) = (st.clone(), ns.clone());
             tokio::spawn(async move { ipc::agent_update(Core(&st2), ns2, m.id, patch).await });
+        }
+        "decisions" => {
+            let now = ipc::decisions_enabled(Core(&st), ns.clone()).map_err(|e| e.to_string())?;
+            ipc::decisions_enabled_set(Core(&st), ns, !now).map_err(|e| e.to_string())?;
         }
         "style" | "manage" | "memory" | "stop_when_done" | "stop_crew" => {
             let mut c = ipc::chat_settings_get(Core(&st), ns.clone()).map_err(|e| e.to_string())?;
@@ -203,7 +248,7 @@ pub fn draw(f: &mut ratatui::Frame, area: Rect, rows: &[Row], filter: &str, sel:
     let label_w = rows.iter().map(|r| r.label.chars().count()).max().unwrap_or(10) + 4;
     for (i, r) in rows.iter().enumerate().skip(skip).take(height) {
         let here = i == sel;
-        let arrow = if matches!(r.change, Change::Pick(_) | Change::Budget) { " ›" } else { "" };
+        let arrow = if matches!(r.change, Change::Pick(_) | Change::Budget | Change::Turns) { " ›" } else { "" };
         let line = Line::from(vec![
             Span::styled(if here { "❯ " } else { "  " }, Style::new().fg(t.accent).bold()),
             Span::styled(format!("{:<label_w$}", r.label), if here { Style::new().bold() } else { Style::new() }),

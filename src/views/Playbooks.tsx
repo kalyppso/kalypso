@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
 import { BookOpen, GitBranch, Upload } from "lucide-react";
 import { api, errorMessage, isLive, onTaskChanged } from "../backend";
+import type { PhaseInfo } from "../bindings/PhaseInfo";
 import type { PlaybookInfo } from "../bindings/PlaybookInfo";
 import type { PlaybookRun } from "../bindings/PlaybookRun";
 import { Field, Modal, Status, usd, useErrors } from "../components/ui";
 import { useNamespaced, useStore, useToast } from "../store";
+import "../styles/prompts.css";
 
 /**
  * Playbooks (#135): written ways of working (phases, roles, gates) that KALYPSO runs on the
@@ -58,7 +60,7 @@ export function Playbooks() {
           <h3>Playbooks</h3>
           <span className="faint small">How a request gets done: phases, who does each, and what must pass before moving on.</span>
           <span className="spacer" />
-          <button className="btn ghost" onClick={() => setImporting(true)}><Upload size={13} /> Import a Claude Code agent</button>
+          <button className="btn ghost" onClick={() => setImporting(true)}><Upload size={13} /> Import from Claude Code</button>
         </div>
         <div className="pr-grid">
           {[...books, ...repoBooks].map((b) => (
@@ -114,6 +116,15 @@ function RunRow({ run, onChange }: { run: PlaybookRun; onChange: () => void }) {
       toast(errorMessage(e), "err");
     }
   };
+  const skip = async () => {
+    if (!confirm(`Skip ${run.phase} in this run of ${run.name}? Its unfinished tasks are cancelled and the run goes on to the next phase.`)) return;
+    try {
+      await api.playbookSkip(state.ns, run.id);
+      onChange();
+    } catch (e) {
+      toast(errorMessage(e), "err");
+    }
+  };
   const live = run.status === "running" || run.status === "waiting";
   return (
     <div className="card" style={{ padding: "12px 14px", marginBottom: 8 }}>
@@ -122,6 +133,7 @@ function RunRow({ run, onChange }: { run: PlaybookRun; onChange: () => void }) {
         <span className="clip faint" style={{ flex: 1 }}>{run.request}</span>
         <span className="faint small">{usd(tasks.reduce((s, t) => s + t.cost_usd, 0))}</span>
         <Status value={run.status} />
+        {live && <button className="btn ghost sm" onClick={skip}>Skip {run.phase}</button>}
         {live && <button className="btn ghost sm" onClick={stop}>Stop</button>}
       </div>
       {run.note && <p className="small" style={{ margin: "6px 0 0", color: "var(--text-2)" }}>{run.note}</p>}
@@ -131,7 +143,9 @@ function RunRow({ run, onChange }: { run: PlaybookRun; onChange: () => void }) {
             <span style={{ width: 110, fontWeight: p.id === run.phase && live ? 600 : 400 }}>{p.id}</span>
             <span className="faint" style={{ width: 90 }}>{p.role}</span>
             <span style={{ flex: 1, display: "flex", flexWrap: "wrap", gap: 8 }}>
-              {p.tasks.length === 0
+              {p.skipped
+                ? <span className="faint">Skipped</span>
+                : p.tasks.length === 0
                 ? <span className="faint">{p.gate}</span>
                 : p.tasks.map((t) => (
                   <span key={t.id} title={t.status_note || t.title}>
@@ -163,6 +177,14 @@ function Detail({ book, onClose, onChanged, onApproved }: { book: PlaybookInfo; 
   const [approved, setApproved] = useState(book.approved);
   const fromRepo = book.source.startsWith("repo:");
   const edited = content !== book.content;
+  // The diagram and errors follow the text as it is typed.
+  const [shown, setShown] = useState(book);
+  useEffect(() => {
+    if (!edited) return setShown(book);
+    let live = true;
+    const t = setTimeout(() => api.playbookCheck(state.ns, content).then((r) => live && setShown(r)).catch((e) => live && toast(errorMessage(e), "err")), 300);
+    return () => { live = false; clearTimeout(t); };
+  }, [content]);
 
   const act = async (what: () => Promise<unknown>, done: string) => {
     setBusy(true);
@@ -188,25 +210,27 @@ function Detail({ book, onClose, onChanged, onApproved }: { book: PlaybookInfo; 
   };
   const start = async () => {
     if (!check({ request: request.trim() ? undefined : "Say what the run is for." })) return;
-    if (await act(() => api.playbookStart(state.ns, book.source, book.name, request, repo.trim() || undefined), `Started ${book.name}. Its tasks are on the Board.`)) onChanged();
+    setBusy(true);
+    try {
+      if (!(await startRun(state.ns, book, request, repo.trim() || undefined))) return;
+      toast(`Started ${book.name}. Its tasks are on the Board.`);
+      onChanged();
+    } catch (e) {
+      toast(errorMessage(e), "err");
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
     <Modal wide title={book.name} subtitle={fromRepo ? `From ${book.source.slice(5)}, version ${book.version.slice(0, 12)}` : book.source === "built-in" ? "Built in. Save a copy to change it." : `In ${state.ns}`} onClose={onClose}>
-      {book.error && <p className="small" style={{ color: "var(--err)", marginTop: 0 }}>{book.error}</p>}
-      {book.phases.length > 0 && (
-        <ol className="small" style={{ margin: "0 0 12px", paddingLeft: 18, lineHeight: 1.7 }}>
-          {book.phases.map((p) => (
-            <li key={p.id}>
-              <b>{p.id}</b> <span className="faint">by {p.role}{p.foreach ? ", one task per planned item" : ""}</span>
-              {p.gate && <span className="faint">. Gate: {p.gate}{p.max_attempts > 1 ? `, up to ${p.max_attempts} attempts` : ""}{p.on_fail ? `, back to ${p.on_fail} on no` : ""}</span>}
-            </li>
-          ))}
-        </ol>
-      )}
-      <Field label="Playbook" hint={fromRepo ? "Read from the repository. Approving runs this exact text; any change needs a new approval." : "Front matter (roles, phases) and the rules every role is given."}>
-        <textarea className="textarea pr-content" value={content} readOnly={fromRepo} onChange={(e) => setContent(e.target.value)} spellCheck={false} style={{ fontFamily: "var(--mono)", fontSize: 12.5 }} />
-      </Field>
+      {shown.error && <p className="small" style={{ color: "var(--err)", marginTop: 0 }}>{shown.error}</p>}
+      <div className="pb-edit">
+        <Field label="Playbook" hint={fromRepo ? "Read from the repository. Approving runs this exact text; any change needs a new approval." : "Front matter (roles, phases) and the rules every role is given. A role not written here comes from .kalypso/agents/ROLE.md in the repository."}>
+          <textarea className="textarea pr-content" value={content} readOnly={fromRepo} onChange={(e) => setContent(e.target.value)} spellCheck={false} style={{ fontFamily: "var(--mono)", fontSize: 12.5 }} />
+        </Field>
+        <PhaseDiagram phases={shown.phases} />
+      </div>
       {!fromRepo && (
         <div className="row" style={{ marginBottom: 14 }}>
           {book.source === "namespace" && <button className="btn ghost danger" onClick={remove} disabled={busy}>Delete</button>}
@@ -239,19 +263,64 @@ function Detail({ book, onClose, onChanged, onApproved }: { book: PlaybookInfo; 
   );
 }
 
+/** The phases top to bottom: who does each, and what must pass to leave it. */
+function PhaseDiagram({ phases }: { phases: PhaseInfo[] }) {
+  return (
+    <ol className="pb-diagram" aria-label="Phases">
+      {phases.map((p) => (
+        <li key={p.id} className="pb-node">
+          <span className="pr-name">{p.id}</span>
+          <span className="faint small">{p.role}{p.foreach ? ", one task per planned item" : ""}</span>
+          {p.gate && <span className="small pb-gate">{p.gate}{p.max_attempts > 1 ? `, up to ${p.max_attempts} attempts` : ""}</span>}
+          {p.on_fail && <span className="faint small">Back to {p.on_fail} on no</span>}
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+/**
+ * Start a run once the user said yes to the repository's agent files it would make agents from.
+ * False when they said no.
+ */
+async function startRun(ns: string, book: PlaybookInfo, request: string, repo?: string) {
+  const files = await api.playbookAgentFiles(ns, book.source, book.name, repo);
+  if (!files.approved && !confirm(`This run makes agents from the repository's .kalypso/agents files: ${files.agents.join(", ")}. Each file's text becomes that agent's prompt. Run it?`)) return false;
+  await api.playbookStart(ns, book.source, book.name, request, repo, files.approved ? undefined : files.version);
+  return true;
+}
+
+/** Where each kind of Claude Code file lives, and what it becomes here. */
+const KINDS = [
+  { id: "agent", label: "Agent", file: ".claude/agents/NAME.md", becomes: "An agent in its own sandbox, with the file's prompt as its persona." },
+  { id: "skill", label: "Skill", file: ".claude/skills/NAME/SKILL.md", becomes: "A skill every agent has." },
+  { id: "command", label: "Command", file: ".claude/commands/NAME.md", becomes: "A skill every agent has, named after the command." },
+  { id: "agents-md", label: "AGENTS.md", file: "AGENTS.md", becomes: "An instruction for every agent in the namespace now." },
+];
+
 function Import({ onClose }: { onClose: () => void }) {
   const { state } = useStore();
   const toast = useToast();
   const { errors, check, clear } = useErrors();
+  const [kind, setKind] = useState(KINDS[0]);
   const [content, setContent] = useState("");
+  const [name, setName] = useState("");
   const [model, setModel] = useState("claude-sonnet-5-5");
   const [busy, setBusy] = useState(false);
   const save = async () => {
-    if (!check({ content: content.trim() ? undefined : "Paste the agent file.", model: model.trim() ? undefined : "Pick a model." })) return;
+    if (!check({
+      content: content.trim() ? undefined : "Paste the file.",
+      model: kind.id !== "agent" || model.trim() ? undefined : "Pick a model.",
+      name: kind.id !== "command" || name.trim() ? undefined : "Give the command's name.",
+    })) return;
     setBusy(true);
     try {
-      const a = await api.playbookImportRole(state.ns, content, model);
-      toast(`Made ${a.name}, with the file's prompt as its persona`);
+      if (kind.id === "agent") {
+        const a = await api.playbookImportRole(state.ns, content, model);
+        toast(`Made ${a.name}, with the file's prompt as its persona`);
+      } else {
+        toast(`Made ${await api.playbookImport(state.ns, kind.id, name, content)}`);
+      }
       onClose();
     } catch (e) {
       toast(errorMessage(e), "err");
@@ -260,18 +329,94 @@ function Import({ onClose }: { onClose: () => void }) {
     }
   };
   return (
-    <Modal wide title="Import a Claude Code agent" subtitle="A .claude/agents file becomes an agent in its own sandbox. Its prompt becomes its persona." onClose={onClose}>
-      <Field label="Agent file" error={errors.content}>
+    <Modal wide title="Import from Claude Code" subtitle={kind.becomes} onClose={onClose}>
+      <Field label="Kind of file">
+        <select className="select" value={kind.id} onChange={(e) => setKind(KINDS.find((k) => k.id === e.target.value) ?? KINDS[0])}>
+          {KINDS.map((k) => <option key={k.id} value={k.id}>{k.label} ({k.file})</option>)}
+        </select>
+      </Field>
+      {kind.id === "command" && (
+        <Field label="Command name" error={errors.name} hint="Its file name without .md: review-pr for /review-pr.">
+          <input className="input" value={name} onChange={(e) => { setName(e.target.value); clear("name"); }} placeholder="review-pr" />
+        </Field>
+      )}
+      <Field label={kind.file} error={errors.content}>
         <textarea className="textarea pr-content" value={content} onChange={(e) => { setContent(e.target.value); clear("content"); }} spellCheck={false}
-          placeholder={"---\nname: code-reviewer\ndescription: Reviews code for bugs\n---\nYou review code carefully…"} style={{ fontFamily: "var(--mono)", fontSize: 12.5 }} />
+          placeholder={kind.id === "agent" ? "---\nname: code-reviewer\ndescription: Reviews code for bugs\n---\nYou review code carefully…" : "Paste the file"} style={{ fontFamily: "var(--mono)", fontSize: 12.5 }} />
       </Field>
-      <Field label="Model" error={errors.model} hint="Any model: a Claude model id, or provider/model for another provider.">
-        <input className="input" value={model} onChange={(e) => { setModel(e.target.value); clear("model"); }} />
-      </Field>
+      {kind.id === "agent" && (
+        <Field label="Model" error={errors.model} hint="Any model: a Claude model id, or provider/model for another provider.">
+          <input className="input" value={model} onChange={(e) => { setModel(e.target.value); clear("model"); }} />
+        </Field>
+      )}
       <div className="row" style={{ marginTop: 14 }}>
         <span className="spacer" />
         <button className="btn ghost" onClick={onClose}>Cancel</button>
         <button className="btn primary" onClick={save} disabled={busy}>{busy ? "Importing…" : "Import"}</button>
+      </div>
+    </Modal>
+  );
+}
+
+/** Open the run form from anywhere: the command palette, or a task on the Board. */
+export const openStartPlaybook = (request = "") => window.dispatchEvent(new CustomEvent("kalypso:playbook", { detail: request }));
+
+/** Run a built-in or namespace playbook on a request. Mounted once, opened by openStartPlaybook. */
+export function StartPlaybook() {
+  const { state } = useStore();
+  const toast = useToast();
+  const { errors, check, clear } = useErrors();
+  const [request, setRequest] = useState<string | null>(null);
+  const [books, setBooks] = useState<PlaybookInfo[]>([]);
+  const [pick, setPick] = useState("");
+  const [repo, setRepo] = useState("");
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    const on = (e: Event) => {
+      setRequest((e as CustomEvent<string>).detail ?? "");
+      api.playbookList(state.ns).then((all) => {
+        const ok = all.filter((b) => !b.error);
+        setBooks(ok);
+        setPick((p) => (ok.some((b) => b.name === p) ? p : ok[0]?.name ?? ""));
+      }).catch((err) => toast(errorMessage(err), "err"));
+    };
+    window.addEventListener("kalypso:playbook", on);
+    return () => window.removeEventListener("kalypso:playbook", on);
+  }, [state.ns]);
+  if (request === null || !isLive()) return null;
+  // A namespace playbook wins over the built-in one of the same name, as when kalypso runs it.
+  const book = books.filter((b) => b.name === pick).pop();
+  const close = () => setRequest(null);
+  const start = async () => {
+    if (!book || !check({ request: request.trim() ? undefined : "Say what the run is for." })) return;
+    setBusy(true);
+    try {
+      if (!(await startRun(state.ns, book, request, repo.trim() || undefined))) return;
+      toast(`Started ${book.name}. Its tasks are on the Board.`);
+      close();
+    } catch (e) {
+      toast(errorMessage(e), "err");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal title="Run a playbook" subtitle={book?.description} onClose={close}>
+      <Field label="Playbook">
+        <select className="select" value={pick} onChange={(e) => setPick(e.target.value)}>
+          {[...new Set(books.map((b) => b.name))].map((n) => <option key={n} value={n}>{n}</option>)}
+        </select>
+      </Field>
+      {book && <PhaseDiagram phases={book.phases} />}
+      <Field label="Request" error={errors.request}>
+        <textarea className="textarea" rows={3} value={request} onChange={(e) => { setRequest(e.target.value); clear("request"); }} placeholder="Add rate limiting to the public API" />
+      </Field>
+      <label className="field">Repository (optional)<input className="input" value={repo} onChange={(e) => setRepo(e.target.value)} placeholder="owner/name" /></label>
+      <div className="row">
+        <span className="faint small">Agents it needs that don't exist yet are made for it.</span>
+        <span className="spacer" />
+        <button className="btn ghost" onClick={close}>Cancel</button>
+        <button className="btn primary" onClick={start} disabled={busy || !book}>{busy ? "Starting…" : "Run"}</button>
       </div>
     </Modal>
   );

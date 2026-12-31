@@ -3,7 +3,7 @@
     python3 tools/gen-prices.py path/to/model_prices_and_context_window.json
 
 Source: https://github.com/BerriAI/litellm/blob/main/model_prices_and_context_window.json
-Only chat models of the providers KALYPSO supports; names are what each provider's API
+Only chat and embedding models of the providers KALYPSO supports; names are what each provider's API
 expects. Claude prices stay hand-checked in pricing.default.toml.
 """
 import json, sys, datetime
@@ -26,9 +26,12 @@ seen, out = set(), []
 for prov in ORDER:
     rows = []
     for k, v in d.items():
-        if not isinstance(v, dict) or v.get("litellm_provider") != prov or v.get("mode") != "chat":
+        if not isinstance(v, dict) or v.get("litellm_provider") != prov or v.get("mode") not in ("chat", "embedding"):
             continue
         i, o = v.get("input_cost_per_token"), v.get("output_cost_per_token")
+        # Embeddings make no output tokens, and some entries leave the price out.
+        if v.get("mode") == "embedding" and o is None:
+            o = 0
         n = name(k)
         if i is None or o is None or k.startswith("ft:") or n in seen or n.startswith("claude"):
             continue

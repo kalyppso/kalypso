@@ -269,6 +269,10 @@ impl SandboxProvider for MicrosandboxProvider {
         ]
         .map(String::from)
         .to_vec();
+        // The agent's skills (#24), read-only.
+        if let Some(dir) = crate::skills::mount_source(ns, id)? {
+            args.extend(["-v".into(), format!("{dir}:{}:ro", crate::skills::SANDBOX_DIR)]);
+        }
         let mut env: Vec<(String, String)> = Vec::new();
         // The model gateway, in every network mode.
         if let Some(port) = crate::gateway::sandbox_port() {

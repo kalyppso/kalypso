@@ -4,6 +4,8 @@
 use kalypso_lib::agent::AgentRecord;
 use kalypso_lib::inbox::Notification;
 use kalypso_lib::ipc::{self, AppState, Core};
+use kalypso_lib::policy::{NewPolicy, Policy, Spec};
+use kalypso_lib::questions::{Answer, Asked, Choice, Question};
 use kalypso_lib::sandbox::SandboxRecord;
 use kalypso_lib::task::Task;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -43,6 +45,14 @@ pub enum Out {
         id: String,
         start: bool,
     },
+    /// Fork this agent: pick the message its conversation ends with, then a cap.
+    Fork(String),
+    /// Show a fork's and its parent's conversations since the fork.
+    Compare(String),
+    /// Pick a playbook to run for this request (a Board task).
+    RunFor(String),
+    /// Open the new-policy form.
+    NewPolicy,
 }
 
 pub enum Op {
@@ -70,6 +80,19 @@ pub enum Op {
         request: String,
     },
     PlaybookStop {
+        id: String,
+    },
+    PlaybookSkip {
+        id: String,
+    },
+    /// Fork `agent` at a user message (its seq; all of it when None), with a monthly cap in micro-dollars.
+    Fork {
+        agent: String,
+        at: Option<i64>,
+        budget: Option<i64>,
+    },
+    /// A fork takes its parent's place.
+    Promote {
         id: String,
     },
     ProviderKey {
@@ -102,8 +125,27 @@ pub enum Op {
         id: String,
         name: String,
     },
+    PolicyCreate(NewPolicy),
+    PolicyDelete {
+        id: String,
+        name: String,
+    },
     /// Add the hosts in ~/.ssh/config that name a key file.
     ServerImport,
+    /// Add hosts found in a file, each with its key file or else `key` (a path in ~/.ssh).
+    ServerAdd {
+        hosts: Vec<kalypso_lib::servers::Found>,
+        key: Option<String>,
+    },
+    SkillInstall {
+        source: String,
+        sha: String,
+        paths: Vec<String>,
+    },
+    /// (id, commit) of each skill to update.
+    SkillUpdate {
+        list: Vec<(String, String)>,
+    },
     SandboxRebuild {
         id: String,
     },
@@ -138,6 +180,24 @@ pub enum Ask {
         name: String,
     },
     Budget,
+    /// A file of servers to import: an Ansible inventory, a CSV or an ssh config.
+    ImportFile,
+    /// A key file for the picked hosts that name none.
+    ImportKey {
+        hosts: Vec<kalypso_lib::servers::Found>,
+    },
+    /// Where skills come from: a folder, a git URL or owner/repo; then a branch, tag or commit.
+    SkillSource,
+    SkillRef {
+        source: String,
+    },
+    /// The task harness's model turns per attempt; 0 for each agent's own limit.
+    Turns,
+    /// A fork's own monthly cap in dollars (optional).
+    ForkCap {
+        agent: String,
+        at: Option<i64>,
+    },
     /// A secret's name, then its value.
     SecretName,
     SecretValue {
@@ -169,6 +229,8 @@ pub struct Crew {
     sel: usize,
     recent: Vec<(String, String)>,
     recent_for: String,
+    /// The fork `P` was pressed on once; a second `P` promotes it.
+    armed: Option<String>,
 }
 
 impl Crew {
@@ -208,10 +270,24 @@ impl Crew {
 
     pub fn key(&mut self, k: &KeyEvent, st: &AppState, ns: &str) -> Out {
         if up_down(k, &mut self.sel, self.agents.len()) {
+            self.armed = None;
             let _ = self.load_recent(st, ns);
             return Out::None;
         }
         let Some(a) = self.agents.get(self.sel) else { return Out::None };
+        if k.code == KeyCode::Char('P') {
+            if a.forked_from.is_none() {
+                return Out::Toast(format!("{} isn't a fork; P promotes a fork over its parent", a.name));
+            }
+            let id = a.id.clone();
+            if self.armed.as_deref() == Some(id.as_str()) {
+                self.armed = None;
+                return Out::Op(Op::Promote { id });
+            }
+            let name = a.name.clone();
+            self.armed = Some(id);
+            return Out::Toast(format!("P again: {name} takes its parent's place; the parent is stopped and kept as -archived"));
+        }
         let live = matches!(a.status.as_str(), "running" | "starting" | "restarting");
         let action = match k.code {
             KeyCode::Char('s') if live => "stop",
@@ -220,6 +296,8 @@ impl Crew {
             KeyCode::Char('p') if live => "pause",
             KeyCode::Char('t') if !a.master => return Out::Ask(Ask::NewTask { agent: a.id.clone() }),
             KeyCode::Char('m') => return Out::AgentModel(a.id.clone()),
+            KeyCode::Char('f') if !a.master => return Out::Fork(a.id.clone()),
+            KeyCode::Char('v') if a.forked_from.is_some() => return Out::Compare(a.id.clone()),
             KeyCode::Enter | KeyCode::Char('c') if !a.master => return Out::ChatWith(a.id.clone()),
             KeyCode::Char('r') => "restart",
             _ => return Out::None,
@@ -330,6 +408,12 @@ impl Board {
                     return Out::Ask(Ask::SendBack { id: t.id.clone() });
                 }
             }
+            KeyCode::Char('p') => {
+                if let Some(t) = self.selected() {
+                    let request = if t.description.is_empty() { t.title.clone() } else { format!("{}: {}", t.title, t.description) };
+                    return Out::RunFor(request);
+                }
+            }
             _ => {
                 let len = self.column(self.col).len();
                 up_down(k, &mut self.row, len);
@@ -396,6 +480,9 @@ impl Board {
         if self.selected().is_some_and(|t| t.status == "review") {
             k.extend([("y", "approve"), ("x", "send back")]);
         }
+        if self.selected().is_some() {
+            k.push(("p", "run a playbook on it"));
+        }
         k
     }
 }
@@ -419,6 +506,8 @@ pub struct Playbooks {
     books: Vec<kalypso_lib::playbook::PlaybookInfo>,
     runs: Vec<kalypso_lib::playbook::PlaybookRun>,
     sel: usize,
+    /// The run `s` was pressed on once; a second `s` skips its phase.
+    armed: Option<String>,
 }
 
 impl Playbooks {
@@ -445,9 +534,22 @@ impl Playbooks {
 
     pub fn key(&mut self, k: &KeyEvent, st: &AppState, ns: &str) -> Out {
         if up_down(k, &mut self.sel, self.books.len()) {
+            self.armed = None;
             return Out::None;
         }
         let Some(b) = self.books.get(self.sel) else { return Out::None };
+        if k.code == KeyCode::Char('s') {
+            let Some(r) = self.runs.iter().find(|r| r.name == b.name && matches!(r.status.as_str(), "running" | "waiting")) else {
+                return Out::Toast("No run of it is going.".into());
+            };
+            if self.armed.as_deref() == Some(r.id.as_str()) {
+                self.armed = None;
+                return Out::Op(Op::PlaybookSkip { id: r.id.clone() });
+            }
+            let phase = r.phase.clone();
+            self.armed = Some(r.id.clone());
+            return Out::Toast(format!("s again to skip {phase}: its open tasks are cancelled"));
+        }
         match k.code {
             KeyCode::Enter | KeyCode::Char('r') if !b.error.is_empty() => {
                 Out::Toast(format!("{} can't run: {}", b.name, short(&b.error, 80)))
@@ -757,12 +859,30 @@ impl Sandboxes {
 pub struct Spend {
     overview: Option<kalypso_lib::budget::BudgetOverview>,
     summary: Option<kalypso_lib::gateway::UsageSummary>,
+    /// The five most expensive runs of the last 30 days.
+    costly: Vec<kalypso_lib::gateway::UsageRun>,
+    /// Over the last 30 days: (done, failed, what they cost in dollars).
+    ended: (usize, usize, f64),
 }
 
 impl Spend {
     pub fn load(&mut self, st: &AppState, ns: &str) -> Res<()> {
         self.overview = Some(ipc::budget_overview(Core(st), ns.into())?);
         self.summary = Some(ipc::usage_summary(Core(st), Some(ns.into()), Some(14))?);
+        self.costly = ipc::usage_runs(Core(st), ns.into(), Some(30), Some(true))?;
+        // Failed tasks count in: that money was spent getting work done. Times are UTC text.
+        let since = (chrono::Utc::now() - chrono::Duration::days(30)).format("%Y-%m-%d %H:%M:%S").to_string();
+        self.ended = (0, 0, 0.0);
+        for t in ipc::task_list(Core(st), ns.into())? {
+            if matches!(t.status.as_str(), "done" | "failed") && t.finished_at.as_deref().is_some_and(|f| f >= since.as_str()) {
+                if t.status == "done" {
+                    self.ended.0 += 1
+                } else {
+                    self.ended.1 += 1
+                }
+                self.ended.2 += t.cost_usd;
+            }
+        }
         Ok(())
     }
 
@@ -841,8 +961,34 @@ impl Spend {
                 Cell::from(Line::from(dim(format!("{} calls", g.totals.requests))).right_aligned()),
             ])
         });
-        let widths = [Constraint::Length(28), Constraint::Length(22), Constraint::Length(10), Constraint::Length(12)];
+        let [models, costly] = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).spacing(1).areas(models);
+        let widths = [Constraint::Min(16), Constraint::Length(22), Constraint::Length(10), Constraint::Length(12)];
         f.render_widget(Table::new(rows, widths).column_spacing(2).block(panel("By model", false)), models);
+
+        let (done, failed, spent) = self.ended;
+        let per_task = if done > 0 {
+            format!("${:.2} per done task, 30 days ({done} done, {failed} failed)", spent / done as f64)
+        } else {
+            "no task done in 30 days".into()
+        };
+        let rows = self.costly.iter().map(|r| {
+            let t = &r.totals;
+            let mut why = vec![format!("{} calls", t.requests), format!("context {}", tokens(r.context_max))];
+            if t.errors > 0 {
+                why.push(format!("{} retried", t.errors));
+            }
+            if r.loop_stops > 0 {
+                why.push(format!("{} loop stops", r.loop_stops));
+            }
+            Row::new(vec![
+                Cell::from(r.source.clone()),
+                Cell::from(Line::from(money(t.cost_micros)).right_aligned()),
+                Cell::from(dim(why.join(" · "))),
+            ])
+        });
+        let widths = [Constraint::Length(18), Constraint::Length(9), Constraint::Min(20)];
+        let title = format!("Most expensive · {per_task}");
+        f.render_widget(Table::new(rows, widths).column_spacing(2).block(panel(&title, false)), costly);
     }
 }
 
@@ -971,6 +1117,7 @@ impl Servers {
         let s = self.list.get(self.sel);
         match (k.code, s) {
             (KeyCode::Char('n'), _) => Out::Op(Op::ServerImport),
+            (KeyCode::Char('i'), _) => Out::Ask(Ask::ImportFile),
             (KeyCode::Char('r' | 'c') | KeyCode::Enter, Some(s)) => Out::Op(Op::ServerCheck { id: s.id.clone() }),
             (KeyCode::Char('T'), Some(s)) if s.status == "host_key_changed" => Out::Op(Op::ServerTrust { id: s.id.clone() }),
             (KeyCode::Char('d' | 'X'), Some(s)) if self.armed.as_deref() == Some(s.id.as_str()) => {
@@ -991,7 +1138,7 @@ impl Servers {
                 f,
                 area,
                 "No servers yet",
-                "Press n to add the hosts in your ~/.ssh/config. Agents reach them through KALYPSO, never with the key.",
+                "Press n to add the hosts in your ~/.ssh/config, or i to import an Ansible inventory or CSV. Agents reach them through KALYPSO, never with the key.",
             );
         }
         let t = th();
@@ -1016,6 +1163,7 @@ impl Servers {
                 Cell::from(dim(system)),
                 Cell::from(dim(s.engines.join(" "))),
                 Cell::from(dim(s.latency_ms.map(|m| format!("{m} ms")).unwrap_or_default())),
+                Cell::from(Span::styled(s.tags.join(" "), Style::new().fg(t.accent))),
             ])
         });
         let table = Table::new(
@@ -1028,9 +1176,14 @@ impl Servers {
                 Constraint::Length(22),
                 Constraint::Length(14),
                 Constraint::Length(7),
+                Constraint::Min(10),
             ],
         )
-        .header(Row::new(vec!["", "name", "status", "address", "system", "engines", "ping"]).style(Style::new().fg(t.dim)).bottom_margin(1))
+        .header(
+            Row::new(vec!["", "name", "status", "address", "system", "engines", "ping", "tags"])
+                .style(Style::new().fg(t.dim))
+                .bottom_margin(1),
+        )
         .column_spacing(2)
         .block(panel(&format!("Servers · {}", self.list.len()), true));
         f.render_widget(table, area);
@@ -1041,6 +1194,177 @@ impl Servers {
                 let line = Rect { x: area.x + 3, y, width: area.width.saturating_sub(6), height: 1 };
                 f.render_widget(Paragraph::new(dim(format!("{}: {}", s.name, s.reason))), line);
             }
+        }
+    }
+}
+
+/// Policies: calls waiting for approval on top, then every policy that applies here.
+#[derive(Default)]
+pub struct Policies {
+    list: Vec<Policy>,
+    sel: usize,
+    /// Showing the picked policy's rule and spec.
+    open: bool,
+    /// The policy `d` was pressed on once; a second `d` deletes it.
+    armed: Option<String>,
+}
+
+/// A spec's kind and what it checks, in words, as the desktop app says it.
+fn spec_line(s: &Spec) -> (&'static str, String) {
+    let list = |v: &[String]| v.join(", ");
+    match s {
+        Spec::Command { patterns } => ("command", format!("Commands matching {} pattern(s)", patterns.len())),
+        Spec::Path { allow, deny } => ("path", format!("allow {} · deny {}", list(allow), list(deny))),
+        Spec::Host { allow, deny } => ("host", format!("allow {} host(s) · deny {}", allow.len(), list(deny))),
+        Spec::Secrets => ("secrets", "Any secret value of this namespace".into()),
+        Spec::Cost { max } => ("cost", format!("Calls over ${:.2}", *max as f64 / 1e6)),
+        Spec::Text => ("text", "Plain language: checked by the judge".into()),
+        Spec::SecretRequest { names } if names.is_empty() => ("secret_request", "Any on-request secret".into()),
+        Spec::SecretRequest { names } => ("secret_request", format!("Requests for {}", list(names))),
+        Spec::Server { names, tags } => {
+            let on: Vec<String> = names.iter().cloned().chain(tags.iter().map(|t| format!("servers tagged {t}"))).collect();
+            ("server", if on.is_empty() { "Commands on any server".into() } else { format!("Commands on {}", on.join(" or ")) })
+        }
+    }
+}
+
+impl Policies {
+    pub fn load(&mut self, st: &AppState, ns: &str) -> Res<()> {
+        self.list = ipc::policy_list(Core(st), ns.into())?;
+        Ok(())
+    }
+
+    pub fn click(&mut self, row: usize) {
+        self.sel = row.saturating_sub(3);
+    }
+
+    pub fn key(&mut self, k: &KeyEvent, approvals: &[Value]) -> Out {
+        let len = approvals.len() + self.list.len();
+        if up_down(k, &mut self.sel, len) {
+            self.armed = None;
+            return Out::None;
+        }
+        let a = approvals.get(self.sel);
+        let p = self.sel.checked_sub(approvals.len()).and_then(|i| self.list.get(i));
+        match (k.code, a, p) {
+            (KeyCode::Char('y'), Some(a), _) => Out::Decide { id: s(a, "id").into(), approve: true, remember: false },
+            (KeyCode::Char('x'), Some(a), _) => Out::Decide { id: s(a, "id").into(), approve: false, remember: false },
+            (KeyCode::Char('n'), ..) => Out::NewPolicy,
+            (KeyCode::Enter, _, Some(_)) => {
+                self.open = !self.open;
+                Out::None
+            }
+            (KeyCode::Esc | KeyCode::Char('h'), ..) => {
+                self.open = false;
+                Out::None
+            }
+            (KeyCode::Char('d'), _, Some(p)) if self.armed.as_deref() == Some(p.id.as_str()) => {
+                self.armed = None;
+                Out::Op(Op::PolicyDelete { id: p.id.clone(), name: p.name.clone() })
+            }
+            (KeyCode::Char('d'), _, Some(p)) => {
+                self.armed = Some(p.id.clone());
+                Out::Toast(format!("d again to delete {}", p.name))
+            }
+            _ => Out::None,
+        }
+    }
+
+    /// The `n` form: a server policy, by names and tags.
+    pub fn form(ns: &str) -> crate::form::Form {
+        let q = |header: &str, question: &str, options: &[(&str, &str)]| Question {
+            header: header.into(),
+            question: question.into(),
+            options: options.iter().map(|(l, d)| Choice { label: l.to_string(), description: d.to_string() }).collect(),
+            multi: false,
+        };
+        crate::form::Form::new(Asked {
+            id: "policy-new".into(),
+            ns: ns.into(),
+            from: "New server policy".into(),
+            questions: vec![
+                q("Name", "What is the policy called?", &[]),
+                q("Servers", "Server names, comma separated (globs like db-*). Empty with no tags: every server.", &[]),
+                q("Tags", "Server tags, comma separated (prod, staging).", &[]),
+                q(
+                    "Action",
+                    "What happens when an agent runs a command there?",
+                    &[("approve", "ask you first"), ("block", "never run it"), ("warn", "run it and log a warning")],
+                ),
+            ],
+            asked_at: String::new(),
+        })
+    }
+
+    /// The form's answers as a new policy.
+    pub fn submitted(answers: &[Answer]) -> Out {
+        let text = |i: usize| answers.get(i).map(|a| a.other.trim().to_string()).unwrap_or_default();
+        let split = |i: usize| text(i).split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect::<Vec<_>>();
+        let enforcement = answers.get(3).and_then(|a| a.picked.first().cloned()).unwrap_or_else(|| text(3));
+        let spec = Spec::Server { names: split(1), tags: split(2) };
+        let rule = spec_line(&spec).1;
+        Out::Op(Op::PolicyCreate(NewPolicy {
+            name: text(0),
+            rule,
+            category: "deploy".into(),
+            enforcement,
+            applies_to: None,
+            spec,
+            everywhere: None,
+        }))
+    }
+
+    pub fn draw(&self, f: &mut ratatui::Frame, area: Rect, approvals: &[Value]) {
+        if approvals.is_empty() && self.list.is_empty() {
+            return empty(f, area, "No policies", "Press n to add a server policy.");
+        }
+        let t = th();
+        let sel = self.sel.min((approvals.len() + self.list.len()).saturating_sub(1));
+        let p = sel.checked_sub(approvals.len()).and_then(|i| self.list.get(i));
+        let [table_area, detail] =
+            Layout::vertical([Constraint::Min(5), Constraint::Length(if self.open && p.is_some() { 10 } else { 0 })])
+                .spacing(1)
+                .areas(area);
+        let bar = |picked: bool| Cell::from(if picked { "▌" } else { " " }).style(Style::new().fg(t.accent));
+        let name = |n: String, picked: bool| Cell::from(n).style(if picked { Style::new().fg(t.accent).bold() } else { Style::new() });
+        let waiting = approvals.iter().enumerate().map(|(i, a)| {
+            Row::new(vec![
+                bar(i == sel),
+                name(s(a, "policy").to_string(), i == sel),
+                Cell::from(Span::styled("● waiting", Style::new().fg(t.yellow))),
+                Cell::from(Span::styled("y / x", Style::new().fg(t.yellow))),
+                Cell::from(format!("{}: {}", s(a, "source"), s(a, "action"))),
+            ])
+        });
+        let policies = self.list.iter().enumerate().map(|(j, p)| {
+            let picked = approvals.len() + j == sel;
+            let (kind, what) = spec_line(&p.spec);
+            let row = Row::new(vec![
+                bar(picked),
+                name(p.name.clone(), picked),
+                Cell::from(dim(kind)),
+                Cell::from(p.enforcement.clone()),
+                Cell::from(dim(what)),
+            ]);
+            if p.enabled {
+                row
+            } else {
+                row.style(Style::new().fg(t.faint))
+            }
+        });
+        let table = Table::new(
+            waiting.chain(policies),
+            [Constraint::Length(1), Constraint::Min(20), Constraint::Length(14), Constraint::Length(8), Constraint::Min(20)],
+        )
+        .header(Row::new(vec!["", "name", "kind", "action", "check"]).style(Style::new().fg(t.dim)).bottom_margin(1))
+        .column_spacing(2)
+        .block(panel(&format!("Policies · {} · {} waiting", self.list.len(), approvals.len()), true));
+        f.render_widget(table, table_area);
+        if let Some(p) = p.filter(|_| self.open) {
+            let mut lines = vec![Line::from(Span::from(p.rule.clone())), Line::default()];
+            let spec = serde_json::to_string_pretty(&p.spec).unwrap_or_default();
+            lines.extend(spec.lines().map(|l| Line::from(dim(l.to_string()))));
+            f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(panel(&p.name, false)), detail);
         }
     }
 }

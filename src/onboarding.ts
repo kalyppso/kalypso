@@ -1,4 +1,5 @@
 import type { NewPolicy } from "./bindings/NewPolicy";
+import type { Skill } from "./bindings/Skill";
 
 // The setup interview's answers (#158) and the starting setup they lead to. Pure, so it can be
 // tested; Onboarding.tsx asks the questions and applies what the user keeps. The profile stays in
@@ -23,6 +24,8 @@ export type Profile = {
 };
 
 export const PROFILE_KEY = "profile";
+/** Settings key set once the interview is finished ("done") or skipped ("skipped"). */
+export const MARK_KEY = "onboarding";
 export const ROLES = ["Developer", "Data", "Ops", "Researcher", "Writer", "Founder"];
 export const WORK = ["Web app", "Backend", "Infra", "Data pipelines", "Docs"];
 export const CARE: { id: Care; label: string; hint: string }[] = [
@@ -51,22 +54,38 @@ export function pickModels(providers: string[]): Models | null {
   return providers[0] ? { runtime: "openai-compat", provider: providers[0] } : null;
 }
 
-export type CrewMember = { name: string; role: string; strong: boolean; repo: boolean };
+/** `skills`: words that point to an installed skill suited to the agent (matched at a word start). */
+export type CrewMember = { name: string; role: string; strong: boolean; repo: boolean; skills: string[] };
 /** A first crew suited to the work: at least one agent, at most three. */
 export function crewFor(p: Profile): CrewMember[] {
   const w = new Set(p.work);
   const crew: CrewMember[] = [];
   if (w.has("Web app") || w.has("Backend") || (p.role === "Developer" && !w.size)) {
-    crew.push({ name: "coder", role: "Writes and changes code in your repositories.", strong: true, repo: true });
-    crew.push({ name: "reviewer", role: "Reviews changes and pull requests, and says what to fix.", strong: false, repo: true });
+    crew.push({ name: "coder", role: "Writes and changes code in your repositories.", strong: true, repo: true, skills: ["coding", "refactor", "test", "debug", "frontend", "backend"] });
+    crew.push({ name: "reviewer", role: "Reviews changes and pull requests, and says what to fix.", strong: false, repo: true, skills: ["review", "pull request", "lint", "security", "audit"] });
   }
-  if (w.has("Infra") || p.role === "Ops") crew.push({ name: "ops", role: "Looks after infrastructure: configs, deploys and incidents.", strong: true, repo: true });
-  if (w.has("Data pipelines") || p.role === "Data") crew.push({ name: "analyst", role: "Works with data: queries, pipelines and reports.", strong: true, repo: false });
-  if (w.has("Docs") || p.role === "Writer") crew.push({ name: "writer", role: "Writes and keeps docs up to date.", strong: false, repo: true });
-  if (p.role === "Researcher" && !crew.length) crew.push({ name: "researcher", role: "Finds and sums up sources.", strong: false, repo: false });
-  if (!crew.length) crew.push({ name: "helper", role: "A general helper for whatever you hand it.", strong: false, repo: true });
+  if (w.has("Infra") || p.role === "Ops") crew.push({ name: "ops", role: "Looks after infrastructure: configs, deploys and incidents.", strong: true, repo: true, skills: ["deploy", "infra", "docker", "kubernetes", "terraform", "incident", "monitor"] });
+  if (w.has("Data pipelines") || p.role === "Data") crew.push({ name: "analyst", role: "Works with data: queries, pipelines and reports.", strong: true, repo: false, skills: ["data", "sql", "query", "csv", "pipeline", "notebook"] });
+  if (w.has("Docs") || p.role === "Writer") crew.push({ name: "writer", role: "Writes and keeps docs up to date.", strong: false, repo: true, skills: ["docs", "documentation", "writing", "readme", "changelog"] });
+  if (p.role === "Researcher" && !crew.length) crew.push({ name: "researcher", role: "Finds and sums up sources.", strong: false, repo: false, skills: ["research", "search", "summar", "paper"] });
+  if (!crew.length) crew.push({ name: "helper", role: "A general helper for whatever you hand it.", strong: false, repo: true, skills: [] });
   return crew.slice(0, 3);
 }
+
+/** Installed Toolkit skills that suit an agent, at most three. Only skills given to chosen agents:
+ *  ones for every agent already reach it, and ones for kalypso only stay that way. */
+export function skillsFor(c: CrewMember, installed: Skill[]): Skill[] {
+  const words = c.skills.map((w) => new RegExp(`\\b${w}`, "i"));
+  return installed.filter((s) => s.enabled && s.scope === "chosen" && words.some((w) => w.test(`${s.name} ${s.description}`))).slice(0, 3);
+}
+
+/** First launch opens the interview unless it was finished or skipped, or the older setup was done. */
+export const opensInterview = (mark: unknown, setup: unknown) => !mark && !(setup as { done?: boolean } | null)?.done;
+
+/** Close the interview as finished or skipped. Skipping creates nothing: the app starts empty and
+ *  still works, and the interview doesn't open again on the next launch. */
+export const markInterview = (api: { settingsSet: (key: string, value: unknown) => Promise<unknown> }, mark: "done" | "skipped") =>
+  api.settingsSet(MARK_KEY, mark);
 
 type Enf = "block" | "approve" | "warn";
 /** The starting rule set for a level of care. Checkable rules only: no plain-language ones that need the judge. */

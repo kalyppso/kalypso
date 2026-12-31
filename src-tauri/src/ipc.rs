@@ -386,11 +386,12 @@ pub fn usage_summary(s: Core<'_>, ns: Option<String>, days: Option<u32>) -> Resu
     gateway::summary(&s.db, ns.as_deref(), days.unwrap_or(30))
 }
 
-/// The namespace's recent runs with what each cost (#131).
+/// The namespace's recent runs with what each cost (#131), or with `by_cost` the five most expensive.
 #[tauri::command]
-pub fn usage_runs(s: Core<'_>, ns: String, days: Option<u32>) -> Result<Vec<gateway::UsageRun>> {
+pub fn usage_runs(s: Core<'_>, ns: String, days: Option<u32>, by_cost: Option<bool>) -> Result<Vec<gateway::UsageRun>> {
     ensure_ns(&s, &ns)?;
-    gateway::runs(&s.db, &ns, days.unwrap_or(30), 100)
+    let by_cost = by_cost.unwrap_or(false);
+    gateway::runs(&s.db, &ns, days.unwrap_or(30), if by_cost { 5 } else { 100 }, by_cost)
 }
 
 /// One run's model requests, each with its tokens and cost.
@@ -518,6 +519,19 @@ pub fn policy_second_opinion(s: Core<'_>, ns: String) -> Result<bool> {
 pub fn policy_second_opinion_set(s: Core<'_>, ns: String, on: bool) -> Result<()> {
     ensure_ns(&s, &ns)?;
     crate::policy::set_second_opinion(&s.db, &ns, on)
+}
+
+/// Whether the cheap model answers small questions such as task routing in a namespace (#132).
+#[tauri::command]
+pub fn decisions_enabled(s: Core<'_>, ns: String) -> Result<bool> {
+    ensure_ns(&s, &ns)?;
+    Ok(crate::gateway::decisions::enabled(&s.db, &ns))
+}
+
+#[tauri::command]
+pub fn decisions_enabled_set(s: Core<'_>, ns: String, on: bool) -> Result<()> {
+    ensure_ns(&s, &ns)?;
+    crate::gateway::decisions::set_enabled(&s.db, &ns, on)
 }
 
 #[tauri::command]
@@ -828,7 +842,8 @@ pub async fn channel_test(s: Core<'_>, ns: String, id: String) -> Result<()> {
 }
 
 /// Memories for the Memory page (#129): all of them, narrowed by scope, agent or a search.
-#[tauri::command]
+// Async: with a provider embedding model, a search makes a network call.
+#[tauri::command(async)]
 pub fn memory_list(
     s: Core<'_>,
     ns: String,
@@ -849,7 +864,8 @@ pub fn memory_list(
 }
 
 /// A memory you add, shared by every agent in the namespace.
-#[tauri::command]
+// Async: with a provider embedding model, a search makes a network call.
+#[tauri::command(async)]
 pub fn memory_add(s: Core<'_>, ns: String, text: String, about: Option<String>) -> Result<crate::memory::Memory> {
     ensure_ns(&s, &ns)?;
     Ok(crate::memory::remember(&s.db, &ns, None, &text, about.as_deref(), false)?.memory)
@@ -1165,6 +1181,32 @@ pub fn skill_assign(s: Core<'_>, ns: String, id: String, agent_id: String, on: b
     crate::skills::assign(&s.db, &ns, &id, &agent_id, on)
 }
 
+/// The skills in a folder or git repository, with its README, to show before installing.
+#[tauri::command]
+pub async fn skill_lookup(source: String, git_ref: String) -> Result<crate::skills::SkillLookup> {
+    crate::skills::lookup(&source, &git_ref).await
+}
+
+/// Install skills from a folder or git repository, at the commit `skill_lookup` showed.
+#[tauri::command]
+pub async fn skill_install(s: Core<'_>, ns: String, source: String, sha: String, paths: Vec<String>) -> Result<Vec<crate::skills::Skill>> {
+    ensure_ns(&s, &ns)?;
+    crate::skills::install(&s.db, &ns, &source, &sha, &paths).await
+}
+
+/// Installed skills (all, or one) whose source has a newer version.
+#[tauri::command]
+pub async fn skill_updates(s: Core<'_>, ns: String, id: Option<String>) -> Result<Vec<crate::skills::SkillUpdate>> {
+    ensure_ns(&s, &ns)?;
+    crate::skills::updates(&s.db, &ns, id.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn skill_update(s: Core<'_>, ns: String, id: String, sha: String) -> Result<crate::skills::Skill> {
+    ensure_ns(&s, &ns)?;
+    crate::skills::update(&s.db, &ns, &id, &sha).await
+}
+
 // Playbooks (#135).
 
 #[tauri::command]
@@ -1199,6 +1241,22 @@ pub fn playbook_approve(s: Core<'_>, ns: String, source: String, content: String
     crate::playbook::approve(&s.db, &ns, &source, &content)
 }
 
+/// The repository's agent files a run would make agents from, for the user to approve before it starts.
+#[tauri::command]
+pub async fn playbook_agent_files(
+    s: Core<'_>,
+    ns: String,
+    source: String,
+    name: String,
+    repo: Option<String>,
+) -> Result<crate::playbook::AgentFiles> {
+    ensure_ns(&s, &ns)?;
+    let p = crate::playbook::resolve(&s.db, &s.vault, &s.github, &ns, &source, &name).await?;
+    let files = crate::playbook::role_files(&s.db, &s.vault, &s.github, &ns, &p, &repo.unwrap_or_default()).await?;
+    crate::playbook::agent_files(&s.db, &ns, &files)
+}
+
+/// `files_version` is the version of the agent files the user was shown and said yes to.
 #[tauri::command]
 pub async fn playbook_start(
     s: Core<'_>,
@@ -1207,10 +1265,16 @@ pub async fn playbook_start(
     name: String,
     request: String,
     repo: Option<String>,
+    files_version: Option<String>,
 ) -> Result<crate::playbook::PlaybookRun> {
     ensure_ns(&s, &ns)?;
     let p = crate::playbook::resolve(&s.db, &s.vault, &s.github, &ns, &source, &name).await?;
-    let run = crate::playbook::start(&s.db, &s.rt, &ns, &p, &request, repo.as_deref().unwrap_or_default(), "user").await?;
+    let repo = repo.unwrap_or_default();
+    let files = crate::playbook::role_files(&s.db, &s.vault, &s.github, &ns, &p, &repo).await?;
+    if files_version.is_some_and(|v| v == crate::playbook::files_version(&files)) {
+        crate::playbook::approve_files(&s.db, &ns, &files, "user")?;
+    }
+    let run = crate::playbook::start(&s.db, &s.rt, &ns, &p, &files, &request, &repo, "user").await?;
     crate::playbook::wake(&s.db, &s.board, &ns).await;
     s.board.changed(&ns);
     Ok(run)
@@ -1226,6 +1290,29 @@ pub fn playbook_runs(s: Core<'_>, ns: String) -> Result<Vec<crate::playbook::Pla
 pub async fn playbook_stop(s: Core<'_>, ns: String, id: String) -> Result<crate::playbook::PlaybookRun> {
     ensure_ns(&s, &ns)?;
     crate::playbook::stop(&s.db, &s.board, &ns, &id, "you").await
+}
+
+/// Skip the run's current phase; the user confirmed it in the run view.
+#[tauri::command]
+pub async fn playbook_skip(s: Core<'_>, ns: String, id: String) -> Result<crate::playbook::PlaybookRun> {
+    ensure_ns(&s, &ns)?;
+    crate::playbook::skip(&s.db, &s.board, &ns, &id, "you").await?;
+    crate::playbook::wake(&s.db, &s.board, &ns).await;
+    crate::playbook::get(&s.db, &ns, &id)
+}
+
+/// A playbook being written, read for the editor.
+#[tauri::command]
+pub fn playbook_check(s: Core<'_>, ns: String, content: String) -> Result<crate::playbook::PlaybookInfo> {
+    ensure_ns(&s, &ns)?;
+    crate::playbook::check_text(&s.db, &ns, &content)
+}
+
+/// A Claude Code skill, command or AGENTS.md, as a skill or an instruction. Says what it made.
+#[tauri::command]
+pub fn playbook_import(s: Core<'_>, ns: String, kind: String, name: String, content: String) -> Result<String> {
+    ensure_ns(&s, &ns)?;
+    crate::playbook::import_file(&s.db, &ns, &kind, &name, &content)
 }
 
 /// A Claude Code subagent file as a new agent, on the model the user picks.
@@ -1305,6 +1392,23 @@ pub async fn agent_fork_diff(s: Core<'_>, ns: String, id: String, path: String) 
 pub async fn agent_fork_apply(s: Core<'_>, ns: String, id: String, paths: Vec<String>) -> Result<usize> {
     ensure_ns(&s, &ns)?;
     agent::fork::apply(&s.db, &s.rt, &ns, &id, &paths).await
+}
+
+/// Promote a fork: its parent is stopped and archived, and the fork takes its name.
+#[tauri::command]
+pub async fn agent_fork_promote(s: Core<'_>, ns: String, id: String) -> Result<AgentRecord> {
+    ensure_ns(&s, &ns)?;
+    // Checked before the stop, so a refused promote leaves the parent running.
+    let parent = agent::fork::promotable(&s.db, &ns, &id)?;
+    s.agents.stop(&ns, &parent.id, "replaced by its fork").await?;
+    agent::fork::promote(&s.db, &ns, &id)
+}
+
+/// A fork's and its parent's conversations after the fork point, to compare them.
+#[tauri::command]
+pub fn agent_fork_transcripts(s: Core<'_>, ns: String, id: String) -> Result<agent::fork::ForkTranscripts> {
+    ensure_ns(&s, &ns)?;
+    agent::fork::transcripts(&s.db, &ns, &id)
 }
 
 // ---------- kalypso's changes (#146) ----------
@@ -1465,6 +1569,12 @@ pub fn server_import_ssh_config() -> Result<Vec<crate::servers::Found>> {
 #[tauri::command]
 pub fn server_import_csv(text: String) -> Result<Vec<crate::servers::Found>> {
     crate::servers::parse_csv(&text)
+}
+
+/// Servers in an Ansible inventory (INI or YAML) the person picked.
+#[tauri::command]
+pub fn server_import_ansible(text: String) -> Result<Vec<crate::servers::Found>> {
+    crate::servers::parse_ansible(&text)
 }
 
 /// A private key named by `~/.ssh/config`, read only from `~/.ssh` so the import can't be

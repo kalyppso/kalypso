@@ -68,6 +68,14 @@ pub enum Spec {
         #[serde(default)]
         names: Vec<String>,
     },
+    /// Commands on the namespace's servers (#71) named in `names` (globs like `db-*`) or tagged
+    /// with one of `tags`. Both empty: every server.
+    Server {
+        #[serde(default)]
+        names: Vec<String>,
+        #[serde(default)]
+        tags: Vec<String>,
+    },
 }
 
 /// LLM provider format used by the text-policy judge.
@@ -153,6 +161,10 @@ pub struct ToolCall {
     #[serde(default)]
     #[ts(optional, type = "number")]
     pub cost: Option<i64>,
+    /// For a command on a server (`tool` is `server:<name>`), that server's tags.
+    #[serde(default)]
+    #[ts(optional)]
+    pub server_tags: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -249,6 +261,16 @@ pub fn validate_spec(spec: &Spec) -> Result<()> {
             }
         }
         Spec::Cost { max } if *max <= 0 => return bad("the cost limit must be more than $0".into()),
+        Spec::Server { names, tags } => {
+            for n in names {
+                if n.trim().is_empty() || glob(&n.to_ascii_lowercase()).is_err() {
+                    return bad(format!("{n} is not a server name or pattern (use web-1 or db-*)"));
+                }
+            }
+            if tags.iter().any(|t| t.trim().is_empty()) {
+                return bad("a tag can't be empty".into());
+            }
+        }
         Spec::SecretRequest { names } => {
             for n in names {
                 let ok =
@@ -317,6 +339,17 @@ fn check_spec(spec: &Spec, call: &ToolCall, secrets: &[String]) -> Option<String
             let name = call.tool.as_deref()?;
             let matches = names.is_empty() || names.iter().any(|n| glob(n).is_ok_and(|g| g.is_match(name)));
             matches.then(|| format!("a request for the secret {name}"))
+        }
+        Spec::Server { names, tags } => {
+            let name = call.tool.as_deref()?.strip_prefix("server:")?;
+            let lower = name.to_ascii_lowercase();
+            let by_name = names.iter().any(|n| glob(&n.to_ascii_lowercase()).is_ok_and(|g| g.is_match(&lower)));
+            let tag = call.server_tags.iter().flatten().find(|t| tags.iter().any(|w| w.trim().eq_ignore_ascii_case(t)));
+            match tag {
+                Some(t) => Some(format!("{name} is tagged {t}")),
+                None if by_name || (names.is_empty() && tags.is_empty()) => Some(format!("a command on {name}")),
+                None => None,
+            }
         }
     }
 }
@@ -444,7 +477,7 @@ pub fn find_judge(db: &Db, vault: &Vault, ns: &str) -> Result<Judge> {
     judge_at(db, vault, ns, provider, model)
 }
 
-fn judge_at(db: &Db, vault: &Vault, ns: &str, provider: &str, model: &str) -> Result<Judge> {
+pub(crate) fn judge_at(db: &Db, vault: &Vault, ns: &str, provider: &str, model: &str) -> Result<Judge> {
     let prefix = secret_prefix(provider);
     let known = preset(provider);
     let base_url = vault
@@ -554,7 +587,9 @@ pub async fn ask_model(
             }
         }
     };
-    let timeout = if preset(provider).is_some_and(|p| p.local) { LOCAL_JUDGE_TIMEOUT } else { JUDGE_TIMEOUT };
+    // A task planner is waited on like a local judge: a slow strong model still beats no plan.
+    let slow = preset(provider).is_some_and(|p| p.local) || who == crate::gateway::router::PLANNER_SOURCE;
+    let timeout = if slow { LOCAL_JUDGE_TIMEOUT } else { JUDGE_TIMEOUT };
     let resp = req.timeout(timeout).send().await.map_err(|e| fail("unreachable", &e))?;
     *status = resp.status().as_u16();
     let refused = resp.error_for_status_ref().err();
@@ -923,11 +958,21 @@ pub fn defaults() -> Vec<NewPolicy> {
             "approve",
             Spec::Host { allow: KNOWN_HOSTS.iter().map(|s| s.to_string()).collect(), deny: vec![] },
         ),
+        new(
+            "Ask before prod servers",
+            "Ask before running anything on a server tagged prod.",
+            "deploy",
+            "approve",
+            Spec::Server { names: vec![], tags: vec![PROD_TAG.into()] },
+        ),
     ]
 }
 
+/// The tag the default server rule asks about.
+pub const PROD_TAG: &str = "prod";
+
 /// Defaults added after the first release, given once to namespaces seeded before them.
-const LATER_DEFAULTS: &[(&str, &str)] = &[("policy.seeded.v2", "No pushes to main")];
+const LATER_DEFAULTS: &[(&str, &str)] = &[("policy.seeded.v2", "No pushes to main"), ("policy.seeded.v3", "Ask before prod servers")];
 
 /// Give `ns` the default policies, once. Deleting them later is respected.
 pub fn seed_defaults(db: &Db, ns: &str) -> Result<()> {
@@ -1140,6 +1185,35 @@ mod tests {
     }
 
     #[test]
+    fn server_rules_match_by_name_or_tag() {
+        let on = |name: &str, tags: &[&str]| ToolCall {
+            kind: "bash".into(),
+            command: Some("uptime".into()),
+            tool: Some(format!("server:{name}")),
+            server_tags: Some(tags.iter().map(|t| t.to_string()).collect()),
+            ..Default::default()
+        };
+        let check = |names: &[&str], tags: &[&str], call: &ToolCall| {
+            let spec =
+                Spec::Server { names: names.iter().map(|s| s.to_string()).collect(), tags: tags.iter().map(|s| s.to_string()).collect() };
+            check_spec(&spec, call, &[])
+        };
+        // The default: prod servers ask, others don't.
+        let db = db();
+        seed_defaults(&db, "work").unwrap();
+        let ps = list(&db, "work").unwrap();
+        assert_eq!(names(&evaluate(&ps, &on("db-1", &["Prod", "eu"]), &[])), ["Ask before prod servers"]);
+        assert!(evaluate(&ps, &on("web-1", &["staging"]), &[]).is_empty());
+        assert!(evaluate(&ps, &bash("uptime"), &[]).is_empty(), "not a server");
+
+        assert_eq!(check(&["db-*"], &[], &on("DB-2", &[])).as_deref(), Some("a command on DB-2"));
+        assert_eq!(check(&["db-*"], &["gpu"], &on("web-1", &["gpu"])).as_deref(), Some("web-1 is tagged gpu"));
+        assert!(check(&["db-*"], &["gpu"], &on("web-1", &["prod"])).is_none());
+        assert!(check(&[], &[], &on("any", &[])).is_some(), "every server");
+        assert!(check(&[], &[], &bash("uptime")).is_none());
+    }
+
+    #[test]
     fn paths_are_normalized_before_checking() {
         let db = db();
         seed_defaults(&db, "work").unwrap();
@@ -1239,10 +1313,10 @@ mod tests {
         let db = db();
         seed_defaults(&db, "work").unwrap();
         let first = list(&db, "work").unwrap();
-        assert_eq!(first.len(), 5);
+        assert_eq!(first.len(), 6);
         delete(&db, "work", &first[0].id).unwrap();
         seed_defaults(&db, "work").unwrap();
-        assert_eq!(list(&db, "work").unwrap().len(), 4, "deleted defaults stay deleted");
+        assert_eq!(list(&db, "work").unwrap().len(), 5, "deleted defaults stay deleted");
 
         let bad = |spec: Spec| validate_spec(&spec).unwrap_err().code();
         assert_eq!(bad(Spec::Command { patterns: vec!["(".into()] }), "invalid");
@@ -1250,6 +1324,8 @@ mod tests {
         assert_eq!(bad(Spec::Path { allow: vec!["work/**".into()], deny: vec![] }), "invalid");
         assert_eq!(bad(Spec::Host { allow: vec!["https://x.com".into()], deny: vec![] }), "invalid");
         assert_eq!(bad(Spec::Cost { max: 0 }), "invalid");
+        assert_eq!(bad(Spec::Server { names: vec!["db-[".into()], tags: vec![] }), "invalid");
+        assert_eq!(bad(Spec::Server { names: vec![], tags: vec![" ".into()] }), "invalid");
         assert_eq!(delete(&db, "lab", &first[1].id).unwrap_err().code(), "not_found");
 
         // Shared policies show up in every namespace.

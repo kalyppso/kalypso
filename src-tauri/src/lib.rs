@@ -139,6 +139,8 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
         ipc::policy_judge_set,
         ipc::policy_second_opinion,
         ipc::policy_second_opinion_set,
+        ipc::decisions_enabled,
+        ipc::decisions_enabled_set,
         ipc::policy_pending,
         ipc::policy_decide,
         ipc::sandbox_providers,
@@ -186,6 +188,7 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
         ipc::server_delete,
         ipc::server_import_ssh_config,
         ipc::server_import_csv,
+        ipc::server_import_ansible,
         ipc::server_read_key,
         ipc::connection_create,
         ipc::connection_test,
@@ -209,6 +212,8 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
         ipc::agent_fork_changes,
         ipc::agent_fork_diff,
         ipc::agent_fork_apply,
+        ipc::agent_fork_promote,
+        ipc::agent_fork_transcripts,
         ipc::mcp_list,
         ipc::mcp_health,
         ipc::mcp_assign,
@@ -216,15 +221,23 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
         ipc::skill_save,
         ipc::skill_delete,
         ipc::skill_assign,
+        ipc::skill_lookup,
+        ipc::skill_install,
+        ipc::skill_updates,
+        ipc::skill_update,
         ipc::playbook_list,
         ipc::playbook_save,
         ipc::playbook_delete,
         ipc::playbook_repo,
         ipc::playbook_approve,
         ipc::playbook_start,
+        ipc::playbook_agent_files,
         ipc::playbook_runs,
         ipc::playbook_stop,
         ipc::playbook_import_role,
+        ipc::playbook_skip,
+        ipc::playbook_check,
+        ipc::playbook_import,
         ipc::prompt_assign,
         ipc::mcp_save,
         ipc::mcp_delete,
@@ -299,6 +312,8 @@ pub async fn boot(dir: &std::path::Path) -> std::result::Result<AppState, Box<dy
     if let Err(e) = gw.listen_sandbox_tcp().await {
         tracing::warn!(error = %e, "sandbox gateway port unavailable; sandboxes on VM engines cannot reach the gateway");
     }
+    // Each sandbox's skills, mounted read-only (#24).
+    skills::init_root(dir.join("skills"));
     // Sandboxes reach the gateway through this socket (Linux engines can mount it).
     #[cfg(target_os = "linux")]
     if let Err(e) = gw.listen_unix(dir.join("run")).await {

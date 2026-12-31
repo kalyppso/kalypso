@@ -5,12 +5,13 @@ import { useNamespaced, useStore } from "../store";
 import { Modal } from "../components/ui";
 import { ConnectProvider, providerModels, useProviders } from "../components/Providers";
 import { askTour, replayWelcome } from "../components/VoiceWelcome";
+import type { Skill } from "../bindings/Skill";
 import { RUNNER_IMAGE } from "./Agents";
 import { askDraft } from "./Chat";
 import { openSetup } from "./Setup";
 import {
-  CARE, PROFILE_KEY, ROLES, WORK, approvalsFor, crewFor, emptyProfile, firstTask, memoryFor, pickModels, playbookFor, rulesFor, suggestCaps,
-  type Profile,
+  CARE, MARK_KEY, PROFILE_KEY, ROLES, WORK, approvalsFor, crewFor, emptyProfile, firstTask, markInterview, memoryFor, opensInterview, pickModels, playbookFor,
+  rulesFor, skillsFor, suggestCaps, type Profile,
 } from "../onboarding";
 
 // The setup interview (#158): a few questions, one per screen, each skippable. The answers are a
@@ -18,7 +19,6 @@ import {
 // created, and applies only what the user keeps. Then it offers the tour. First launch opens it;
 // Settings and the command palette open it again with the saved answers.
 
-const MARK_KEY = "onboarding";
 const PLAYBOOK_NAME = "How I like answers";
 type StepId = "you" | "models" | "code" | "care" | "budget" | "answers" | "review" | "done";
 const STEPS: { id: StepId; title: string }[] = [
@@ -41,10 +41,7 @@ export function Onboarding() {
     if (!isLive() || !state.session) return;
     // First launch: open unless it was finished or skipped, or the older setup was already done.
     Promise.all([api.settingsGet(MARK_KEY), api.settingsGet("setup")])
-      .then(([mark, setup]) => {
-        if (mark || (setup as { done?: boolean } | null)?.done) askTour();
-        else setProfile(emptyProfile());
-      })
+      .then(([mark, setup]) => (opensInterview(mark, setup) ? setProfile(emptyProfile()) : askTour()))
       .catch(() => {});
   }, [state.session]);
   useEffect(() => {
@@ -55,7 +52,7 @@ export function Onboarding() {
   if (!profile || !isLive()) return null;
   // Then the tour, unless the user went straight to a first task (it is offered next launch).
   const close = (mark: "done" | "skipped", tour = true) => {
-    api.settingsSet(MARK_KEY, mark).catch(() => {});
+    markInterview(api, mark).catch(() => {});
     setProfile(null);
     if (tour) askTour();
   };
@@ -195,14 +192,18 @@ type Item = { id: string; label: string; detail: string };
 type Outcome = { label: string; error?: string };
 
 /** What the profile leads to, item by item, each one ticked until the user unticks it. */
-function planItems(p: Profile): Item[] {
+function planItems(p: Profile, installed: Skill[]): Item[] {
   const models = pickModels(p.providers);
   const modelText = (strong: boolean) => !models ? "no model yet: connect a provider first" : "provider" in models ? `${models.provider}'s first model` : strong ? models.strong : models.cheap;
   const care = CARE.find((c) => c.id === p.care)!;
   const ap = approvalsFor(p.care);
   const memory = memoryFor(p);
   return [
-    ...crewFor(p).map((c) => ({ id: `agent:${c.name}`, label: `Agent: ${c.name}`, detail: `${c.role} On ${modelText(c.strong)}, in a sandbox with the agent runner.` })),
+    ...crewFor(p).map((c) => {
+      const skills = skillsFor(c, installed).map((s) => s.name);
+      const withSkills = skills.length ? ` Skills: ${skills.join(", ")}.` : "";
+      return { id: `agent:${c.name}`, label: `Agent: ${c.name}`, detail: `${c.role} On ${modelText(c.strong)}, in a sandbox with the agent runner.${withSkills}` };
+    }),
     { id: "rules", label: `Rules: ${care.label}`, detail: rulesFor(p.care).map((r) => `${r.name} (${r.enforcement === "approve" ? "ask me" : r.enforcement})`).join(", ") },
     { id: "approvals", label: "Approvals", detail: `Held calls wait ${ap.wait} minutes. kalypso may ${ap.manage === "read" ? "look at its own setup, not change it" : "change its own setup"}.` },
     ...(p.daily || p.monthly ? [{ id: "caps", label: "Spending caps", detail: [p.daily ? `$${p.daily} a day` : "", p.monthly ? `$${p.monthly} a month` : ""].filter(Boolean).join(", ") }] : []),
@@ -217,7 +218,10 @@ function Review({ profile, onApplied, onEmpty }: { profile: Profile; onApplied: 
   const { state, dispatch } = useStore();
   const { sandboxes, agents } = useNamespaced();
   const ns = state.ns;
-  const items = planItems(profile);
+  // Skills already in Toolkit: each agent gets the ones that suit it.
+  const [installed, setInstalled] = useState<Skill[]>([]);
+  useEffect(() => { api.skillList(ns).then(setInstalled).catch(() => {}); }, [ns]);
+  const items = planItems(profile, installed);
   const [off, setOff] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
   const [results, setResults] = useState<Outcome[] | null>(null);
@@ -234,6 +238,7 @@ function Review({ profile, onApplied, onEmpty }: { profile: Profile; onApplied: 
       try { await run(); out.push({ label }); } catch (e) { out.push({ label, error: errorMessage(e) }); }
     };
     const crewIds: string[] = [];
+    const assigns: [string, string][] = [];
     const crew = crewFor(profile).filter((c) => on(`agent:${c.name}`));
     if (crew.length) {
       await step(`Crew: ${crew.map((c) => c.name).join(", ")}`, async () => {
@@ -255,16 +260,19 @@ function Review({ profile, onApplied, onEmpty }: { profile: Profile; onApplied: 
         const repo = profile.code === "github" ? profile.repos[0] : undefined;
         const account = repo ? (await api.ghAccounts().catch(() => [])).find((a) => a.namespaces.includes(ns)) : undefined;
         for (const c of crew) {
-          const have = agents.find((a) => a.name === c.name);
-          if (have) { crewIds.push(have.id); continue; }
-          const rec = await api.agentCreate(ns, {
+          const id = agents.find((a) => a.name === c.name)?.id ?? (await api.agentCreate(ns, {
             name: c.name, role: c.role, runtime: models.runtime, model: c.strong ? strong : cheap, sandbox_id: boxId,
             restart: "on-failure", max_restarts: 3, max_turns: 40, ...(c.repo && account ? { repo, repo_account: account.id } : {}),
-          });
-          crewIds.push(rec.id);
+          })).id;
+          crewIds.push(id);
+          for (const s of skillsFor(c, installed)) if (!s.agents.includes(id)) assigns.push([s.id, id]);
         }
       });
     }
+    // Skills are an extra: their own line, so one failing never cuts the crew short.
+    if (assigns.length) await step("Skills", async () => {
+      for (const [skill, agent] of assigns) await api.skillAssign(ns, skill, agent, true);
+    });
     if (on("rules")) await step("Rules", async () => {
       const have = new Set((await api.policyList(ns)).map((r) => r.name));
       for (const r of rulesFor(profile.care)) if (!have.has(r.name)) await api.policyCreate(ns, r);

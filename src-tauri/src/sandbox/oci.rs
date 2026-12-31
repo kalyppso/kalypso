@@ -592,6 +592,19 @@ impl SandboxProvider for OciProvider {
                 ..Default::default()
             });
         }
+        // The agent's skills (#24), read-only. A server's engine can't see this machine's files:
+        // there they travel in KALYPSO_SKILLS.
+        if self.remote.is_none() {
+            if let Some(dir) = crate::skills::mount_source(ns, id)? {
+                mounts.push(Mount {
+                    source: Some(dir),
+                    target: Some(crate::skills::SANDBOX_DIR.into()),
+                    typ: Some(MountTypeEnum::BIND),
+                    read_only: Some(true),
+                    ..Default::default()
+                });
+            }
+        }
         let host = |limits: bool| HostConfig {
             // A tiny init as PID 1 so stop signals are handled and containers stop promptly.
             init: Some(true),

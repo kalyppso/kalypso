@@ -25,6 +25,7 @@ import type { AgentEvent } from "./bindings/AgentEvent";
 import type { AgentPatch } from "./bindings/AgentPatch";
 import type { AgentRecord } from "./bindings/AgentRecord";
 import type { PlaybookInfo } from "./bindings/PlaybookInfo";
+import type { AgentFiles } from "./bindings/AgentFiles";
 import type { PlaybookRun } from "./bindings/PlaybookRun";
 import type { AgentRun } from "./bindings/AgentRun";
 import type { AgentUpdate } from "./bindings/AgentUpdate";
@@ -53,6 +54,8 @@ import type { McpHealth } from "./bindings/McpHealth";
 import type { McpServer } from "./bindings/McpServer";
 import type { Skill } from "./bindings/Skill";
 import type { SkillInput } from "./bindings/SkillInput";
+import type { SkillLookup } from "./bindings/SkillLookup";
+import type { SkillUpdate } from "./bindings/SkillUpdate";
 import type { McpInput } from "./bindings/McpInput";
 import type { ModelProvider } from "./bindings/ModelProvider";
 import type { ProviderInput } from "./bindings/ProviderInput";
@@ -82,6 +85,7 @@ import type { AgentSession } from "./bindings/AgentSession";
 import type { ForkPoint } from "./bindings/ForkPoint";
 import type { NewFork } from "./bindings/NewFork";
 import type { ForkChange } from "./bindings/ForkChange";
+import type { ForkTranscripts } from "./bindings/ForkTranscripts";
 import type { MetricsRange } from "./bindings/MetricsRange";
 import type { MetricsTick } from "./bindings/MetricsTick";
 import type { CleanupReport } from "./bindings/CleanupReport";
@@ -167,6 +171,8 @@ export const api = {
   policyJudgeSet: (ns: string, model: string) => invoke<JudgeStatus>("policy_judge_set", { ns, model }),
   policySecondOpinion: (ns: string) => invoke<boolean>("policy_second_opinion", { ns }),
   policySecondOpinionSet: (ns: string, on: boolean) => invoke<void>("policy_second_opinion_set", { ns, on }),
+  decisionsEnabled: (ns: string) => invoke<boolean>("decisions_enabled", { ns }),
+  decisionsEnabledSet: (ns: string, on: boolean) => invoke<void>("decisions_enabled_set", { ns, on }),
   inboxList: (ns: string) => invoke<Notification[]>("inbox_list", { ns }),
   inboxUnread: (ns: string) => invoke<number>("inbox_unread", { ns }),
   inboxMark: (ns: string, id: number | null, read: boolean) => invoke<void>("inbox_mark", { ns, id, read }),
@@ -210,16 +216,24 @@ export const api = {
   skillSave: (ns: string, skill: SkillInput) => invoke<Skill>("skill_save", { ns, skill }),
   skillDelete: (ns: string, id: string) => invoke<void>("skill_delete", { ns, id }),
   skillAssign: (ns: string, id: string, agentId: string, on: boolean) => invoke<Skill>("skill_assign", { ns, id, agentId, on }),
+  skillLookup: (source: string, gitRef: string) => invoke<SkillLookup>("skill_lookup", { source, gitRef }),
+  skillInstall: (ns: string, source: string, sha: string, paths: string[]) => invoke<Skill[]>("skill_install", { ns, source, sha, paths }),
+  skillUpdates: (ns: string, id?: string) => invoke<SkillUpdate[]>("skill_updates", { ns, id }),
+  skillUpdate: (ns: string, id: string, sha: string) => invoke<Skill>("skill_update", { ns, id, sha }),
   promptAssign: (ns: string, id: string, agentId: string, on: boolean) => invoke<void>("prompt_assign", { ns, id, agentId, on }),
   playbookList: (ns: string) => invoke<PlaybookInfo[]>("playbook_list", { ns }),
   playbookSave: (ns: string, content: string) => invoke<PlaybookInfo>("playbook_save", { ns, content }),
   playbookDelete: (ns: string, name: string) => invoke<void>("playbook_delete", { ns, name }),
   playbookRepo: (ns: string, repo: string) => invoke<PlaybookInfo[]>("playbook_repo", { ns, repo }),
   playbookApprove: (ns: string, source: string, content: string) => invoke<PlaybookInfo>("playbook_approve", { ns, source, content }),
-  playbookStart: (ns: string, source: string, name: string, request: string, repo?: string) => invoke<PlaybookRun>("playbook_start", { ns, source, name, request, repo }),
+  playbookAgentFiles: (ns: string, source: string, name: string, repo?: string) => invoke<AgentFiles>("playbook_agent_files", { ns, source, name, repo }),
+  playbookStart: (ns: string, source: string, name: string, request: string, repo?: string, filesVersion?: string) => invoke<PlaybookRun>("playbook_start", { ns, source, name, request, repo, filesVersion }),
   playbookRuns: (ns: string) => invoke<PlaybookRun[]>("playbook_runs", { ns }),
   playbookStop: (ns: string, id: string) => invoke<PlaybookRun>("playbook_stop", { ns, id }),
   playbookImportRole: (ns: string, content: string, model: string) => invoke<AgentRecord>("playbook_import_role", { ns, content, model }),
+  playbookImport: (ns: string, kind: string, name: string, content: string) => invoke<string>("playbook_import", { ns, kind, name, content }),
+  playbookSkip: (ns: string, id: string) => invoke<PlaybookRun>("playbook_skip", { ns, id }),
+  playbookCheck: (ns: string, content: string) => invoke<PlaybookInfo>("playbook_check", { ns, content }),
   taskList: (ns: string) => invoke<TaskRecord[]>("task_list", { ns }),
   planList: (ns: string, since: string, until: string) => invoke<Plan[]>("plan_list", { ns, since, until }),
   taskActivity: (ns: string, id: string) => invoke<AgentEvent[]>("task_activity", { ns, id }),
@@ -261,10 +275,13 @@ export const api = {
   agentForkChanges: (ns: string, id: string) => invoke<ForkChange[]>("agent_fork_changes", { ns, id }),
   agentForkDiff: (ns: string, id: string, path: string) => invoke<string>("agent_fork_diff", { ns, id, path }),
   agentForkApply: (ns: string, id: string, paths: string[]) => invoke<number>("agent_fork_apply", { ns, id, paths }),
+  /** The fork replaces its parent: the parent is stopped and kept under another name. */
+  agentForkPromote: (ns: string, id: string) => invoke<AgentRecord>("agent_fork_promote", { ns, id }),
+  agentForkTranscripts: (ns: string, id: string) => invoke<ForkTranscripts>("agent_fork_transcripts", { ns, id }),
   agentRuns: (ns: string, id: string, limit = 50) => invoke<AgentRun[]>("agent_runs", { ns, id, limit }),
   agentEvents: (ns: string, runId: string, after = 0) => invoke<AgentEvent[]>("agent_events", { ns, runId, after }),
   usageSummary: (ns: string | null, days: number) => invoke<UsageSummary>("usage_summary", { ns, days }),
-  usageRuns: (ns: string, days: number) => invoke<UsageRun[]>("usage_runs", { ns, days }),
+  usageRuns: (ns: string, days: number, byCost = false) => invoke<UsageRun[]>("usage_runs", { ns, days, byCost }),
   usageRunRequests: (ns: string, keyId: string, source: string) => invoke<UsageRequest[]>("usage_run_requests", { ns, keyId, source }),
   metricsQuery: (ns: string, keys: string[], minutes: number, points: number) => invoke<MetricsRange>("metrics_query", { ns, keys, minutes, points }),
   cleanupReport: (ns: string, days: number) => invoke<CleanupReport>("cleanup_report", { ns, days }),
@@ -283,6 +300,7 @@ export const api = {
   serverDelete: (ns: string, id: string) => invoke<void>("server_delete", { ns, id }),
   serverImportSshConfig: () => invoke<FoundServer[]>("server_import_ssh_config"),
   serverImportCsv: (text: string) => invoke<FoundServer[]>("server_import_csv", { text }),
+  serverImportAnsible: (text: string) => invoke<FoundServer[]>("server_import_ansible", { text }),
   serverReadKey: (path: string) => invoke<string>("server_read_key", { path }),
   sandboxProviders: (ns: string) => invoke<ProviderInfo[]>("sandbox_providers", { ns }),
   sandboxList: (ns: string) => invoke<SandboxRecord[]>("sandbox_list", { ns }),

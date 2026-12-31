@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import { ArrowDown, ArrowUp, AtSign, ClipboardList, KanbanSquare, Paperclip, SquareTerminal, X, Check, ChevronRight, Copy, RotateCcw, ShieldAlert } from "lucide-react";
+import { ArrowDown, ArrowUp, AtSign, ClipboardList, KanbanSquare, Paperclip, SquareTerminal, X, Check, ChevronRight, Copy, GitFork, RotateCcw, ShieldAlert } from "lucide-react";
 import { api, errorMessage, isLive, onAgentDelta, onAgentUpdate, openUrl } from "../backend";
 import { ATTACHED, applyDelta, settle, splitMessage, withContext, type Context, type Stream } from "../chatStream";
 import type { AgentEvent } from "../bindings/AgentEvent";
@@ -243,6 +243,8 @@ interface ConversationProps {
   who?: { name: string; mark?: ReactNode };
   /** The reply being written right now, shown as it grows until its full text is stored. */
   streaming?: string;
+  /** Offered on each of your messages: fork the agent from the end of that turn (#102). */
+  onFork?: (message: { text: string; ts: string }) => void;
 }
 
 // ---------- Replies: everything the agent did between two of your messages ----------
@@ -443,7 +445,7 @@ export function Waiting({ label }: { label?: string }) {
   );
 }
 
-export function Conversation({ events, runs, working, loading, empty, onShowEarlier, pending, onRetry, who, streaming = "" }: ConversationProps) {
+export function Conversation({ events, runs, working, loading, empty, onShowEarlier, pending, onRetry, who, streaming = "", onFork }: ConversationProps) {
   const items = useMemo(() => toItems(events, runs), [events, runs]);
   const turns = useMemo(() => toTurns(items), [items]);
 
@@ -522,7 +524,18 @@ export function Conversation({ events, runs, working, loading, empty, onShowEarl
           {!loading && items.length === 0 && !pending && <div className="cv-empty">{empty}</div>}
           {turns.map((t, i) => {
             const isLast = i === turns.length - 1;
-            if (t.kind === "user") return <div key={t.id} className={`cv-user ${fresh.has(t.id) ? "fresh" : ""}`} title={clock(t.item.ts)}><UserText text={t.item.text} /></div>;
+            if (t.kind === "user") {
+              const bubble = <div key={t.id} className={`cv-user ${fresh.has(t.id) ? "fresh" : ""}`} title={clock(t.item.ts)}><UserText text={t.item.text} /></div>;
+              if (!onFork) return bubble;
+              return (
+                <div key={t.id} className="cv-user-row">
+                  {bubble}
+                  <div className="cv-actions">
+                    <button className="btn ghost sm" onClick={() => onFork(t.item)} title="A copy of the agent whose conversation ends with the reply to this message"><GitFork size={12} /> Fork from here</button>
+                  </div>
+                </div>
+              );
+            }
             if (t.kind === "rule") return <ItemView key={t.id} item={t.item} open={false} />;
             return (
               <AgentTurn key={t.id} turn={t} who={who} fresh={fresh} last={isLast} streamed={streamed}
@@ -872,6 +885,7 @@ export function Composer({ onSend, placeholder, blocked, autoFocus, value, onVal
       )}
       <div
         className={`cv-composer ${blocked ? "blocked" : ""} ${large ? "large" : ""} ${dragging ? "dragging" : ""}`}
+        data-tour="ask"
         onDragOver={attach && !blocked ? (e) => { e.preventDefault(); setDragging(true); } : undefined}
         onDragLeave={() => setDragging(false)}
         onDrop={attach && !blocked ? (e) => { e.preventDefault(); setDragging(false); addFiles(e.dataTransfer.files); } : undefined}

@@ -780,4 +780,8 @@ button.repo-row:hover, button.repo-row:focus-visible { background: var(--hover);
 .voice-tour.on-page .voice-tour-line { font-size: 15px; line-height: 1.5; text-shadow: 0 0 18px var(--bg), 0 0 6px var(--bg); }
 .voice-tour-skip { position: fixed; top: 18px; right: 20px; }
 .nav-item.tour-lit, .astryx-side-nav-item.tour-lit { position: relative; color: var(--text) !important; background: color-mix(in srgb, var(--accent) 20%, transparent) !important; box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent-hi) 70%, transparent); border-radius: 8px; transition: background .3s, box-shadow .3s; }
+.tour-spot { outline: 2px solid var(--accent-hi); outline-offset: 4px; }
+.tour-note { position: fixed; z-index: 61; max-width: 300px; margin: 0; padding: 8px 12px; font-size: 12.5px; line-height: 1.45; color: var(--text); background: var(--surface); border: 1px solid var(--border-strong); border-radius: var(--radius); box-shadow: var(--pop-shadow); pointer-events: none; }
+.tour-note.above { transform: translateY(-100%); }
+@media (prefers-reduced-motion: no-preference) { .tour-note { animation: fade .25s ease; } }
 @media (prefers-reduced-motion: reduce) { .voice-tour, .voice-tour-orb { transition: none; } }

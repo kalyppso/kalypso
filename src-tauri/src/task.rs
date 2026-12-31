@@ -41,6 +41,11 @@ const CHECK_NOTE_TAIL: usize = 4_000;
 const CHECKING: &str = "checking: ";
 /// How review notes from a failed check start, so the brief can say who wrote them.
 const CHECK_NOTE: &str = "The automatic check ";
+/// How review notes from any other failed attempt start.
+const FAIL_NOTE: &str = "The last attempt failed: ";
+/// The most of the failure, and of the end of what the agent said, kept in that note.
+const FAIL_NOTE_REASON: usize = 500;
+const FAIL_NOTE_TAIL: usize = 1_500;
 
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
 #[ts(export)]
@@ -91,6 +96,14 @@ pub struct Task {
     /// How it was rated for an agent whose effort is "auto" (#132), e.g. "simple, low effort
     /// (anthropic/claude-haiku-5-5)"; "" when it wasn't.
     pub rating: String,
+    /// The attempt the Board last prepared it for (see `Board::prepare`).
+    #[serde(skip)]
+    #[ts(skip)]
+    prepared: u32,
+    /// The planner's steps for the current attempt, sent with the brief; "" for none.
+    #[serde(skip)]
+    #[ts(skip)]
+    approach: String,
 }
 
 #[derive(Debug, Clone, Deserialize, TS)]
@@ -146,7 +159,8 @@ const SELECT: &str = "SELECT t.id, t.ns, t.agent_id, t.title, t.description, t.p
        t.spent_micros + CASE WHEN t.status = 'running' AND t.started_at IS NOT NULL
          THEN COALESCE((SELECT SUM(u.cost_micros) FROM usage_events u JOIN gateway_keys k ON k.id = u.key_id
                         WHERE k.sandbox_id = a.sandbox_id AND u.ts >= t.started_at), 0) ELSE 0 END,
-       t.run_id, t.input_event, t.plan_id, t.depends_on, t.created_by, t.max_attempts, t.steers, t.verify, t.rating
+       t.run_id, t.input_event, t.plan_id, t.depends_on, t.created_by, t.max_attempts, t.steers, t.verify, t.rating,
+       t.prepared, t.approach
   FROM tasks t JOIN agents a ON a.id = t.agent_id";
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<Task> {
@@ -176,6 +190,8 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Task> {
         steers: r.get::<_, i64>(22)?.max(0) as u32,
         verify: r.get(23)?,
         rating: r.get(24)?,
+        prepared: r.get::<_, i64>(25)?.max(0) as u32,
+        approach: r.get(26)?,
     })
 }
 
@@ -368,11 +384,25 @@ pub fn open_plans(db: &Db, ns: &str) -> Result<Vec<String>> {
     })
 }
 
-/// A piece of delegated work: done when the agent answers, retried once on failure, and
-/// started only after `after` are done.
-pub fn create_delegated(db: &Db, ns: &str, plan_id: &str, agent_id: &str, title: &str, brief: &str, after: &[String]) -> Result<Task> {
+/// A piece of delegated work: done when the agent answers (and `verify`, if any, exits 0),
+/// retried on failure, and started only after `after` are done.
+#[allow(clippy::too_many_arguments)]
+pub fn create_delegated(
+    db: &Db,
+    ns: &str,
+    plan_id: &str,
+    agent_id: &str,
+    title: &str,
+    brief: &str,
+    after: &[String],
+    verify: &str,
+) -> Result<Task> {
     worker(db, ns, agent_id)?;
     check_text(title, brief)?;
+    let verify = verify.trim();
+    check_verify(verify)?;
+    // A step with a check gets the same retries as a Board task with one.
+    let attempts = if verify.is_empty() { DELEGATED_ATTEMPTS } else { DELEGATED_ATTEMPTS.max(CHECKED_ATTEMPTS) };
     let p = plan(db, ns, plan_id)?;
     if p.tasks.len() >= MAX_PLAN_TASKS {
         return Err(KalypsoError::Invalid(format!("a plan can hold up to {MAX_PLAN_TASKS} tasks; start a new plan for the rest")));
@@ -385,9 +415,9 @@ pub fn create_delegated(db: &Db, ns: &str, plan_id: &str, agent_id: &str, title:
     let id = new_id("task");
     db.with(|c| {
         c.execute(
-            "INSERT INTO tasks (id, ns, agent_id, title, description, plan_id, depends_on, created_by, max_attempts)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'kalypso', ?8)",
-            (&id, ns, agent_id, title.trim(), brief.trim(), plan_id, after.join(","), DELEGATED_ATTEMPTS),
+            "INSERT INTO tasks (id, ns, agent_id, title, description, plan_id, depends_on, created_by, max_attempts, verify)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'kalypso', ?8, ?9)",
+            rusqlite::params![id, ns, agent_id, title.trim(), brief.trim(), plan_id, after.join(","), attempts, verify],
         )?;
         Ok(())
     })?;
@@ -603,6 +633,9 @@ fn land(db: &Db, t: &Task, status: &'static str, note: String, said: &str) -> Re
     let (status, note) = settle(t, status, note);
     if status == "queued" {
         requeue(db, t, &note, said)?;
+        // Reflexion: the next attempt starts fresh, with a short note on what went wrong.
+        let why = failure_note(note.strip_prefix("retrying after: ").unwrap_or(&note), said);
+        db.with(|c| Ok(c.execute("UPDATE tasks SET review_note = ?2 WHERE id = ?1", (&t.id, &why))?))?;
     } else {
         finish(db, t, status, &note, said)?;
     }
@@ -619,6 +652,16 @@ fn requeue(db: &Db, t: &Task, note: &str, result: &str) -> Result<()> {
         )?;
         Ok(())
     })
+}
+
+/// What the next attempt is told about a failed one: why it ended and the end of what it said.
+fn failure_note(why: &str, said: &str) -> String {
+    let said = tail(said, FAIL_NOTE_TAIL);
+    format!(
+        "{FAIL_NOTE}{}\nThe end of what you said then:\n{}\nBefore changing anything, write two or three lines on why it failed and what you'll do differently.",
+        clip(why.trim(), FAIL_NOTE_REASON),
+        if said.is_empty() { "(nothing)" } else { &said },
+    )
 }
 
 /// The last `max` bytes or so of `s`.
@@ -651,10 +694,16 @@ fn brief(t: &Task) -> String {
     if !t.description.is_empty() {
         b.push_str(&format!("\n{}\n", t.description));
     }
-    if t.review_note.starts_with(CHECK_NOTE) {
+    if t.review_note.starts_with(CHECK_NOTE) || t.review_note.starts_with(FAIL_NOTE) {
         b.push_str(&format!("\nYou worked on this before. {}\n", t.review_note));
     } else if !t.review_note.is_empty() {
         b.push_str(&format!("\nYou worked on this before. The reviewer asked for these changes:\n{}\n", t.review_note));
+    }
+    if !t.approach.is_empty() {
+        b.push_str(&format!(
+            "\nA plan to start from. Run each step's check; when a check shows the step is wrong, drop it and go to the next:\n{}\n",
+            t.approach
+        ));
     }
     if !t.verify.is_empty() {
         b.push_str(&format!("\nWhen you think you're done, run `{}`. The task only counts as done when it exits 0.\n", t.verify));
@@ -735,6 +784,67 @@ fn next_step(db: &Db, a: &AgentRecord, live: bool) -> Result<Step> {
         });
     }
     Ok(Step::Nothing)
+}
+
+// ---------- the task harness: what each attempt runs with ----------
+
+/// The harness's settings in a namespace (setting `harness.<ns>`, on Settings).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HarnessSettings {
+    /// The model that plans each attempt, named as agents name models; "" for the attempt's own.
+    pub planner_model: String,
+    /// The model attempts move to after two failed ones, when the agent's runtime can run it;
+    /// "" to keep the agent's.
+    pub escalation_model: String,
+    /// Model turns one attempt may take before it ends as failed (and is retried while attempts
+    /// are left); 0 for the agent's own limit.
+    pub max_turns: u32,
+}
+
+pub fn harness_settings(db: &Db, ns: &str) -> HarnessSettings {
+    db.setting(&format!("harness.{ns}")).ok().flatten().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
+}
+
+/// The effort override (an agent's `effort_now`) for attempt `attempt` (from 1). An "auto"
+/// agent starts at the effort its rating picked (`rated`); any retry runs at high effort, unless
+/// the agent's own is already higher. The model's default (no effort) is left alone: the model
+/// may not take one.
+fn attempt_effort(effort: &str, rated: &str, attempt: u32) -> String {
+    let retry = attempt >= 2;
+    match effort {
+        "" => "",
+        agent::AUTO_EFFORT if retry => "high",
+        agent::AUTO_EFFORT => rated,
+        "low" | "medium" if retry => "high",
+        _ => "",
+    }
+    .to_string()
+}
+
+/// The model override for an attempt after `failed` attempts: the escalation model after two,
+/// when it runs on the agent's runtime (Claude models bare, others `provider/model`).
+fn attempt_model(runtime: &str, escalation: &str, failed: u32) -> String {
+    let fits = match runtime {
+        "openai-compat" => escalation.contains('/'),
+        "claude-sdk" | "claude-code" => !escalation.contains('/'),
+        _ => false,
+    };
+    if failed >= 2 && !escalation.is_empty() && fits {
+        escalation.to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// The turn limit override for an attempt: the harness's budget, unless the agent's own is
+/// tighter (0 means none).
+fn attempt_turns(own: u32, budget: u32) -> u32 {
+    if budget == 0 || (own > 0 && own <= budget) {
+        0
+    } else {
+        budget
+    }
 }
 
 /// How a finished attempt lands: kalypso's tasks skip review (kalypso merges the results), and
@@ -911,27 +1021,89 @@ impl Board {
         let _ = self.gateway.set(Arc::downgrade(gw));
     }
 
-    /// Before an "auto" agent's task starts (#132): rate it, set the agent's effort for it, and
-    /// give it a new conversation, so the effort holds for the whole task and the prompt cache
-    /// with it. Retries carry on in the same conversation. A rating that fails leaves the
-    /// model's default effort; the reason is kept on the task.
-    async fn tier(&self, a: &AgentRecord, t: &Task) {
+    /// Before an "auto" agent's task starts (#132): rate it, and return the effort it picks and
+    /// the rating to keep on the task (`prepare` starts a new conversation, so the effort holds
+    /// for the whole task and the prompt cache with it). A rating that fails leaves the model's
+    /// default effort (""), with the reason.
+    async fn tier(&self, a: &AgentRecord, t: &Task) -> (&'static str, String) {
         let rated = match self.gateway.get().and_then(std::sync::Weak::upgrade) {
-            Some(gw) => crate::gateway::router::rate_task(&gw, &a.ns, &t.title, &t.description).await,
+            Some(gw) => crate::gateway::router::rate_task(&gw, &a.ns, &t.id, &t.title, &t.description).await,
             None => Err(crate::error::KalypsoError::Runtime("no task router".into())),
         };
         let (effort, rating) = match rated {
-            Ok(r) => (r.effort, format!("{}, {} effort ({})", r.level, r.effort, r.by)),
+            Ok(r) => {
+                let sure = r.confidence.map(|c| format!(", {:.0}% sure", c * 100.0)).unwrap_or_default();
+                (r.effort, format!("{}, {} effort ({}{sure})", r.level, r.effort, r.by))
+            }
             Err(e) => ("", clip(&format!("not rated, model's default effort: {e}"), MAX_NOTE)),
         };
-        let r = self.db.with(|c| Ok(c.execute("UPDATE tasks SET rating = ?2 WHERE id = ?1", (&t.id, &rating))?));
-        if let Err(e) = r.and_then(|_| agent::set_effort_now(&self.db, &a.id, effort)) {
-            tracing::error!(error = %e, task = %t.id, "could not record the task's rating");
+        (effort, rating)
+    }
+
+    /// Before each attempt at a task on a model agent (Palisade 2412.02776, ManagerWorker):
+    /// pick the attempt's effort (high on a retry), model (the escalation model after two
+    /// failures) and turn limit, ask the planner for a few steps with checks, and start a retry
+    /// after a failure in a new conversation, so it begins from the brief and the note on what
+    /// failed rather than from the dead end. A retry after a reviewer's notes carries on.
+    async fn prepare(&self, a: &AgentRecord, t: &Task) {
+        let attempt = t.attempts + 1;
+        let s = harness_settings(&self.db, &a.ns);
+        let rated = a.effort == agent::AUTO_EFFORT && t.rating.is_empty() && t.attempts == 0;
+        let (now, mut rating) = if rated {
+            let (effort, rating) = self.tier(a, t).await;
+            (effort.to_string(), rating)
+        } else {
+            (a.effort_now.clone(), t.rating.clone())
+        };
+        let effort = attempt_effort(&a.effort, &now, attempt);
+        let model = attempt_model(&a.runtime, &s.escalation_model, t.attempts);
+        let turns = attempt_turns(a.max_turns, s.max_turns);
+        let approach = self.plan(a, t, &s, &model).await;
+        if attempt >= 2 && (!effort.is_empty() || !model.is_empty()) {
+            let with = if model.is_empty() { String::new() } else { format!(" on {model}") };
+            let effort = if effort.is_empty() { "its own".to_string() } else { effort.clone() };
+            rating = format!("{rating}{}attempt {attempt} at {effort} effort{with}", if rating.is_empty() { "" } else { "; " });
+        }
+        let r = self
+            .db
+            .with(|c| {
+                Ok(c.execute(
+                    "UPDATE tasks SET prepared = ?2, approach = ?3, rating = ?4 WHERE id = ?1",
+                    (&t.id, attempt, &approach, clip(&rating, MAX_NOTE)),
+                )?)
+            })
+            .and_then(|_| agent::set_attempt(&self.db, &a.id, &effort, &model, turns));
+        if let Err(e) = r {
+            tracing::error!(error = %e, task = %t.id, "could not prepare the task's attempt");
             return;
         }
-        if let Err(e) = agent::new_conversation(&self.db, self.sup.runtime(), &self.sup, &a.ns, &a.id).await {
-            tracing::warn!(error = %e, agent = %a.name, "could not start a new conversation for the task");
+        let fresh = t.attempts > 0 && t.status_note != "changes requested";
+        if rated || fresh {
+            if let Err(e) = agent::new_conversation(&self.db, self.sup.runtime(), &self.sup, &a.ns, &a.id).await {
+                tracing::warn!(error = %e, agent = %a.name, "could not start a new conversation for the task");
+            }
+        } else if self.sup.is_live(&a.id)
+            && (effort.as_str(), model.as_str(), turns) != (a.effort_now.as_str(), a.model_now.as_str(), a.turns_now)
+        {
+            // Effort, model and turn limit are fixed for a run: start again with the new ones.
+            if let Err(e) = self.sup.stop(&a.ns, &a.id, "restarting with the task's settings").await {
+                tracing::warn!(error = %e, agent = %a.name, "could not restart the agent for the task");
+            }
         }
+    }
+
+    /// The planner's steps for the attempt: from the harness's planner model, else the
+    /// attempt's own. "" when there is no gateway or model, or it fails: the task goes on without.
+    async fn plan(&self, a: &AgentRecord, t: &Task, s: &HarnessSettings, model: &str) -> String {
+        let Some(gw) = self.gateway.get().and_then(std::sync::Weak::upgrade) else { return String::new() };
+        let Some(by) = [s.planner_model.as_str(), model, a.model.as_str()].into_iter().find(|m| !m.is_empty()) else {
+            return String::new();
+        };
+        let failed = if t.attempts > 0 { t.review_note.as_str() } else { "" };
+        crate::gateway::router::plan_task(&gw, &a.ns, by, &t.title, &t.description, failed).await.unwrap_or_else(|e| {
+            tracing::debug!(error = %e, task = %t.id, "no plan for the attempt");
+            String::new()
+        })
     }
 
     /// Run a task's check without holding the Board, then record how it went and move on.
@@ -951,6 +1123,7 @@ impl Board {
             },
             (run, _) => run,
         };
+        // A retry is prepared (new conversation, higher effort) by the pump before it is handed over.
         let landed = {
             let _one_at_a_time = self.lock.lock().await;
             check_done(&self.db, &t, run, &said)
@@ -1013,16 +1186,21 @@ impl Board {
     /// Stop a whole plan: every step not finished is cancelled, and agents working on one stop.
     pub async fn stop_plan(&self, ns: &str, plan_id: &str, by: &str) -> Result<u32> {
         let p = plan(&self.db, ns, plan_id)?;
-        let mut stopped = 0;
-        for t in p.tasks.iter().filter(|t| matches!(t.status.as_str(), "queued" | "running")) {
+        let live: Vec<Task> = p.tasks.into_iter().filter(|t| matches!(t.status.as_str(), "queued" | "running")).collect();
+        self.cancel_tasks(ns, &live, by).await?;
+        Ok(live.len() as u32)
+    }
+
+    /// Cancel these tasks (finished ones stay as they are), stopping the agents still on them.
+    pub async fn cancel_tasks(&self, ns: &str, tasks: &[Task], by: &str) -> Result<()> {
+        for t in tasks {
             cancel(&self.db, ns, &t.id, by)?;
             if t.status == "running" {
-                let _ = self.sup.stop(ns, &t.agent_id, &format!("plan stopped by {by}")).await;
+                let _ = self.sup.stop(ns, &t.agent_id, &format!("stopped by {by}")).await;
             }
-            stopped += 1;
         }
         self.changed(ns);
-        Ok(stopped)
+        Ok(())
     }
 
     /// After a pump: if a task ended, give the tasks that may have been waiting on it a look.
@@ -1112,8 +1290,8 @@ impl Board {
                 self.changed(ns);
                 true
             }
-            Step::Start(t) | Step::Hand(t) if a.effort == agent::AUTO_EFFORT && t.rating.is_empty() && t.attempts == 0 => {
-                self.tier(a, &t).await;
+            Step::Start(t) | Step::Hand(t) if a.runtime != "command" && t.prepared <= t.attempts => {
+                self.prepare(a, &t).await;
                 self.changed(ns);
                 false
             }
@@ -1129,6 +1307,10 @@ impl Board {
             Step::Hand(t) => {
                 match self.sup.send_tracked(ns, &a.id, &brief(&t)).await {
                     Ok((run_id, event)) => {
+                        // How the task was routed (#132), in the transcript it starts.
+                        if t.attempts == 0 && !t.rating.is_empty() && !t.rating.starts_with("not rated") {
+                            self.sup.note(a, &run_id, &format!("routed: {}", t.rating));
+                        }
                         let r = self.db.with(|c| {
                             c.execute(
                                 "UPDATE tasks SET status = 'running', status_note = '', run_id = ?2, input_event = ?3, steers = 0,
@@ -1381,8 +1563,8 @@ mod tests {
         let api = status(&db, &worker_agent(&db, "api"), "running", "");
         let docs = status(&db, &worker_agent(&db, "docs"), "running", "");
         let p = create_plan(&db, "work", "Add rate limiting and update the docs").unwrap();
-        let t1 = create_delegated(&db, "work", &p.id, &api.id, "Add rate limiting", "Limit /login to 5 a minute", &[]).unwrap();
-        let t2 = create_delegated(&db, "work", &p.id, &docs.id, "Document the limit", "Say what the limit is", &[]).unwrap();
+        let t1 = create_delegated(&db, "work", &p.id, &api.id, "Add rate limiting", "Limit /login to 5 a minute", &[], "").unwrap();
+        let t2 = create_delegated(&db, "work", &p.id, &docs.id, "Document the limit", "Say what the limit is", &[], "").unwrap();
         assert_eq!((t1.created_by.as_str(), t1.max_attempts), ("kalypso", DELEGATED_ATTEMPTS));
         assert!(t2.depends_on.is_empty(), "independent steps wait for nothing");
 
@@ -1410,8 +1592,8 @@ mod tests {
         let api = status(&db, &worker_agent(&db, "api"), "running", "");
         let docs = status(&db, &worker_agent(&db, "docs"), "running", "");
         let p = create_plan(&db, "work", "Ship the limiter").unwrap();
-        let first = create_delegated(&db, "work", &p.id, &api.id, "Add rate limiting", "", &[]).unwrap();
-        let second = create_delegated(&db, "work", &p.id, &docs.id, "Document it", "", std::slice::from_ref(&first.id)).unwrap();
+        let first = create_delegated(&db, "work", &p.id, &api.id, "Add rate limiting", "", &[], "").unwrap();
+        let second = create_delegated(&db, "work", &p.id, &docs.id, "Document it", "", std::slice::from_ref(&first.id), "").unwrap();
         assert_eq!(second.depends_on, vec![first.id.clone()]);
 
         // docs is free, but its step waits.
@@ -1432,8 +1614,8 @@ mod tests {
         let api = status(&db, &worker_agent(&db, "api"), "running", "");
         let docs = status(&db, &worker_agent(&db, "docs"), "running", "");
         let p = create_plan(&db, "work", "Ship the limiter").unwrap();
-        let first = create_delegated(&db, "work", &p.id, &api.id, "Add rate limiting", "", &[]).unwrap();
-        let second = create_delegated(&db, "work", &p.id, &docs.id, "Document it", "", std::slice::from_ref(&first.id)).unwrap();
+        let first = create_delegated(&db, "work", &p.id, &api.id, "Add rate limiting", "", &[], "").unwrap();
+        let second = create_delegated(&db, "work", &p.id, &docs.id, "Document it", "", std::slice::from_ref(&first.id), "").unwrap();
 
         // First attempt fails: back in the queue, with the reason.
         let Step::Hand(h) = next_step(&db, &api, true).unwrap() else { panic!() };
@@ -1477,7 +1659,7 @@ mod tests {
         let db = db();
         let api = status(&db, &worker_agent(&db, "api"), "running", "");
         let p = create_plan(&db, "work", "Store sessions").unwrap();
-        let t = create_delegated(&db, "work", &p.id, &api.id, "Pick a database", "", &[]).unwrap();
+        let t = create_delegated(&db, "work", &p.id, &api.id, "Pick a database", "", &[], "").unwrap();
         let Step::Hand(h) = next_step(&db, &api, true).unwrap() else { panic!() };
         let run = hand(&db, &api, &h);
         // The user steers while it works: the message is queued behind the current turn.
@@ -1498,11 +1680,11 @@ mod tests {
         assert!(create_plan(&db, "work", " ").is_err());
         let p = create_plan(&db, "work", "A plan").unwrap();
         let other = create_plan(&db, "work", "Another").unwrap();
-        let t = create_delegated(&db, "work", &other.id, &a.id, "Elsewhere", "", &[]).unwrap();
+        let t = create_delegated(&db, "work", &other.id, &a.id, "Elsewhere", "", &[], "").unwrap();
         // A dependency must be a step of the same plan.
-        let err = create_delegated(&db, "work", &p.id, &a.id, "Step", "", std::slice::from_ref(&t.id)).unwrap_err();
+        let err = create_delegated(&db, "work", &p.id, &a.id, "Step", "", std::slice::from_ref(&t.id), "").unwrap_err();
         assert!(err.to_string().contains("not a task in this plan"), "{err}");
-        assert!(create_delegated(&db, "work", "plan-nope", &a.id, "Step", "", &[]).is_err());
+        assert!(create_delegated(&db, "work", "plan-nope", &a.id, "Step", "", &[], "").is_err());
         assert_eq!(plans_since(&db, "work", "2000-01-01 00:00:00").unwrap().len(), 2);
     }
 
@@ -1595,7 +1777,7 @@ mod tests {
 
         // kalypso's plan step gets its one retry.
         let p = create_plan(&db, "work", "Plan").unwrap();
-        let s = create_delegated(&db, "work", &p.id, &a.id, "Step", "", &[]).unwrap();
+        let s = create_delegated(&db, "work", &p.id, &a.id, "Step", "", &[], "").unwrap();
         let run = hand(&db, &a, &s);
         assert_eq!(answer(&db, &a, &run, "error", "Stopped at its limit of 40 turns"), "queued");
         assert!(get(&db, "work", &s.id).unwrap().status_note.contains("Stopped at its limit"));
@@ -1635,10 +1817,119 @@ mod tests {
         assert_eq!(again.id, t.id, "rated once");
 
         // The runner uses the effort picked for the task; a fixed effort is used as it is.
-        agent::set_effort_now(&db, &a.id, "low").unwrap();
+        agent::set_attempt(&db, &a.id, "low", "", 0).unwrap();
         assert_eq!(agent::get(&db, "work", &a.id).unwrap().effort_in_use(), "low");
         let fixed = agent::update(&db, "work", &a.id, agent::AgentPatch { effort: Some("high".into()), ..Default::default() }).unwrap();
         assert_eq!(fixed.effort_in_use(), "high");
+    }
+
+    #[tokio::test]
+    async fn a_retry_starts_fresh_at_high_effort_and_moves_to_the_escalation_model() {
+        let db = Arc::new(db());
+        let new = NewAgent {
+            name: "coder".into(),
+            role: None,
+            runtime: "openai-compat".into(),
+            model: Some("ollama/llama3.1".into()),
+            sandbox_id: Some("sb-1".into()),
+            command: None,
+            max_turns: None,
+            restart: None,
+            max_restarts: None,
+            repo: None,
+            repo_account: None,
+            effort: Some("auto".into()),
+        };
+        let a = agent::create(&db, "work", new).unwrap();
+        let sup = Supervisor::new(db.clone(), Arc::new(crate::vault::Vault::ephemeral()), crate::sandbox::Runtime::none());
+        let board = Board::new(db.clone(), sup);
+        let settings = serde_json::json!({"escalation_model": "openrouter/big-model", "max_turns": 40});
+        db.set_setting("harness.work", &settings).unwrap();
+        let t = checked_task(&db, &a.id, "npm test", None);
+        // The first attempt was rated low and failed its check.
+        db.with(|c| {
+            Ok(c.execute(
+                "UPDATE tasks SET rating = 'simple, low effort (x)', attempts = 1, prepared = 1, status_note = 'check failed, retrying (2/3)',
+                   review_note = 'The automatic check `npm test` failed (exit 1).' WHERE id = ?1",
+                [&t.id],
+            )?)
+        })
+        .unwrap();
+        agent::set_attempt(&db, &a.id, "low", "", 40).unwrap();
+        let a = agent::get(&db, "work", &a.id).unwrap();
+        let Step::Start(retry) = next_step(&db, &a, false).unwrap() else { panic!("expected a start") };
+        assert!(!board.apply(&a, Step::Start(retry)).await, "prepared, then started");
+
+        let a = agent::get(&db, "work", &a.id).unwrap();
+        assert_eq!((a.effort_in_use(), a.model_in_use(), a.turns_in_use()), ("high", "ollama/llama3.1", 40), "one failure: same model");
+        let t2 = get(&db, "work", &t.id).unwrap();
+        assert_eq!(t2.prepared, 2);
+        assert_eq!(t2.rating, "simple, low effort (x); attempt 2 at high effort");
+        let audit: Vec<String> = db.audit_list(Some("work"), Some("agent."), 10).unwrap().into_iter().map(|e| e.action).collect();
+        assert!(audit.contains(&"agent.new_conversation".to_string()), "a retry starts a new conversation: {audit:?}");
+        let Step::Start(same) = next_step(&db, &a, false).unwrap() else { panic!("expected a start") };
+        assert_eq!(same.prepared, 2, "prepared once per attempt");
+
+        // A second failure: the third attempt runs on the escalation model.
+        db.with(|c| Ok(c.execute("UPDATE tasks SET attempts = 2 WHERE id = ?1", [&t.id])?)).unwrap();
+        let Step::Start(third) = next_step(&db, &a, false).unwrap() else { panic!("expected a start") };
+        board.apply(&a, Step::Start(third)).await;
+        let a = agent::get(&db, "work", &a.id).unwrap();
+        assert_eq!((a.effort_in_use(), a.model_in_use()), ("high", "openrouter/big-model"));
+        // An edit to the agent drops the overrides.
+        let a = agent::update(&db, "work", &a.id, agent::AgentPatch { role: Some("tester".into()), ..Default::default() }).unwrap();
+        assert_eq!((a.effort_in_use(), a.model_in_use(), a.turns_in_use()), ("", "ollama/llama3.1", 0));
+    }
+
+    #[test]
+    fn what_each_attempt_runs_with() {
+        // Effort: an auto agent starts at its rating, every retry is high; the model's default stays.
+        assert_eq!(attempt_effort("auto", "low", 1), "low");
+        assert_eq!(attempt_effort("auto", "", 1), "");
+        assert_eq!(attempt_effort("auto", "low", 2), "high");
+        assert_eq!(attempt_effort("low", "", 1), "", "a fixed effort is its own on the first attempt");
+        assert_eq!(attempt_effort("medium", "", 3), "high");
+        assert_eq!(attempt_effort("max", "", 2), "", "already above high");
+        assert_eq!(attempt_effort("", "", 2), "", "the model may take no effort");
+        // Model: after two failures, and only one the agent's runtime can run.
+        assert_eq!(attempt_model("openai-compat", "openrouter/big", 1), "");
+        assert_eq!(attempt_model("openai-compat", "openrouter/big", 2), "openrouter/big");
+        assert_eq!(attempt_model("claude-sdk", "openrouter/big", 2), "", "wrong runtime");
+        assert_eq!(attempt_model("claude-sdk", "claude-opus-5", 3), "claude-opus-5");
+        assert_eq!(attempt_model("openai-compat", "", 5), "");
+        // Turns: the harness's budget, unless the agent's own is tighter.
+        assert_eq!(attempt_turns(0, 0), 0);
+        assert_eq!(attempt_turns(0, 50), 50);
+        assert_eq!(attempt_turns(200, 50), 50);
+        assert_eq!(attempt_turns(30, 50), 0);
+    }
+
+    #[test]
+    fn a_failed_attempt_leaves_a_short_note_for_the_next() {
+        let db = db();
+        let a = status(&db, &worker_agent(&db, "coder"), "running", "");
+        let p = create_plan(&db, "work", "Plan").unwrap();
+        let s = create_delegated(&db, "work", &p.id, &a.id, "Step", "", &[], "").unwrap();
+        let run = hand(&db, &a, &s);
+        assert_eq!(answer(&db, &a, &run, "error", "Stopped at its limit of 40 turns"), "queued");
+        let t = get(&db, "work", &s.id).unwrap();
+        assert!(t.review_note.starts_with("The last attempt failed: Stopped at its limit of 40 turns\n"), "{}", t.review_note);
+        assert!(t.review_note.contains("what you'll do differently"));
+        let b = brief(&Task { approach: "1. Read the logs check: an error names the file".into(), ..t });
+        assert!(b.contains("You worked on this before. The last attempt failed: Stopped"), "{b}");
+        assert!(!b.contains("The reviewer asked"), "{b}");
+        assert!(b.contains("A plan to start from") && b.contains("1. Read the logs"), "{b}");
+        assert!(failure_note("boom", &"x".repeat(10_000)).len() < FAIL_NOTE_REASON + FAIL_NOTE_TAIL + 300);
+    }
+
+    #[test]
+    fn a_delegated_step_can_carry_a_check() {
+        let db = db();
+        let a = worker_agent(&db, "coder");
+        let p = create_plan(&db, "work", "Plan").unwrap();
+        let s = create_delegated(&db, "work", &p.id, &a.id, "Step", "", &[], " npm test ").unwrap();
+        assert_eq!((s.verify.as_str(), s.max_attempts), ("npm test", CHECKED_ATTEMPTS));
+        assert!(create_delegated(&db, "work", &p.id, &a.id, "Step", "", &[], &"x".repeat(MAX_VERIFY + 1)).is_err());
     }
 
     #[tokio::test]
@@ -1700,7 +1991,7 @@ mod tests {
         let a = status(&db, &worker_agent(&db, "api"), "running", "");
         let (_, rt) = engine(&[(0, "ok")]);
         let p = create_plan(&db, "work", "Plan").unwrap();
-        let s = create_delegated(&db, "work", &p.id, &a.id, "Step", "", &[]).unwrap();
+        let s = create_delegated(&db, "work", &p.id, &a.id, "Step", "", &[], "").unwrap();
         update(&db, "work", &s.id, TaskPatch { verify: Some("make check".into()), ..Default::default() }).unwrap();
         let run = hand(&db, &a, &get(&db, "work", &s.id).unwrap());
         let step = answered(&db, &a, &run, "result", "Built it");

@@ -5,7 +5,7 @@ import { checkForUpdates } from "../components/UpdateNotice";
 import { openSetup } from "./Setup";
 import { openOnboarding } from "./Onboarding";
 import { useCallback, useEffect, useState } from "react";
-import { api, errorMessage, isLive } from "../backend";
+import { api, errorMessage, isLive, useBudgetOverview } from "../backend";
 import type { AuditEntry } from "../bindings/AuditEntry";
 import { Check, Cpu, Database, Palette, RefreshCw, ScrollText, SlidersHorizontal, User } from "lucide-react";
 import { ProvidersSection, modelLabel, useModelChoices, useProviders } from "../components/Providers";
@@ -116,6 +116,52 @@ function JudgeSetting() {
   );
 }
 
+/** What finds memories by meaning (#129): the local model, or a provider's embedding model. */
+function EmbeddingSetting() {
+  const { state } = useStore();
+  const toast = useToast();
+  const [current, setCurrent] = useState<string | null>(null);
+  const [lists, setLists] = useState<Record<string, string[]>>({});
+  const { connected } = useProviders();
+  const ids = connected.filter((p) => p.id !== "anthropic").map((p) => p.id);
+  useEffect(() => { setCurrent(null); api.chatSettingsGet(state.ns).then((s) => setCurrent(s.embeddings)).catch(() => {}); }, [state.ns]);
+  useEffect(() => {
+    let live = true;
+    for (const id of ids) api.providerModels(state.ns, id).then((ms) => live && setLists((l) => ({ ...l, [id]: ms.filter((m) => /embed/i.test(m)) }))).catch(() => {});
+    return () => { live = false; };
+  }, [state.ns, ids.join(",")]);
+  const listed = Object.entries(lists).some(([p, ms]) => ms.some((m) => `${p}/${m}` === current));
+  const [prices, setPrices] = useState<string[] | null>(null);
+  useEffect(() => { api.pricingModels().then(setPrices).catch(() => {}); }, []);
+  const { overview } = useBudgetOverview(state.ns);
+  const model = current?.split("/").slice(1).join("/") ?? "";
+  // The same match as the gateway's price lookup: an exact name or a `prefix*` entry.
+  const priced = !prices || prices.some((p) => p === model || (p.endsWith("*") && model.startsWith(p.slice(0, -1))));
+  const refused = !!model && !priced && !!overview?.budget.block_unpriced && overview.budget.monthly_limit > 0;
+  const pick = async (model: string) => {
+    try {
+      const s = await api.chatSettingsGet(state.ns);
+      setCurrent((await api.chatSettingsSet(state.ns, { ...s, embeddings: model })).embeddings);
+      toast(model ? "Memories are embedded again with this model on the next search" : "Back to the model on this computer");
+    } catch (e) {
+      toast(errorMessage(e), "err");
+    }
+  };
+  return (
+    <Setting title="Memory recall model" desc={`What finds memories by meaning in ${state.ns}. The default runs on this computer, offline. A provider's model uses your key for that provider, counts toward this namespace's budget, and receives the text of every memory in this namespace.${refused ? ` ${model} has no known price and this namespace refuses unpriced models, so recall uses keywords only. Add its price to pricing.toml, or allow unpriced models on the Spend page.` : ""}`}>
+      <select className="select" value={current ?? ""} disabled={current === null} onChange={(e) => pick(e.target.value)} style={{ width: 200 }} aria-label="Memory recall model">
+        <option value="">On this computer</option>
+        {current && !listed && <option value={current}>{current}</option>}
+        {connected.filter((p) => lists[p.id]?.length).map((p) => (
+          <optgroup key={p.id} label={p.name}>
+            {lists[p.id].map((m) => <option key={m} value={`${p.id}/${m}`}>{m}</option>)}
+          </optgroup>
+        ))}
+      </select>
+    </Setting>
+  );
+}
+
 /** The judge's model also looks at calls the rules let through, and can only ask you first (#132). */
 function SecondOpinionSetting() {
   const { state } = useStore();
@@ -127,6 +173,65 @@ function SecondOpinionSetting() {
     <Setting title="Second opinion" desc={`The policy judge also reads every call your policies let through in ${state.ns}, and holds for your approval any that may touch secrets or destroy data. It can never allow a call a policy stops. If it can't answer, the call waits for you.`}>
       <Toggle on={on ?? false} onChange={set} label="Second opinion" />
     </Setting>
+  );
+}
+
+/** Small questions the cheap model answers while agents work, such as how hard a task is (#132). */
+function DecisionsSetting() {
+  const { state } = useStore();
+  const toast = useToast();
+  const [on, setOn] = useState<boolean | null>(null);
+  useEffect(() => { setOn(null); api.decisionsEnabled(state.ns).then(setOn).catch(() => {}); }, [state.ns]);
+  const set = (v: boolean) => api.decisionsEnabledSet(state.ns, v).then(() => setOn(v)).catch((e) => toast(errorMessage(e), "err"));
+  return (
+    <Setting title="Quick decisions" desc={`The policy judge's model answers small questions in ${state.ns}: how hard a task is and whether an agent is stuck. It reads the task or the agent's last steps to answer. When off, neither is sent: tasks use the model's default effort and only the fixed loop rule runs. Second opinion has its own switch above.`}>
+      <Toggle on={on ?? true} onChange={set} label="Quick decisions" />
+    </Setting>
+  );
+}
+
+/** How Board tasks are retried (task harness): planner, escalation model, turns per attempt. */
+type Harness = { planner_model: string; escalation_model: string; max_turns: number };
+const NO_HARNESS: Harness = { planner_model: "", escalation_model: "", max_turns: 0 };
+
+function HarnessSettings() {
+  const { state } = useStore();
+  const toast = useToast();
+  const key = `harness.${state.ns}`;
+  const [h, setH] = useState<Harness | null>(null);
+  useEffect(() => { setH(null); api.settingsGet(key).then((v) => setH({ ...NO_HARNESS, ...(v as Partial<Harness> | null) })).catch(() => setH(NO_HARNESS)); }, [key]);
+  const { connected } = useProviders();
+  const choices = useModelChoices(connected);
+  const save = (patch: Partial<Harness>) => {
+    if (!h) return;
+    const next = { ...h, ...patch };
+    api.settingsSet(key, next).then(() => setH(next)).catch((e) => toast(errorMessage(e), "err"));
+  };
+  const pick = (label: string, value: string, empty: string, onPick: (m: string) => void) => (
+    <select className="select" value={value} disabled={!h} onChange={(e) => onPick(e.target.value)} style={{ width: 200 }} aria-label={label}>
+      <option value="">{empty}</option>
+      {value && !choices.some((c) => c.models.some((m) => m.id === value)) && <option value={value}>{value}</option>}
+      {choices.map((c) => (
+        <optgroup key={c.provider.id} label={c.provider.name}>
+          {c.loading && <option disabled>Loading models…</option>}
+          {c.models.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+        </optgroup>
+      ))}
+    </select>
+  );
+  return (
+    <>
+      <Setting title="Task planner" desc={`Before each attempt at a Board task in ${state.ns}, this model writes 3 to 5 steps, each with a check, into the agent's brief. A strong model is best; it is asked once per attempt.`}>
+        {pick("Task planner", h?.planner_model ?? "", "The agent's model", (m) => save({ planner_model: m }))}
+      </Setting>
+      <Setting title="Escalation model" desc="After two failed attempts, a task's next attempt runs on this model, if the agent's runtime can run it. Every retry starts a new conversation at high effort.">
+        {pick("Escalation model", h?.escalation_model ?? "", "Keep the agent's", (m) => save({ escalation_model: m }))}
+      </Setting>
+      <Setting title="Turns per attempt" desc="Model turns one attempt may take before it ends as failed and is retried with a note on what went wrong. 0 keeps each agent's own limit.">
+        <input className="input mono" type="number" min={0} max={1000} value={h?.max_turns ?? 0} disabled={!h} style={{ width: 100 }} aria-label="Turns per attempt"
+          onChange={(e) => save({ max_turns: Math.max(0, Math.min(1000, Math.floor(Number(e.target.value) || 0))) })} />
+      </Setting>
+    </>
   );
 }
 
@@ -185,6 +290,9 @@ function Preferences() {
         </Setting>
         {live && <JudgeSetting />}
         {live && <SecondOpinionSetting />}
+        {live && <EmbeddingSetting />}
+        {live && <DecisionsSetting />}
+        {live && <HarnessSettings />}
         <Setting title="Refresh model prices" desc="Once a day, download LiteLLM's public price list from GitHub, so new models count toward budgets. Your pricing.toml still wins.">
           <Toggle on={p.refreshPrices} onChange={(v) => set({ refreshPrices: v })} label="Refresh model prices" />
         </Setting>

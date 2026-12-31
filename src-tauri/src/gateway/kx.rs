@@ -618,6 +618,7 @@ fn spec_kind(spec: &Spec) -> &'static str {
         Spec::Cost { .. } => "cost",
         Spec::Text => "text",
         Spec::SecretRequest { .. } => "secret_request",
+        Spec::Server { .. } => "server",
     }
 }
 
@@ -1251,7 +1252,7 @@ fn run_view(r: &crate::playbook::PlaybookRun, agents: &[AgentRecord]) -> Value {
         "id": r.id, "playbook": r.name, "source": r.source, "request": r.request, "status": r.status,
         "phase": r.phase, "note": r.note,
         "phases": r.phases.iter().map(|p| json!({
-            "id": p.id, "role": p.role, "gate": p.gate,
+            "id": p.id, "role": p.role, "gate": p.gate, "skipped": p.skipped,
             "tasks": p.tasks.iter().map(|t| json!({
                 "id": t.id, "title": t.title, "agent": name(&t.agent_id), "status": t.status, "note": t.status_note,
                 "attempts": t.attempts, "cost_usd": (t.cost_usd * 10_000.0).round() / 10_000.0,
@@ -1277,7 +1278,7 @@ async fn playbook_run(cx: &Kx, req: PlaybookRunReq) -> Out {
     let db = &cx.gw.db;
     let hub = cx.gw.github();
     let from = req.from.as_deref().map(str::trim).filter(|r| !r.is_empty());
-    let p = match from {
+    let mut p = match from {
         Some(repo) => crate::playbook::resolve(db, &cx.gw.vault, &hub, cx.ns(), &format!("repo:{repo}"), req.name.trim()).await,
         None => match crate::playbook::resolve(db, &cx.gw.vault, &hub, cx.ns(), crate::playbook::SOURCE_NAMESPACE, req.name.trim()).await {
             Ok(p) => Ok(p),
@@ -1288,12 +1289,14 @@ async fn playbook_run(cx: &Kx, req: PlaybookRunReq) -> Out {
     if !p.error.is_empty() {
         return Err(fail(StatusCode::BAD_REQUEST, format!("the playbook {} doesn't read: {}", p.name, p.error)));
     }
-    // A repository's playbook is the repository's say, not the user's: they approve this exact text first.
-    let p = if p.approved {
-        p
-    } else {
+    // A repository's playbook, and a repository's agent files, are the repository's say, not the
+    // user's: they approve this exact text first.
+    let repo = req.repo.as_deref().unwrap_or_default();
+    let files = crate::playbook::role_files(db, &cx.gw.vault, &hub, cx.ns(), &p, repo).await.map_err(error)?;
+    let files_ok = crate::playbook::files_approved(db, cx.ns(), &files).map_err(error)?;
+    if !p.approved || !files_ok {
         let gates: Vec<String> = p.phases.iter().filter(|ph| !ph.gate.is_empty()).map(|ph| format!("{}: {}", ph.id, ph.gate)).collect();
-        let what = format!(
+        let mut what = format!(
             "run the {} playbook from {} (version {}), phases {}{}",
             p.name,
             p.source.trim_start_matches("repo:"),
@@ -1301,13 +1304,21 @@ async fn playbook_run(cx: &Kx, req: PlaybookRunReq) -> Out {
             p.phases.iter().map(|ph| ph.id.as_str()).collect::<Vec<_>>().join(" > "),
             if gates.is_empty() { String::new() } else { format!("; gates {}", gates.join("; ")) }
         );
-        // The whole text, instructions and rules included: that is what the user approves.
-        cx.ask_detail(&what, &p.content, "a repository's playbook runs only after you approve that version").await?;
-        crate::playbook::approve(db, cx.ns(), &p.source, &p.content).map_err(error)?
-    };
-    let run = crate::playbook::start(db, &rt, cx.ns(), &p, &req.request, req.repo.as_deref().unwrap_or_default(), "kalypso")
-        .await
-        .map_err(error)?;
+        // The whole text, instructions, rules and agent files included: that is what the user approves.
+        let mut detail = p.content.clone();
+        if !files.is_empty() {
+            what += &format!("; new agents from .kalypso/agents: {}", crate::playbook::describe_files(&files).join(", "));
+            for (name, content) in &files {
+                detail += &format!("\n\n--- .kalypso/agents/{name}.md ---\n{content}");
+            }
+        }
+        cx.ask_detail(&what, &detail, "a repository's playbook and agent files are used only after you approve that version").await?;
+        crate::playbook::approve_files(db, cx.ns(), &files, "user").map_err(error)?;
+        if !p.approved {
+            p = crate::playbook::approve(db, cx.ns(), &p.source, &p.content).map_err(error)?;
+        }
+    }
+    let run = crate::playbook::start(db, &rt, cx.ns(), &p, &files, &req.request, repo, "kalypso").await.map_err(error)?;
     crate::playbook::wake(db, &board, cx.ns()).await;
     cx.audit("playbook.run", &format!("{} ({})", p.name, p.source));
     let run = crate::playbook::get(db, cx.ns(), &run.id).map_err(error)?;
@@ -1637,6 +1648,7 @@ mod parity {
         ("server_delete", "the user's server inventory"),
         ("server_import_ssh_config", "reads the user's ~/.ssh"),
         ("server_import_csv", "the user's server inventory"),
+        ("server_import_ansible", "the user's server inventory"),
         ("server_read_key", "reads the user's ~/.ssh"),
         ("app_restart", "the user's app"),
         ("setup_engine", "first-run setup on the user's machine"),
@@ -1658,6 +1670,10 @@ mod parity {
         ("playbook_delete", "the user's playbooks"),
         ("playbook_approve", "approving a repository's playbook is the user's call"),
         ("playbook_import_role", "the user's files; kalypso makes agents with kx agent create"),
+        ("playbook_import", "the user's files, imported by the user"),
+        ("playbook_skip", "skipping a phase is the user's call, from the run view"),
+        ("playbook_agent_files", "shows the user the agent files a run would use, to approve them"),
+        ("playbook_check", "reads the playbook the user is writing, for the editor"),
         ("gl_accounts", "the user's GitLab accounts"),
         ("gl_connect", "the user's GitLab credentials"),
         ("gl_account_rename", "the user's GitLab accounts"),
@@ -1687,6 +1703,8 @@ mod parity {
         ("policy_judge_set", "kalypso can't pick who judges it"),
         ("policy_second_opinion", "whether calls get a second opinion, in Settings"),
         ("policy_second_opinion_set", "kalypso can't turn off a check on itself"),
+        ("decisions_enabled", "whether the cheap model sees agents' work, in Settings"),
+        ("decisions_enabled_set", "what the cheap model may see is the user's call"),
         ("policy_pending", "kalypso can't see or answer approvals"),
         ("policy_decide", "kalypso can't answer its own approvals"),
         ("sandbox_providers", "container engines on the user's machine"),
@@ -1705,6 +1723,8 @@ mod parity {
         ("agent_fork_changes", "the user reviews a fork's files"),
         ("agent_fork_diff", "the user reviews a fork's files"),
         ("agent_fork_apply", "only the user brings a fork's files back"),
+        ("agent_fork_promote", "only the user replaces an agent with its fork"),
+        ("agent_fork_transcripts", "the user compares a fork with its parent"),
         ("master_get", "kalypso itself"),
         ("master_ensure", "kalypso itself"),
         ("master_new_chat", "the user's chats"),
@@ -1732,6 +1752,10 @@ mod parity {
         ("channel_test", "where the user is notified"),
         ("skill_save", "adding code agents run is the user's"),
         ("skill_delete", "removing skills is the user's"),
+        ("skill_lookup", "adding code agents run is the user's"),
+        ("skill_install", "adding code agents run is the user's"),
+        ("skill_updates", "adding code agents run is the user's"),
+        ("skill_update", "adding code agents run is the user's"),
         ("mcp_save", "adding servers agents run is the user's"),
         ("mcp_delete", "removing servers is the user's"),
         ("prompt_delete", "removing Playbook entries is the user's"),

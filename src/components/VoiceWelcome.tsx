@@ -17,8 +17,9 @@ import { Orb } from "./Orb";
 // The voice tour: it starts on its own at first start (and from Settings). The greeting plays
 // over the blurred app with the orb in the middle; then the orb floats to a corner and each line
 // takes the app to the page it talks about, sharp, with that page lit in the sidebar. At the end
-// you're back where you were. The voice was made on this machine with Kokoro
-// (af_heart), cleaned up and given a little room.
+// you're back where you were. Lines with a target also outline that part of the page (the Ask
+// box, the Board, Rules, the Vault, Sandboxes) with a short note beside it. The voice was made
+// on this machine with Kokoro (af_heart), cleaned up and given a little room.
 
 const SEEN = "kalypso.welcome.v1";
 /** Play the tour again (Settings → General). */
@@ -28,10 +29,12 @@ export const askTour = () => window.dispatchEvent(new Event("kalypso:tour-ask"))
 const firstStart = () => {
   try { return localStorage.getItem(SEEN) !== "done"; } catch { return false; }
 };
-const NAMES: Record<string, string> = { chat: "Ask", agents: "Crew", tracker: "Board", policies: "Rules", secrets: "Vault", budget: "Spend", memory: "Memory", registry: "Toolkit" };
+const NAMES: Record<string, string> = { chat: "Ask", agents: "Crew", sandboxes: "Sandboxes", tracker: "Board", policies: "Rules", secrets: "Vault", budget: "Spend", memory: "Memory", registry: "Toolkit" };
 const ASK = "Hi, I'm Kalypso. Would you like a quick tour of the app, or would you rather skip it for now?";
 
-type Cue = { at: number; end: number; view: string | null; text: string };
+/** `target`: the element's data-tour name, outlined while the line plays, with `note` beside it. */
+type Cue = { at: number; end: number; view: string | null; text: string; target?: string; note?: string };
+type Spot = { note: string; left: number; top: number; above: boolean };
 
 export function VoiceWelcome() {
   const { state, dispatch } = useStore();
@@ -46,6 +49,7 @@ export function VoiceWelcome() {
   const [playing, setPlaying] = useState(false);
   const [line, setLine] = useState<Cue | null>(null);
   const [beat, setBeat] = useState(0);
+  const [spot, setSpot] = useState<Spot | null>(null);
   // The webview wouldn't play sound before a click: it starts on the first one.
   const [blocked, setBlocked] = useState(false);
   const audio = useRef<HTMLAudioElement>(null);
@@ -56,7 +60,8 @@ export function VoiceWelcome() {
     try { localStorage.setItem(SEEN, "done"); } catch { /* it just offers again */ }
   };
   const light = (view: string | null) => {
-    document.querySelectorAll(".tour-lit").forEach((el) => el.classList.remove("tour-lit"));
+    document.querySelectorAll(".tour-lit, .tour-spot").forEach((el) => el.classList.remove("tour-lit", "tour-spot"));
+    setSpot(null);
     // The old rail item carries data-nav; in the Astryx sidebar its icon does.
     const hit = view && document.querySelector(`[data-nav="${view}"]`);
     if (hit) (hit.closest(".astryx-side-nav-item, .nav-item") ?? hit).classList.add("tour-lit");
@@ -170,6 +175,27 @@ export function VoiceWelcome() {
     return () => cancelAnimationFrame(raf);
   }, [playing]);
 
+  // Once the line's page has rendered, outline its target and put the note above it (or inside its
+  // top edge when there is no room above). The scroll is instant, so nothing moves on its own.
+  // shortcut: the note is placed once per line, not on resize; follow the element if that matters.
+  useEffect(() => {
+    if (!line?.target || !line.note) return;
+    const { target, note } = line;
+    // Left the line's page (the sidebar still takes clicks): drop the outline and the note.
+    const clear = () => { document.querySelectorAll(".tour-spot").forEach((el) => el.classList.remove("tour-spot")); setSpot(null); };
+    if (state.view !== line.view) { clear(); return; }
+    const raf = requestAnimationFrame(() => {
+      const el = document.querySelector<HTMLElement>(`[data-tour="${target}"]`);
+      if (!el) { clear(); return; }
+      el.scrollIntoView({ block: "nearest" });
+      el.classList.add("tour-spot");
+      const r = el.getBoundingClientRect();
+      const above = r.top > 72;
+      setSpot({ note, left: Math.max(12, Math.min(r.left, window.innerWidth - 312)), top: above ? r.top - 10 : r.top + 10, above });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [line, state.view]);
+
   const at = (cues as Cue[]).findIndex((c) => c.text === line?.text);
   return (
     <>
@@ -194,6 +220,7 @@ export function VoiceWelcome() {
       </audio>
       {open && (
         <div className={`voice-tour ${line?.view ? "on-page" : "greeting"}`} role="dialog" aria-label="A spoken tour of KALYPSO">
+          {spot && <p className={`tour-note${spot.above ? " above" : ""}`} role="note" style={{ left: spot.left, top: spot.top }}>{spot.note}</p>}
           {!asking && <button className="btn ghost sm voice-tour-skip" onClick={close}><X size={13} /> Skip tour</button>}
           <button className="voice-tour-orb" onClick={() => (asking ? takeTour() : playing ? audio.current?.pause() : start())} aria-label={asking ? "Take the tour" : playing ? "Pause the tour" : "Play the tour"}>
             <Orb size={220} active={playing || askPlaying} beat={beat} pulse={at} />

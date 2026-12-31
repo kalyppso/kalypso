@@ -186,6 +186,11 @@ impl Supervisor {
         }
     }
 
+    /// A status line in an agent's transcript.
+    pub fn note(&self, a: &AgentRecord, run_id: &str, text: &str) {
+        self.event(a, run_id, "status", text);
+    }
+
     /// Start an agent in its sandbox, starting the sandbox first if it is stopped.
     pub async fn start(self: &Arc<Self>, ns: &str, id: &str) -> Result<AgentRecord> {
         if self.is_live(id) {
@@ -250,7 +255,9 @@ impl Supervisor {
                 tracing::warn!(agent = %agent.name, error = %e, "could not read the agent's MCP servers");
                 "{}".into()
             });
-            let skills = crate::skills::bundle_for(&self.db, &agent).unwrap_or_else(|e| {
+            // Into its sandbox's read-only skills mount when it has one (made since #24).
+            let mount = crate::skills::host_dir(&agent.ns, &live.sandbox_id).filter(|d| d.is_dir());
+            let skills = crate::skills::bundle_for(&self.db, &agent, mount.as_deref()).unwrap_or_else(|e| {
                 tracing::warn!(agent = %agent.name, error = %e, "could not read the agent's skills");
                 "[]".into()
             });

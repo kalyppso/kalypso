@@ -7,6 +7,8 @@ import http from "node:http";
 import net from "node:net";
 import path from "node:path";
 
+import { projectInstructions } from "./session.mjs";
+
 /** Translate a Claude tool call into the policy engine's terms: all of it, so rules see what runs. */
 export function toolCall(name, input = {}) {
   const s = (v) => (typeof v === "string" ? v : undefined);
@@ -86,6 +88,8 @@ export function instructions(env = process.env) {
     "Never answer with a bare refusal. If you can't or shouldn't do something, say why in one sentence and what you can do instead, then keep helping: one thing you decline doesn't change how you answer anything else.",
     ...(repoNotes || []),
     role && `Your role: ${role}`,
+    // Claude Code reads CLAUDE.md from its working directory itself; AGENTS.md comes from here.
+    projectInstructions(workDir, false),
   ]
     .filter(Boolean)
     .join("\n");
@@ -117,9 +121,6 @@ export function mcpServers(json, secretsDir, skip, baseEnv = {}) {
   return Object.keys(out).length ? out : undefined;
 }
 
-// Skills KALYPSO gives this agent (Toolkit, #24), from KALYPSO_SKILLS, written to dir: the
-// agent's own config folder, where Claude finds user skills, never your project. The folder
-// is emptied first, so it holds exactly these. Returns their names.
 /**
  * A skill may come from any public repository. Claude Code runs !`command` lines in a SKILL.md
  * when the skill loads, before any tool call the policy hooks see, and `allowed-tools` lets a
@@ -143,15 +144,39 @@ export function defang(md) {
   return out.join("\n");
 }
 
-export function installSkills(json, dir) {
+// Skills KALYPSO gives this agent (Toolkit, #24), named in KALYPSO_SKILLS and copied from the
+// sandbox's read-only skills mount, or whole in KALYPSO_SKILLS where there is none (content and
+// files). Written to dir: the agent's own config folder, where Claude finds user skills, never
+// your project. The folder is emptied first, so it holds exactly these. Returns their names.
+export const SKILLS_MOUNT = "/opt/kalypso/skills";
+
+export function installSkills(json, dir, mount = SKILLS_MOUNT) {
   let list = [];
   try { list = JSON.parse(json || "[]"); } catch { return []; }
   try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* first run */ }
   const names = [];
   for (const k of list) {
     if (!/^[a-z0-9][a-z0-9-]*$/.test(k.name)) continue;
-    fs.mkdirSync(path.join(dir, k.name), { recursive: true });
-    fs.writeFileSync(path.join(dir, k.name, "SKILL.md"), defang(String(k.content ?? "")));
+    const home = path.join(dir, k.name);
+    if (k.content == null) {
+      // A copy, so its SKILL.md can be defanged; KALYPSO writes only plain files there.
+      try {
+        fs.cpSync(path.join(mount, k.name), home, { recursive: true });
+        const md = path.join(home, "SKILL.md");
+        fs.writeFileSync(md, defang(fs.readFileSync(md, "utf8")));
+      } catch { continue; }
+      names.push(k.name);
+      continue;
+    }
+    fs.mkdirSync(home, { recursive: true });
+    fs.writeFileSync(path.join(home, "SKILL.md"), defang(String(k.content ?? "")));
+    // The other files in its folder (scripts, references), kept inside it.
+    for (const f of Array.isArray(k.files) ? k.files : []) {
+      const file = path.resolve(home, String(f.path ?? ""));
+      if (!file.startsWith(home + path.sep)) continue;
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, f.base64 != null ? Buffer.from(String(f.base64), "base64") : String(f.text ?? ""));
+    }
     names.push(k.name);
   }
   return names;
@@ -232,6 +257,9 @@ export function policyHook(gw, emit) {
       emit({ t: "policy", text: `Blocked ${summary(input.tool_name, input.tool_input)}: ${reason}` });
       return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason } };
     }
-    return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } };
+    const allow = { hookEventName: "PreToolUse", permissionDecision: "allow" };
+    // The model sees the warnings too (a repeated call, say), not only the user.
+    if (d.warnings?.length) allow.additionalContext = `KALYPSO policy warnings:\n${d.warnings.map((w) => `- ${w}`).join("\n")}`;
+    return { hookSpecificOutput: allow };
   };
 }

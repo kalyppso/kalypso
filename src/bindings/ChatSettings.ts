@@ -25,4 +25,9 @@ stop_crew: boolean,
  * What the master agent may do to KALYPSO's setup with `kx` (#146): "full", "read" (look,
  * never change) or "off". Its crew and plans don't depend on this.
  */
-manage: string, };
+manage: string, 
+/**
+ * What finds memories by meaning (#129): "" for the local model, or a provider's embedding
+ * model as `provider/model`, called through the gateway with this namespace's key.
+ */
+embeddings: string, };

@@ -38,6 +38,8 @@ use pricing::Pricing;
 
 pub mod agents;
 pub mod cleanup;
+pub mod decisions;
+pub mod embeddings;
 pub mod git;
 pub mod kx;
 pub mod links;
@@ -397,6 +399,12 @@ pub struct UsageRun {
     pub models: Vec<String>,
     pub totals: UsageTotals,
     pub parts: InputParts,
+    /// Its largest request's input in tokens: how big the context grew.
+    #[ts(type = "number")]
+    pub context_max: i64,
+    /// Times the loop guard paused an agent behind its key while it ran.
+    #[ts(type = "number")]
+    pub loop_stops: i64,
 }
 
 /// One model request, for a run's breakdown.
@@ -412,13 +420,15 @@ pub struct UsageRequest {
     pub latency_ms: i64,
 }
 
-/// The namespace's runs in the last `days` days, the latest first.
-pub fn runs(db: &Db, ns: &str, days: u32, limit: u32) -> Result<Vec<UsageRun>> {
+/// The namespace's runs in the last `days` days, the latest first, or the most expensive first.
+pub fn runs(db: &Db, ns: &str, days: u32, limit: u32, by_cost: bool) -> Result<Vec<UsageRun>> {
     let since = format!("-{} days", days.clamp(1, 366) - 1);
+    let order = if by_cost { "sum(cost_micros) DESC," } else { "" };
     db.with(|c| {
         let mut st = c.prepare(&format!(
-            "SELECT key_id, source, min(ts), max(ts), group_concat(model, char(31)), {TOTALS}, {PARTS} FROM usage_events
-             WHERE ns = ?1 AND ts >= date('now', ?2) GROUP BY key_id, source ORDER BY max(ts) DESC, max(id) DESC LIMIT ?3"
+            "SELECT key_id, source, min(ts), max(ts), group_concat(model, char(31)), {TOTALS}, {PARTS},
+               coalesce(max(input_tokens + cache_read + cache_write), 0) FROM usage_events
+             WHERE ns = ?1 AND ts >= date('now', ?2) GROUP BY key_id, source ORDER BY {order} max(ts) DESC, max(id) DESC LIMIT ?3"
         ))?;
         let rows = st.query_map((ns, &since, limit.min(500)), |r| {
             let all: String = r.get(4)?;
@@ -439,9 +449,22 @@ pub fn runs(db: &Db, ns: &str, days: u32, limit: u32) -> Result<Vec<UsageRun>> {
                 models: counts.into_iter().map(|(m, _)| m).collect(),
                 totals: totals(r, 5)?,
                 parts: input_parts(r, 13)?,
+                context_max: r.get(17)?,
+                loop_stops: 0,
             })
         })?;
-        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        let mut runs = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        // The guard pauses on a tool call, just after the run's last request: a minute of slack.
+        let mut stops = c.prepare(
+            "SELECT count(*) FROM agent_events e JOIN agent_runs ar ON ar.id = e.run_id JOIN agents a ON a.id = ar.agent_id
+               JOIN gateway_keys k ON k.sandbox_id = a.sandbox_id
+             WHERE k.id = ?1 AND e.kind = 'status' AND e.text LIKE 'paused: stuck:%'
+               AND e.ts >= ?2 AND e.ts <= datetime(?3, '+1 minute')",
+        )?;
+        for run in &mut runs {
+            run.loop_stops = stops.query_row((&run.key_id, &run.started, &run.ended), |r| r.get(0))?;
+        }
+        Ok(runs)
     })
 }
 
@@ -597,7 +620,7 @@ pub struct GatewayInfo {
 impl Gateway {
     pub fn new(db: Arc<Db>, vault: Arc<Vault>, pricing: Pricing) -> Arc<Self> {
         let http = reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(15)).build().expect("HTTP client builds");
-        Arc::new(Self {
+        let gw = Arc::new(Self {
             db,
             vault,
             pricing,
@@ -618,7 +641,9 @@ impl Gateway {
             loops: Default::default(),
             verdicts: Default::default(),
             warm: Default::default(),
-        })
+        });
+        crate::embed::register(&gw);
+        gw
     }
 
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<UsageEvent> {
@@ -951,7 +976,8 @@ struct Call {
 }
 
 impl Call {
-    fn finish(&self, status: u16, usage: Option<Usage>, model: Option<String>) {
+    /// Record the call; returns what it cost, if priced.
+    fn finish(&self, status: u16, usage: Option<Usage>, model: Option<String>) -> Option<i64> {
         let u = usage.unwrap_or_default();
         let model = model.unwrap_or_else(|| self.model.clone());
         let cost = if usage.is_some() { self.gw.pricing.table().cost_micros(&model, &u) } else { Some(0) };
@@ -973,6 +999,7 @@ impl Call {
             tracing::error!(error = %e, "could not record model usage");
         }
         let _ = self.gw.events.send(ev);
+        cost
     }
 }
 
@@ -1071,7 +1098,8 @@ async fn policy_check(State(gw): State<Arc<Gateway>>, headers: HeaderMap, body: 
     };
     // Stuck in a loop (#131): refuse, and pause the agents behind this key.
     let raw: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-    if let Some(n) = gw.loops.see(&key_id, &raw) {
+    let seen = gw.loops.see(&key_id, &raw);
+    if let loops::Seen::Stuck(n) = seen {
         let why = loops::reason(&raw, n);
         tracing::warn!(ns = %ns, source = %source, "{why}");
         if let Some(sup) = gw.agents.get().cloned() {
@@ -1092,7 +1120,13 @@ async fn policy_check(State(gw): State<Arc<Gateway>>, headers: HeaderMap, body: 
         });
     }
     match decide(&gw, &key_id, &ns, &source, &call, None).await {
-        Ok(warnings) => axum::Json(PolicyDecision { decision: "allow".into(), policy: None, reason: None, warnings }).into_response(),
+        Ok(mut warnings) => {
+            // Runners put warnings in the tool result, so the model reads this one.
+            if let loops::Seen::Repeating(n) = seen {
+                warnings.push(loops::repeating(n));
+            }
+            axum::Json(PolicyDecision { decision: "allow".into(), policy: None, reason: None, warnings }).into_response()
+        }
         Err(denied) => axum::Json(denied).into_response(),
     }
 }
@@ -1306,7 +1340,12 @@ pub(crate) async fn decide(
         return Err(deny(&h.policy, format!("Blocked by policy \"{}\": {}. {}", h.policy.name, h.reason, h.policy.rule)));
     }
     for h in hits.iter().filter(|h| h.policy.enforcement == "approve") {
-        if policy::granted(&gw.db, &key_id, &h.policy.id).unwrap_or(false) {
+        // A yes for the run to a server rule covers that one server, not every server it targets.
+        let grant_id = match (&h.policy.spec, &call.tool) {
+            (policy::Spec::Server { .. }, Some(tool)) => format!("{}:{tool}", h.policy.id),
+            _ => h.policy.id.clone(),
+        };
+        if policy::granted(&gw.db, &key_id, &grant_id).unwrap_or(false) {
             continue;
         }
         if detail.len() > policy::MAX_DETAIL {
@@ -1335,7 +1374,7 @@ pub(crate) async fn decide(
             Answer::Approved { remember } => {
                 log(&h.policy, "approved");
                 if remember {
-                    let _ = policy::grant(&gw.db, &key_id, &h.policy.id);
+                    let _ = policy::grant(&gw.db, &key_id, &grant_id);
                 }
             }
             Answer::Denied => {
@@ -1351,8 +1390,7 @@ pub(crate) async fn decide(
     // Nothing decided it: secret requests still need a yes.
     if let Some(d) = default_ask {
         // Unless a policy already asked, or one about this kind of call decided it: a warning
-        // rule for secrets ("tests may use STRIPE_* without asking") is a yes for secrets, but a
-        // warning about some command is no yes for a prod server.
+        // rule for secrets ("tests may use STRIPE_* without asking") is a yes for secrets.
         let decided = hits.iter().any(|h| h.policy.enforcement == "approve" || h.policy.category == d.category);
         if !decided && !policy::granted(&gw.db, &key_id, &d.policy_id).unwrap_or(false) {
             let synthetic = policy::Policy {
