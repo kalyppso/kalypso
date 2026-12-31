@@ -62,6 +62,12 @@ export function overflowed(status, body) {
   return status === 400 && /context (length|window)|too long|maximum context|exceeds the (model's )?(maximum|context)|input tokens exceed/i.test(msg);
 }
 
+/** A 429 that waiting won't fix: no quota for this model on this key (Google's "limit: 0"), a daily cap, or no credit. */
+export function quotaGone(status, body) {
+  const msg = typeof body === "object" ? JSON.stringify(body ?? "") : String(body ?? "");
+  return status === 429 && /limit:\s*0\b|PerDay|insufficient_quota/i.test(msg);
+}
+
 /** Turns at which to ask the model how it is going: a third and two thirds of the way. */
 export function checkpoint(turns, max) {
   if (turns < 2 || (turns !== Math.floor(max / 3) && turns !== Math.floor((2 * max) / 3))) return null;

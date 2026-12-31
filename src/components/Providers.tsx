@@ -35,7 +35,7 @@ const modelCache = new Map<string, Promise<string[]>>();
  * Models a provider lists that can't hold a conversation with tools: speech, moderation, embeddings,
  * image-only and small instruction models. An agent always works through tools, so these are left out.
  */
-const NOT_AGENTS = /whisper|tts|transcri|speech|audio|guard|moderation|embed|rerank|dall-?e|image|allam|distil|-instruct-v0|davinci|babbage/i;
+const NOT_AGENTS = /whisper|tts|transcri|speech|audio|guard|moderation|embed|rerank|dall-?e|image|allam|distil|-instruct-v0|davinci|babbage|antigravity|\bveo|lyria|\baqa/i;
 
 /** Models that work well as agents, by provider, best first: the default when none is picked. */
 const PREFERRED: Record<string, string[]> = {

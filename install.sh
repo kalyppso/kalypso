@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs kalypso-tui, KALYPSO's terminal app:
 #   curl -fsSL https://raw.githubusercontent.com/kalyppso/kalypso/main/install.sh | sh
-# KALYPSO_VERSION=v0.4.0-beta picks a release; KALYPSO_INSTALL_DIR picks the folder (~/.local/bin).
+# KALYPSO_VERSION=v0.1.5-beta picks a release; KALYPSO_INSTALL_DIR picks the folder (~/.local/bin).
 set -eu
 
 repo=kalyppso/kalypso
