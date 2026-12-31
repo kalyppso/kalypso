@@ -995,6 +995,24 @@ impl Spend {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn only_chat_models_are_offered_to_agents() {
+        for m in ["gemini-3.5-flash-lite", "gemini-4-neon", "gpt-5", "openai/gpt-oss-120b"] {
+            assert!(super::can_chat(m), "{m}");
+        }
+        for m in [
+            "antigravity-preview-latest",
+            "veo-3.0-generate",
+            "gemini-embedding-001",
+            "imagen-4.0",
+            "aqa",
+            "lyria-2",
+            "gemini-2.5-flash-preview-tts",
+        ] {
+            assert!(!super::can_chat(m), "{m}");
+        }
+    }
+
+    #[test]
     fn titles_split_between_words() {
         assert_eq!(super::split_at_word("Fix the flaky test", 9), ("Fix the".into(), "flaky test".into()));
         assert_eq!(super::split_at_word("short", 9), ("short".into(), String::new()));
@@ -1798,6 +1816,15 @@ pub struct Models {
     armed: Option<String>,
 }
 
+/// Models that can't run an agent (speech, images, embeddings, Google's single-turn previews).
+/// The same list as NOT_AGENTS in src/components/Providers.tsx.
+pub fn can_chat(model: &str) -> bool {
+    static NOT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)whisper|tts|transcri|speech|audio|guard|moderation|embed|rerank|dall-?e|image|allam|distil|-instruct-v0|davinci|babbage|antigravity|\bveo|lyria|\baqa").unwrap()
+    });
+    !NOT.is_match(model)
+}
+
 impl Models {
     /// The providers with a key, by id.
     pub fn connected(&self) -> Vec<String> {
@@ -1812,9 +1839,10 @@ impl Models {
         Ok(())
     }
 
-    /// `provider/model` names of every model loaded so far, for `:model`.
+    /// `provider/model` names of every chat model loaded so far, for `:model`.
     pub fn names(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.models.iter().flat_map(|(p, ms)| ms.iter().map(move |m| full_name(p, m))).collect();
+        let mut v: Vec<String> =
+            self.models.iter().flat_map(|(p, ms)| ms.iter().filter(|m| can_chat(m)).map(move |m| full_name(p, m))).collect();
         v.sort();
         v
     }
