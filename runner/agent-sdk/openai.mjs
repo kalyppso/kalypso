@@ -23,7 +23,7 @@ import { connectMcp, watchMcp } from "./mcp.mjs";
 import { MAX_OUTPUT, assembleResponse, fromResponse, toResponses, usesResponses } from "./responses.mjs";
 import { REASONING_OUTPUT, SUMMARY_PROMPT, afterSummary, clearToolResults, estimate, kTokens, outputReserve, resultLimit, tailStart, thresholds, windowFor } from "./context.mjs";
 import { metaTools, split } from "./tool-search.mjs";
-import { DONE_NUDGE, checkpoint, clip as clipEnds, collector, notesText, overflowed, parseArgs, shouldNudge, stuckDetector, withUserText } from "./loop.mjs";
+import { DONE_NUDGE, checkpoint, clip as clipEnds, collector, notesText, overflowed, parseArgs, quotaGone, shouldNudge, stuckDetector, withUserText } from "./loop.mjs";
 
 const SOCK = process.env.KALYPSO_GATEWAY_SOCK || "/run/kalypso/gateway/gateway.sock";
 const KEY_FILE = process.env.KALYPSO_GATEWAY_KEY_FILE || "/run/kalypso/secrets/KALYPSO_GATEWAY_KEY";
@@ -443,10 +443,13 @@ const save = () => {
 };
 
 function modelError(status, body) {
+  // Google's OpenAI-compatible endpoint wraps its error in an array.
+  if (Array.isArray(body)) body = body[0];
   const msg = typeof body === "object" ? body?.error?.message ?? body?.error ?? body?.message ?? JSON.stringify(body) : String(body);
   if (status === 401) return `The gateway has no working key for ${PROVIDER}: ${msg}. Add ${PROVIDER.toUpperCase().replace(/-/g, "_")}_API_KEY (gateway scope) in the Vault page.`;
   if (status === 400 && /BASE_URL/.test(msg)) return `${msg}. Add ${PROVIDER.toUpperCase().replace(/-/g, "_")}_BASE_URL (gateway scope) in the Vault page, for example http://localhost:11434/v1 for Ollama on this machine.`;
   if (status === 402) return `Budget: ${msg}`;
+  if (quotaGone(status, body)) return `${PROVIDER} has no quota left for ${MODEL} on this key, so waiting won't help: ${msg}. Pick another model, or raise the quota or add billing with ${PROVIDER}.`;
   if (status === 429) return `${PROVIDER} kept rate limiting after ${MAX_ATTEMPTS} tries: ${msg}`;
   return `${PROVIDER} answered ${status}: ${msg}`;
 }
@@ -512,7 +515,7 @@ async function call(payload) {
 async function complete(payload) {
   for (let attempt = 1; ; attempt++) {
     const res = await call(payload);
-    if (res.status === 200 || !RETRY.has(res.status) || attempt >= MAX_ATTEMPTS) return res;
+    if (res.status === 200 || !RETRY.has(res.status) || attempt >= MAX_ATTEMPTS || quotaGone(res.status, res.body)) return res;
     // A little extra, and a little jitter, so parallel agents don't all come back at once.
     const wait = Math.min(MAX_WAIT_MS, Math.ceil(waitFor(res, attempt) + 500 + Math.random() * 1000));
     const why = res.status === 429 ? `${PROVIDER} is rate limiting` : `${PROVIDER} answered ${res.status}`;

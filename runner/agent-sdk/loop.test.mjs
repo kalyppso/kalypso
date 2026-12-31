@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { checkpoint, clip, collector, notesText, overflowed, parseArgs, shouldNudge, stuckDetector, withUserText } from "./loop.mjs";
+import { checkpoint, clip, collector, notesText, overflowed, parseArgs, quotaGone, shouldNudge, stuckDetector, withUserText } from "./loop.mjs";
 
 test("clip keeps a third from the start and two thirds from the end", () => {
   assert.equal(clip("short", 10), "short");
@@ -160,4 +160,13 @@ test("added text joins a last user message, in a copy, so roles keep alternating
   for (const msgs of [out, withImage, withUserText(tool, "n")]) {
     for (let i = 1; i < msgs.length; i++) assert.ok(!(msgs[i].role === "user" && msgs[i - 1].role === "user"), "never two user messages in a row");
   }
+});
+
+test("a 429 for a spent or missing quota is not retried; a passing rate limit is", () => {
+  const google = [{ error: { code: 429, status: "RESOURCE_EXHAUSTED", message: "Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 0, model: gemini-4-neon" } }];
+  assert.equal(quotaGone(429, google), true);
+  assert.equal(quotaGone(429, { error: { code: "insufficient_quota" } }), true);
+  assert.equal(quotaGone(429, { error: { details: [{ quotaId: "GenerateRequestsPerDayPerProjectPerModel-FreeTier" }] } }), true);
+  assert.equal(quotaGone(429, { error: { message: "Rate limit reached. Please try again in 20s." } }), false);
+  assert.equal(quotaGone(503, google), false);
 });
